@@ -1,7 +1,7 @@
 // BUILD is stamped into every status reply so a test can tell a freshly
 // reloaded worker from the old one still answering. Bump it on every change
 // that a test depends on.
-const BUILD = '2026-11-28-dom-open-fix';
+const BUILD = '2026-11-28-wa-tools';
 
 // Dia Live Bridge — command channel.
 // The extension long-polls the local bridge for commands and executes them against a
@@ -1122,6 +1122,78 @@ async function run(cmd) {
         },
       });
       return { tabId, mode: cmd.mode || 'text', result: res ? res.result : null };
+    }
+
+    // Search, type and send without the debugger. Same reason as dom_read: a
+    // foreign extension frame in the tab vetoes chrome.debugger for the whole
+    // tab. Sending is behind confirm:true on purpose, so a caller cannot send
+    // by accident while composing.
+    case 'dom_search': {
+      const tabId = cmd.tabId != null ? cmd.tabId : attachedTabId;
+      if (tabId == null || !cmd.text) throw new Error('dom_search needs tabId and text');
+      const [res] = await chrome.scripting.executeScript({
+        target: { tabId },
+        args: [String(cmd.text)],
+        func: (text) => {
+          const inp = document.querySelector('input[aria-label="Search or start a new chat"]');
+          if (!inp) return { searched: false, why: 'no search box' };
+          inp.focus();
+          const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+          setter.call(inp, text);
+          inp.dispatchEvent(new Event('input', { bubbles: true }));
+          const pane = document.querySelector('#pane-side');
+          return { searched: true, shown: pane ? pane.innerText.slice(0, 400) : '' };
+        },
+      });
+      return { tabId, ...(res ? res.result : { searched: false }) };
+    }
+
+    case 'dom_type': {
+      const tabId = cmd.tabId != null ? cmd.tabId : attachedTabId;
+      if (tabId == null) throw new Error('dom_type needs tabId');
+      const [res] = await chrome.scripting.executeScript({
+        target: { tabId },
+        args: [cmd.text == null ? '' : String(cmd.text)],
+        func: (text) => {
+          const box = document.querySelector('#main footer div[contenteditable="true"]')
+            || document.querySelector('div[contenteditable="true"][data-tab]');
+          if (!box) return { typed: false, why: 'no composer on screen' };
+          box.focus();
+          const sel = window.getSelection();
+          const range = document.createRange();
+          range.selectNodeContents(box);
+          sel.removeAllRanges();
+          sel.addRange(range);
+          document.execCommand('delete');
+          const ok = document.execCommand('insertText', false, text);
+          return { typed: true, inserted: ok, now: (box.innerText || '').slice(0, 200) };
+        },
+      });
+      return { tabId, ...(res ? res.result : { typed: false }) };
+    }
+
+    case 'dom_send': {
+      const tabId = cmd.tabId != null ? cmd.tabId : attachedTabId;
+      if (tabId == null) throw new Error('dom_send needs tabId');
+      if (cmd.confirm !== true) return { tabId, sent: false, why: 'needs confirm:true — composing is not sending' };
+      const [res] = await chrome.scripting.executeScript({
+        target: { tabId },
+        func: () => {
+          const btn = document.querySelector('#main footer button[aria-label="Send"]')
+            || document.querySelector('#main footer span[data-icon="send"]')?.closest('button')
+            || document.querySelector('button[aria-label*="Send"]');
+          if (!btn) return { sent: false, why: 'no send button on screen' };
+          const r = btn.getBoundingClientRect();
+          const o = { bubbles: true, cancelable: true, view: window,
+                      clientX: Math.round(r.left + r.width / 2), clientY: Math.round(r.top + r.height / 2) };
+          for (const t of ['pointerover', 'pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) {
+            const Ev = t.startsWith('pointer') ? PointerEvent : MouseEvent;
+            btn.dispatchEvent(new Ev(t, o));
+          }
+          return { sent: true };
+        },
+      });
+      return { tabId, ...(res ? res.result : { sent: false }) };
     }
 
     // Open one WhatsApp chat by its exact list title. Only shows the chat;
