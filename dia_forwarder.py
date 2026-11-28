@@ -21,6 +21,7 @@ import os
 import urllib.error
 import urllib.request
 
+import bridge_command
 import mcp.types as types
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
@@ -215,7 +216,15 @@ async def on_call_tool(ctx, params) -> types.CallToolResult:
             is_error=not bool(res.get("ok")),
         )
 
-    res = await asyncio.to_thread(_post_request, {"type": name, **args}, timeout)
+    # The type comes from the tool name, never from an argument (28 Nov 2026): the old
+    # `{"type": name, **args}` let a caller run any bridge command through any tool.
+    cmd, why = bridge_command.build_command(name, args, TOOL_NAMES)
+    if cmd is None:
+        return types.CallToolResult(
+            content=[types.TextContent(text=json.dumps({"ok": False, "error": why}))],
+            is_error=True,
+        )
+    res = await asyncio.to_thread(_post_request, cmd, timeout)
     if name == "shot" and res.get("ok"):
         r = res.get("result") or {}
         if r.get("base64"):

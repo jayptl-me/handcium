@@ -22,6 +22,8 @@ const BUILD = '2026-11-28-wa-tools';
 // straight into Monaco/CodeMirror), `type` (one instant Input.insertText instead
 // of per-key events) and `press` (a shortcut instead of hunting a button).
 
+import { batchRefusal, isWhatsAppUrl, needsWhatsAppPage } from './whatsapp-guard.js';
+
 const BRIDGE = 'http://127.0.0.1:9777';
 // Local bridge secret: read from bridge-token.txt beside this file, which is gitignored
 // and written by tools/rotate-token.py. A missing or empty file leaves the token blank and
@@ -492,6 +494,17 @@ const TAB_AGNOSTIC = new Set([
   'status', 'list_tabs', 'claim', 'release', 'attach', 'detach',
   'close_tab', 'activate_tab', 'reload_extension', 'dom_read', 'dom_open_chat',
 ]);
+
+// The page check every WhatsApp-only tool runs first (28 Nov 2026): the send selector
+// matches any page with a Send button, so an unasked tab would get a real message.
+async function requireWhatsApp(type, tabId) {
+  if (tabId == null) throw new Error(`${type} needs tabId`);
+  const tab = await chrome.tabs.get(tabId);
+  if (!isWhatsAppUrl(tab && tab.url)) {
+    throw new Error(`${type} is for web.whatsapp.com only; tab ${tabId} is on ` +
+      `${(tab && tab.url) || 'an unknown page'}. Nothing was typed or sent.`);
+  }
+}
 
 async function run(cmd) {
   // One command, one tab. Dia can hold two service-worker instances at once, each
@@ -1074,6 +1087,8 @@ async function run(cmd) {
     case 'batch': {
       const list = Array.isArray(cmd.cmds) ? cmd.cmds : [];
       if (!list.length) throw new Error('batch needs cmds: []');
+      const refusal = batchRefusal(list);
+      if (refusal) throw new Error(refusal);
       const steps = [];
       for (const c of list) {
         const t0 = Date.now();
@@ -1131,6 +1146,7 @@ async function run(cmd) {
     case 'dom_search': {
       const tabId = cmd.tabId != null ? cmd.tabId : attachedTabId;
       if (tabId == null || !cmd.text) throw new Error('dom_search needs tabId and text');
+      await requireWhatsApp('dom_search', tabId);
       const [res] = await chrome.scripting.executeScript({
         target: { tabId },
         args: [String(cmd.text)],
@@ -1151,6 +1167,7 @@ async function run(cmd) {
     case 'dom_type': {
       const tabId = cmd.tabId != null ? cmd.tabId : attachedTabId;
       if (tabId == null) throw new Error('dom_type needs tabId');
+      await requireWhatsApp('dom_type', tabId);
       const [res] = await chrome.scripting.executeScript({
         target: { tabId },
         args: [cmd.text == null ? '' : String(cmd.text)],
@@ -1175,6 +1192,7 @@ async function run(cmd) {
     case 'dom_send': {
       const tabId = cmd.tabId != null ? cmd.tabId : attachedTabId;
       if (tabId == null) throw new Error('dom_send needs tabId');
+      await requireWhatsApp('dom_send', tabId);
       if (cmd.confirm !== true) return { tabId, sent: false, why: 'needs confirm:true — composing is not sending' };
       const [res] = await chrome.scripting.executeScript({
         target: { tabId },
