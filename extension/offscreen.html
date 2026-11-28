@@ -1,0 +1,10 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Dia Live Bridge — video muxer</title>
+<!--
+  A service worker has no MediaRecorder and there is no ffmpeg on this machine,
+  so frames captured by the screencast are painted onto this canvas and recorded
+  here. It runs offscreen: no window, no tab, nothing Jay can see.
+-->
+<canvas id="c" width="1280" height="800"></canvas>
+<script src="offscreen.js"></script>
