@@ -1,22 +1,59 @@
+// BUILD is stamped into every status reply so a test can tell a freshly
+// reloaded worker from the old one still answering. Bump it on every change
+// that a test depends on.
+const BUILD = '2026-11-28-dom-open-fix';
+
 // Dia Live Bridge — command channel.
 // The extension long-polls the local bridge for commands and executes them against a
 // live Dia tab through chrome.debugger (CDP 1.3). No launch flag, no restart.
 //
 // Commands: status, list_tabs, attach, detach, eval, cdp, navigate, snapshot,
-//           click, click_text, fill, network, body, console, shot
+//           click, click_text, fill, network, body, console, shot,
+//           batch, wait_for, type, editor_set, press, reload_extension
+//           act, find, scroll, drag, mouse  (real input; 2026-11-26)
+//           claim, release  (work in our own tab, never Jay's; 2026-11-26)
+//           env, pdf, cookies, storage, throttle, mock, inject, record
+//             (proof kit, session and network control; 2026-11-26)
+//
+// Speed notes (2026-11-26): one command per action costs one round trip, and a
+// call costs an agent seconds of its own time, not milliseconds of ours. So the
+// steps of a job are collapsed into single commands: `batch` (many steps, one
+// call), `wait_for` (event-driven instead of a blind sleep), `editor_set` (code
+// straight into Monaco/CodeMirror), `type` (one instant Input.insertText instead
+// of per-key events) and `press` (a shortcut instead of hunting a button).
 
 const BRIDGE = 'http://127.0.0.1:9777';
+// Local bridge secret: read from bridge-token.txt beside this file, which is gitignored
+// and written by tools/rotate-token.py. A missing or empty file leaves the token blank and
+// the bridge refuses every call, which is the safe way to be wrong.
+let BRIDGE_TOKEN = '';
+try {
+  const tokenResponse = await fetch(chrome.runtime.getURL('bridge-token.txt'));
+  BRIDGE_TOKEN = (await tokenResponse.text()).trim();
+} catch {
+  BRIDGE_TOKEN = '';
+}
 
 let attachedTabId = null;
 let lastDialog = null;
+let lastDrag = null;         // drag data captured from Input.dragIntercepted
+// Tabs this extension opened. Driving a tab Jay opened himself is a different
+// act: it moves under him and keystrokes land where he is typing. So the rules
+// are his: work in our own tab, refuse his unless it is named (force), and only
+// ever close what we opened.
+const ownedTabs = new Set();
 const net = new Map();       // requestId -> record
-const consoleLog = [];       // {level, text, ts}
+const consoleLog = [];       // {level, text, ts, stack?}
 const MAX_LOG = 500;
+let mockRules = [];          // [{urlPattern, status, body, headers, contentType}]
+let screencast = null;       // {frames: [{ts, data}], format, quality, maxWidth}
+let videoActive = false;     // frames go to the offscreen muxer instead of the caller
+let initScripts = [];        // ids from Page.addScriptToEvaluateOnNewDocument
 
 function post(path, payload) {
   return fetch(BRIDGE + path, {
     method: 'POST',
-    headers: { 'content-type': 'application/json' },
+    headers: { 'content-type': 'application/json', 'x-bridge-token': BRIDGE_TOKEN },
     body: JSON.stringify(payload),
   }).catch(() => null);
 }
@@ -33,9 +70,18 @@ async function attach(tabId) {
     try { await chrome.debugger.detach({ tabId: attachedTabId }); } catch (e) {}
     attachedTabId = null;
   }
-  const tab = await chrome.tabs.get(tabId).catch(() => null);
+  // A tab created a moment ago has no URL yet: chrome.tabs.create resolves
+  // before the navigation commits, so asking too early reads url '' and looks
+  // like an unattachable page (proved 2026-11-26, claim failed on it).
+  let tab = await chrome.tabs.get(tabId).catch(() => null);
   if (!tab) throw new Error('no such tab: ' + tabId);
-  if (!/^(https?|file):/i.test(tab.url || '')) throw new Error('cannot attach to ' + (tab.url || 'unknown').slice(0, 40));
+  const deadline = Date.now() + 3000;
+  while (!tab.url && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 60));
+    tab = await chrome.tabs.get(tabId).catch(() => null);
+    if (!tab) throw new Error('no such tab: ' + tabId);
+  }
+  if (!/^(https?|file|about):/i.test(tab.url || '')) throw new Error('cannot attach to ' + (tab.url || 'unknown').slice(0, 40));
   await chrome.debugger.attach({ tabId }, '1.3');
   attachedTabId = tabId;
   await send('Runtime.enable');
@@ -68,7 +114,9 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
     } else if (method === 'Network.responseReceived') {
       const r = net.get(params.requestId) || { requestId: params.requestId };
       r.status = params.response.status;
+      r.statusText = params.response.statusText;
       r.mimeType = params.response.mimeType;
+      r.respHeaders = params.response.headers;
       if (!r.url) r.url = params.response.url;
       net.set(params.requestId, r);
     } else if (method === 'Network.loadingFinished') {
@@ -81,9 +129,25 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
       const text = (params.args || [])
         .map((a) => (a.value !== undefined ? String(a.value) : (a.description || a.type)))
         .join(' ');
-      push({ level: params.type, text, ts: Date.now() });
+      // A console line without its stack is half a diagnostic: "TypeError" alone
+      // never says which line threw. CDP hands the stack with the event, so it is
+      // kept rather than fetched later (by then it is gone).
+      const stack = (params.stackTrace && params.stackTrace.callFrames || [])
+        .map((f) => `${f.functionName || '(anonymous)'} ${f.url}:${f.lineNumber + 1}:${f.columnNumber + 1}`);
+      push({ level: params.type, text, ts: Date.now(), ...(stack.length ? { stack } : {}) });
     } else if (method === 'Log.entryAdded') {
       push({ level: params.entry.level || 'log', text: params.entry.text, url: params.entry.url, ts: Date.now() });
+    } else if (method === 'Runtime.exceptionThrown') {
+      const d = params.exceptionDetails;
+      const desc = d.exception?.description || d.text || 'exception';
+      push({
+        level: 'error',
+        text: desc.slice(0, 400),
+        ts: Date.now(),
+        url: d.url,
+        line: d.lineNumber != null ? d.lineNumber + 1 : null,
+        stack: (d.stackTrace?.callFrames || []).map((f) => `${f.functionName || '(anonymous)'} ${f.url}:${f.lineNumber + 1}:${f.columnNumber + 1}`),
+      });
     } else if (method === 'Page.javascriptDialogOpening') {
       lastDialog = {
         type: params.type,
@@ -91,9 +155,62 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
         defaultPrompt: params.defaultPrompt || '',
         url: params.url,
       };
+    } else if (method === 'Input.dragIntercepted') {
+      // HTML5 draggable elements never fire 'drop' from plain mouse events:
+      // the browser hands the drag data here instead, and only we can finish it.
+      lastDrag = params.data;
+    } else if (method === 'Page.screencastFrame') {
+      if (screencast) {
+        screencast.frames.push({ ts: Date.now(), data: params.data, sessionId: params.sessionId });
+        if (screencast.frames.length > (screencast.maxFrames || 600)) screencast.frames.shift();
+      }
+      // In video mode the frames are painted and recorded offscreen instead of
+      // being handed back, so a long walk never piles up in the worker's memory.
+      if (videoActive) {
+        chrome.runtime.sendMessage({ target: 'offscreen', type: 'frame', data: params.data }).catch(() => {});
+      }
+      send('Page.screencastFrameAck', { sessionId: params.sessionId }).catch(() => {});
+    } else if (method === 'Fetch.requestPaused') {
+      handleIntercept(params).catch(() => {});
     }
   } catch (e) {}
 });
+
+// Mocking a response means holding the browser's request open until we answer it.
+// Nothing else can bend the network from inside an extension: the request has to
+// be paused at the browser, then either fulfilled with our own body or let through.
+async function handleIntercept(p) {
+  const rule = mockRules.find((r) => {
+    if (!r.urlPattern) return false;
+    if (r.urlPattern.startsWith('*') || r.urlPattern.includes('*')) {
+      const rx = new RegExp('^' + r.urlPattern.split('*').map(escapeRx).join('.*') + '$');
+      return rx.test(p.request.url);
+    }
+    return p.request.url.includes(r.urlPattern);
+  });
+  if (!rule) return send('Fetch.continueRequest', { requestId: p.requestId });
+  const body = rule.body == null ? '' : String(rule.body);
+  return send('Fetch.fulfillRequest', {
+    requestId: p.requestId,
+    responseCode: Number(rule.status || 200),
+    responseHeaders: Object.entries(rule.headers || { 'content-type': rule.contentType || 'application/json' })
+      .map(([name, value]) => ({ name, value: String(value) })),
+    body: btoa(unescape(encodeURIComponent(body))),
+  });
+}
+
+function escapeRx(s) { return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }
+
+// chrome.runtime.sendMessage has no timeout: if the offscreen page is not
+// listening the promise simply never settles, and a one-line command hangs the
+// whole batch forever (proved 2026-11-26 on the first video attempt). Everything
+// crossing to the muxer therefore races a deadline and reports a plain reason.
+function toOffscreen(msg, ms = 5000) {
+  return Promise.race([
+    chrome.runtime.sendMessage(msg).catch((e) => ({ ok: false, error: 'offscreen unreachable: ' + ((e && e.message) || e) })),
+    new Promise((r) => setTimeout(() => r({ ok: false, error: 'offscreen did not answer within ' + ms + 'ms' }), ms)),
+  ]);
+}
 
 function push(entry) {
   consoleLog.push(entry);
@@ -106,6 +223,8 @@ chrome.debugger.onDetach.addListener((source, reason) => {
     post('/report', { stage: 'detached', reason });
   }
 });
+
+chrome.tabs.onRemoved.addListener((tabId) => { ownedTabs.delete(tabId); });
 
 // ---------- helpers ----------
 async function evaluate(expression, awaitPromise = false) {
@@ -125,26 +244,307 @@ async function summarizeA11y() {
     .slice(0, 400);
 }
 
+// ---------- element targeting with real input ----------
+// `el.click()` and `querySelector` only reach the light DOM of the top document:
+// a closed shadow root or an iframe is invisible to both. The accessibility tree
+// is not — it lists the button inside a closed shadow root with its own
+// backendNodeId (proved 2026-11-26 on tests/fixtures/gap-probe.html). So every
+// action resolves its element through the AX tree or a node id, then sends real
+// mouse input at its box, which is what opens hover menus and fires the events a
+// framework is actually listening for.
+//
+// A ref is "e<backendNodeId>" — stable for the life of the document, so a
+// snapshot taken once stays usable, and no registry can go stale.
+const INTERACTIVE = /^(button|link|checkbox|radio|textbox|combobox|option|menuitem|menuitemcheckbox|menuitemradio|tab|switch|searchbox|spinbutton|slider)$/;
+
+function refToBackendId(t) {
+  if (t == null) return null;
+  const s = String(t).trim();
+  const m = /^e(\d+)$/.exec(s);
+  if (m) return Number(m[1]);
+  if (/^\d+$/.test(s)) return Number(s);
+  return null;
+}
+
+async function axSearch(spec) {
+  const { root } = await send('DOM.getDocument', { depth: 0 });
+  const params = { nodeId: root.nodeId };
+  if (spec.role) params.role = spec.role;
+  const { nodes } = await send('Accessibility.queryAXTree', params);
+  const list = (nodes || []).filter((n) => n.backendDOMNodeId && !n.ignored);
+  const want = String(spec.name || spec.text || '').trim().toLowerCase();
+  if (!want) {
+    return list.find((n) => INTERACTIVE.test(String((n.role && n.role.value) || ''))) || list[0] || null;
+  }
+  let best = null, bestScore = -1;
+  for (const n of list) {
+    const nm = String((n.name && n.name.value) || '').trim().toLowerCase();
+    let score = nm === want ? 3 : nm.startsWith(want) ? 2 : nm.includes(want) ? 1 : -1;
+    if (score < 0) continue;
+    if (INTERACTIVE.test(String((n.role && n.role.value) || ''))) score += 0.5;
+    if (spec.role && String((n.role && n.role.value) || '') !== spec.role) continue;
+    if (score > bestScore) { best = n; bestScore = score; }
+  }
+  return best;
+}
+
+async function resolveTarget(spec) {
+  const direct = spec.backendNodeId || refToBackendId(spec.ref);
+  if (direct) return { backendNodeId: direct, via: 'ref' };
+  if (spec.selector) {
+    const { root } = await send('DOM.getDocument', { depth: 0 });
+    const { nodeId } = await send('DOM.querySelector', { nodeId: root.nodeId, selector: spec.selector });
+    if (!nodeId) throw new Error('no element for selector: ' + spec.selector);
+    const { node } = await send('DOM.describeNode', { nodeId });
+    return { backendNodeId: node.backendNodeId, via: 'selector', tag: node.localName };
+  }
+  if (spec.role || spec.name || spec.text) {
+    const hit = await axSearch(spec);
+    if (!hit) throw new Error('no accessible element matched ' + JSON.stringify({ role: spec.role, name: spec.name || spec.text }));
+    return {
+      backendNodeId: hit.backendDOMNodeId, via: 'a11y',
+      role: (hit.role && hit.role.value) || null, name: (hit.name && hit.name.value) || null,
+    };
+  }
+  throw new Error('give ref, backendNodeId, selector, or role/name/text');
+}
+
+// Scroll it into view first: a box outside the viewport gives coordinates the
+// mouse events land nowhere near.
+async function boxOf(backendNodeId) {
+  const { model } = await send('DOM.getBoxModel', { backendNodeId });
+  const q = model.content;
+  return {
+    x: (q[0] + q[2] + q[4] + q[6]) / 4,
+    y: (q[1] + q[3] + q[5] + q[7]) / 4,
+    w: q[2] - q[0] || model.width,
+    h: q[5] - q[1] || model.height,
+  };
+}
+
+async function centreOf(backendNodeId) {
+  await send('DOM.scrollIntoViewIfNeeded', { backendNodeId }).catch(() => {});
+  return boxOf(backendNodeId);
+}
+
+// ---------- human pointer (26 Nov 2026) ----------
+// One mouseMoved straight onto the target is the clearest machine tell there
+// is: a real cursor travels a curve, speeds up through the middle and corrects
+// at the end. `human:false` on any call restores the old single jump, so the
+// difference can be shown rather than asserted.
+let pointerAt = { x: 0, y: 0 };
+const rand = (a, b) => a + Math.random() * (b - a);
+const easeInOut = (t) => (t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2);
+
+async function humanMove(x, y, { speed = 1 } = {}) {
+  const sx = Number(pointerAt.x) || 0;
+  const sy = Number(pointerAt.y) || 0;
+  const dist = Math.hypot(x - sx, y - sy);
+  if (dist < 2) {
+    await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, buttons: 0 });
+    pointerAt = { x, y };
+    return { steps: 0, dist: 0, ms: 0, straight: true };
+  }
+  // 12 to 25 points: fewer reads as a straight line, more costs time for nothing.
+  const steps = Math.max(12, Math.min(25, Math.round(dist / 22)));
+  // A control point off the straight line is what gives the path its bow.
+  const bow = Math.min(90, Math.max(18, dist * 0.18));
+  const cx = (sx + x) / 2 + rand(-bow, bow);
+  const cy = (sy + y) / 2 + rand(-bow, bow);
+  // 300 to 900 ms depending on distance, calmed by `speed`.
+  const ms = Math.min(900, Math.max(300, dist * 1.6)) / Math.max(0.2, speed);
+  const t0 = Date.now();
+  for (let i = 1; i <= steps; i++) {
+    const t = easeInOut(i / steps);
+    const px = (1 - t) * (1 - t) * sx + 2 * (1 - t) * t * cx + t * t * x;
+    const py = (1 - t) * (1 - t) * sy + 2 * (1 - t) * t * cy + t * t * y;
+    const last = i === steps;
+    await send('Input.dispatchMouseEvent', {
+      type: 'mouseMoved',
+      // The final point lands exactly on the target; the press has to be there.
+      x: Math.round(last ? x : px + rand(-1.5, 1.5)),
+      y: Math.round(last ? y : py + rand(-1.5, 1.5)),
+      buttons: 0,
+    });
+    const want = (ms / steps) * i;
+    const spent = Date.now() - t0;
+    if (want > spent) await new Promise((r) => setTimeout(r, want - spent));
+  }
+  pointerAt = { x, y };
+  return { steps, dist: Math.round(dist), ms: Date.now() - t0 };
+}
+
+async function mouseAt(x, y, { button = 'left', clicks = 1, hold = 0, human = true } = {}) {
+  const mask = button === 'right' ? 2 : button === 'middle' ? 4 : 1;
+  if (human) await humanMove(x, y);
+  else await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, buttons: 0 });
+  // A short settle between arriving and pressing; a real hand is not instant.
+  await new Promise((r) => setTimeout(r, Math.round(rand(35, 110))));
+  for (let i = 1; i <= clicks; i++) {
+    await send('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button, buttons: mask, clickCount: i });
+    if (hold) await new Promise((r) => setTimeout(r, hold));
+    await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button, buttons: 0, clickCount: i });
+    if (i < clicks) await new Promise((r) => setTimeout(r, Math.round(rand(45, 120))));
+  }
+}
+
+// A wheel is what a person actually scrolls with: small variable steps that
+// build up, not a jump to a position. `window.scrollBy` leaves no wheel event
+// at all, which is another tell on a page that listens for it.
+async function humanWheel(px, { speed = 1 } = {}) {
+  const total = Math.abs(px);
+  const dir = px < 0 ? -1 : 1;
+  const t0 = Date.now();
+  let moved = 0;
+  let steps = 0;
+  while (moved < total && steps < 14) {
+    // 90 to 180 px per notch, plus a little drift, tapering as it settles.
+    const left = total - moved;
+    const notch = Math.max(40, Math.min(180, Math.round(rand(90, 180) * Math.min(1, left / 300))));
+    await send('Input.dispatchMouseEvent', {
+      type: 'mouseWheel',
+      x: Math.round(pointerAt.x) || 400,
+      y: Math.round(pointerAt.y) || 300,
+      deltaX: 0,
+      deltaY: dir * notch,
+      buttons: 0,
+    });
+    moved += notch;
+    steps += 1;
+    await new Promise((r) => setTimeout(r, Math.round(rand(55, 190) / Math.max(0.2, speed))));
+  }
+  return { steps, scrolledPx: moved, ms: Date.now() - t0 };
+}
+
+async function callOnNode(backendNodeId, fn, args = []) {
+  const { object } = await send('DOM.resolveNode', { backendNodeId });
+  if (!object || !object.objectId) throw new Error('element is not in the DOM any more');
+  const r = await send('Runtime.callFunctionOn', {
+    objectId: object.objectId,
+    functionDeclaration: fn,
+    arguments: args.map((v) => ({ value: v })),
+    returnByValue: true,
+  });
+  if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description || 'element call failed');
+  return r.result?.value;
+}
+
+async function perform(how, target, cmd) {
+  const node = target.backendNodeId;
+  if (how === 'focus') {
+    return { how, focused: await callOnNode(node, 'function(){this.focus();return document.activeElement===this}', []) };
+  }
+  if (how === 'scroll') {
+    await send('DOM.scrollIntoViewIfNeeded', { backendNodeId: node });
+    return { how, scrolled: true };
+  }
+  if (how === 'select') {
+    const picked = await callOnNode(node, `function(v){
+      // An <option> is not the control: "choose Gamma" can legitimately resolve
+      // to the option itself, and setting selectedIndex on it throws. Climb to
+      // the owning <select> instead of failing (proved live 2026-11-26).
+      var sel = this.tagName==='SELECT' ? this : (this.closest ? this.closest('select') : null);
+      if(!sel) throw new Error('not a <select>: '+this.tagName);
+      var opts=[...sel.options],want=String(v).trim().toLowerCase();
+      var i=opts.findIndex(function(o){return o.value.toLowerCase()===want||(o.label||o.text||'').trim().toLowerCase()===want;});
+      if(i<0)i=opts.findIndex(function(o){return (o.label||o.text||'').trim().toLowerCase().includes(want);});
+      if(i<0)throw new Error('no option '+JSON.stringify(v)+' (has: '+opts.map(function(o){return o.value;}).join(', ')+')');
+      sel.selectedIndex=i;
+      sel.dispatchEvent(new Event('input',{bubbles:true}));
+      sel.dispatchEvent(new Event('change',{bubbles:true}));
+      return {value:sel.value,label:opts[i].label||opts[i].text};
+    }`, [cmd.value != null ? cmd.value : cmd.label]);
+    return { how, ...picked };
+  }
+  if (how === 'check' || how === 'uncheck') {
+    const want = how === 'check';
+    const state = await callOnNode(node, 'function(){return {checked:this.checked===true,type:this.type||this.tagName}}', []);
+    if (!('type' in state)) throw new Error('not a checkbox or radio: ' + state.type);
+    if (state.checked === want) return { how, changed: false, checked: state.checked };
+    const b = await centreOf(node);
+    await mouseAt(b.x, b.y);
+    const after = await callOnNode(node, 'function(){return this.checked===true}', []);
+    return { how, changed: after === want, checked: after };
+  }
+  const b = await centreOf(node);
+  if (b.w <= 0 || b.h <= 0) {
+    // Zero-size (hidden or clipped): real mouse input has nowhere to land, so
+    // fall back to a synthetic click and say so rather than claim success.
+    const ok = await callOnNode(node, 'function(){this.click();return true}', []);
+    return { how, via: 'dom-fallback', clicked: ok, reason: 'zero-size box' };
+  }
+  if (how === 'hover') {
+    await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: b.x, y: b.y, buttons: 0 });
+    return { how, via: 'mouse', x: Math.round(b.x), y: Math.round(b.y) };
+  }
+  if (how === 'drag') throw new Error('drag needs from and to, not a single target');
+  await mouseAt(b.x, b.y, {
+    button: how === 'rightclick' ? 'right' : 'left',
+    clicks: how === 'dblclick' ? 2 : 1,
+  });
+  return { how, via: 'mouse', x: Math.round(b.x), y: Math.round(b.y) };
+}
+
 // ---------- command dispatch ----------
+// Commands that own their own tab handling; everything else that names a tabId
+// is attached first (see run()).
+const TAB_AGNOSTIC = new Set([
+  'status', 'list_tabs', 'claim', 'release', 'attach', 'detach',
+  'close_tab', 'activate_tab', 'reload_extension', 'dom_read', 'dom_open_chat',
+]);
+
 async function run(cmd) {
+  // One command, one tab. Dia can hold two service-worker instances at once, each
+  // with its own `attachedTabId` (measured 2026-11-27: one held a closed tab, the
+  // other the live one), so a bare command failed about half the time with
+  // "No tab with given id 489952354". A caller that names a tabId is now attached
+  // to that tab here, on whichever instance answered, and the command just works.
+  // Commands that pass no tabId behave exactly as before.
+  if (cmd.tabId != null && !TAB_AGNOSTIC.has(cmd.type) && attachedTabId !== cmd.tabId) {
+    await attach(cmd.tabId);
+  }
   switch (cmd.type) {
     case 'status':
-      return { attachedTabId, network: net.size, console: consoleLog.length };
+      return { build: BUILD, attachedTabId, network: net.size, console: consoleLog.length };
 
     case 'list_tabs': {
       const tabs = await chrome.tabs.query({});
       return tabs
         .filter((t) => /^(https?|file):/i.test(t.url || ''))
-        .map((t) => ({ tabId: t.id, title: t.title, url: t.url, active: t.active, windowId: t.windowId }));
+        .map((t) => ({ tabId: t.id, title: t.title, url: t.url, active: t.active, windowId: t.windowId, ours: ownedTabs.has(t.id) }));
+    }
+
+    // Open a tab of our own and attach to it in one step.
+    case 'claim': {
+      const tab = await chrome.tabs.create({ url: cmd.url || 'about:blank', active: cmd.active !== false });
+      ownedTabs.add(tab.id);
+      const r = await attach(tab.id);
+      return { ...r, tabId: tab.id, ours: true };
+    }
+
+    // Close every tab we opened (never one of his) and detach.
+    case 'release': {
+      const closed = [];
+      for (const id of [...ownedTabs]) {
+        try { if (attachedTabId === id) await detach(); await chrome.tabs.remove(id); closed.push(id); }
+        catch (e) {}
+        ownedTabs.delete(id);
+      }
+      if (attachedTabId != null) await detach();
+      return { closed };
     }
 
     case 'attach': {
       let tabId = cmd.tabId;
       if (!tabId) {
-        const tabs = (await chrome.tabs.query({})).filter((t) => /^(https?|file):/i.test(t.url || ''));
-        tabs.sort((a, b) => (b.lastAccessed || 0) - (a.lastAccessed || 0));
-        if (!tabs[0]) throw new Error('no web tab open');
-        tabId = tabs[0].id;
+        const tabs = (await chrome.tabs.query({}))
+          .filter((t) => /^(https?|file):/i.test(t.url || '') && ownedTabs.has(t.id));
+        if (!tabs.length) throw new Error('no tab of our own is open — use claim, or attach with a tabId and force:true');
+        tabId = tabs[tabs.length - 1].id;
+      }
+      if (!ownedTabs.has(tabId) && cmd.force !== true) {
+        const t = await chrome.tabs.get(tabId).catch(() => null);
+        throw new Error('refusing to drive a tab we did not open: ' + JSON.stringify((t && (t.title || t.url)) || tabId) + ' — pass force:true only once Jay has named this tab');
       }
       net.clear();
       consoleLog.length = 0;
@@ -154,11 +554,17 @@ async function run(cmd) {
 
     case 'create_tab': {
       const tab = await chrome.tabs.create({ url: cmd.url, active: cmd.active !== false });
-      return { tabId: tab.id, url: tab.url || cmd.url, title: tab.title || '' };
+      ownedTabs.add(tab.id);
+      return { tabId: tab.id, url: tab.url || cmd.url, title: tab.title || '', ours: true };
     }
 
     case 'close_tab': {
+      if (!ownedTabs.has(cmd.tabId) && cmd.force !== true) {
+        const t = await chrome.tabs.get(cmd.tabId).catch(() => null);
+        throw new Error('refusing to close a tab we did not open: ' + JSON.stringify((t && (t.title || t.url)) || cmd.tabId) + ' — pass force:true only once Jay has named this tab');
+      }
       await chrome.tabs.remove(cmd.tabId);
+      ownedTabs.delete(cmd.tabId);
       if (attachedTabId === cmd.tabId) attachedTabId = null;
       return { closed: cmd.tabId };
     }
@@ -186,7 +592,9 @@ async function run(cmd) {
       return detach();
 
     case 'eval':
-      return { value: await evaluate(cmd.expression, !!cmd.awaitPromise) };
+      // Await promises by default: `fetch(...).then(...)` otherwise serialises as
+      // {} and looks like an empty result rather than a result not yet arrived.
+      return { value: await evaluate(cmd.expression, cmd.awaitPromise !== false) };
 
     case 'cdp':
       return { result: await send(cmd.method, cmd.params || {}) };
@@ -196,36 +604,202 @@ async function run(cmd) {
       return { frameId: r.frameId, errorText: r.errorText || null };
     }
 
-    case 'snapshot':
-      return { elements: await summarizeA11y() };
+    case 'snapshot': {
+      const els = await summarizeA11y();
+      const max = Math.max(1, Number(cmd.max || 400));
+      const out = els.slice(0, max).map((e) => ({
+        ref: 'e' + e.backendNodeId, role: e.role, name: e.name,
+      }));
+      return { count: els.length, shown: out.length, truncated: els.length > out.length, elements: out };
+    }
 
+    // One command for every kind of interaction: click, dblclick, rightclick,
+    // hover, focus, scroll-to, select, check, uncheck — by ref, selector, or the
+    // accessible role and name the snapshot just showed you.
+    case 'act': {
+      const how = String(cmd.how || 'click');
+      const target = await resolveTarget(cmd);
+      const r = await perform(how, target, cmd);
+      return { ...r, target };
+    }
+
+    // Look an element up without acting on it, so a caller can decide first.
+    case 'find': {
+      const hit = await axSearch(cmd);
+      if (!hit) return { found: false };
+      return {
+        found: true,
+        ref: 'e' + hit.backendDOMNodeId,
+        role: (hit.role && hit.role.value) || null,
+        name: (hit.name && hit.name.value) || null,
+      };
+    }
+
+    case 'scroll': {
+      if (cmd.ref || cmd.selector || cmd.name) {
+        const t = await resolveTarget(cmd);
+        await send('DOM.scrollIntoViewIfNeeded', { backendNodeId: t.backendNodeId });
+        return { scrolled: 'to-element', ref: 'e' + t.backendNodeId };
+      }
+      const dir = String(cmd.direction || 'down');
+      const px = Math.max(50, Number(cmd.px || 600));
+      // down/up go through real wheel events; top/bottom stay absolute jumps
+      // because those are deliberate, rare and a person does them by dragging
+      // the bar, not by wheeling for ten seconds.
+      if (dir === 'down' || dir === 'up') {
+        const human = cmd.human !== false;
+        if (human) {
+          const w = await humanWheel(dir === 'down' ? px : -px, { speed: Number(cmd.speed || 1) });
+          await new Promise((r) => setTimeout(r, Math.round(rand(220, 700))));
+          const pos = await evaluate('({y: Math.round(window.scrollY), max: Math.round(document.body.scrollHeight - innerHeight)})');
+          return { direction: dir, ...pos, wheel: w };
+        }
+        await evaluate(`window.scrollBy(0, ${dir === 'down' ? 1 : -1} * ${px})`);
+        const pos = await evaluate('({y: Math.round(window.scrollY), max: Math.round(document.body.scrollHeight - innerHeight)})');
+        return { direction: dir, ...pos, wheel: { human: false } };
+      }
+      const expr = dir === 'top' ? 'window.scrollTo(0,0)'
+        : 'window.scrollTo(0,document.body.scrollHeight)';
+      await evaluate(expr);
+      const pos = await evaluate('({y: Math.round(window.scrollY), max: Math.round(document.body.scrollHeight - innerHeight)})');
+      return { direction: dir, ...pos };
+    }
+
+    case 'drag': {
+      const from = await resolveTarget(cmd.from || { ref: cmd.fromRef });
+      const to = await resolveTarget(cmd.to || { ref: cmd.toRef });
+      // Scroll the SOURCE into view, then take both boxes without scrolling
+      // again — scrolling to the destination after measuring the source is how
+      // a drag silently lands on nothing (proved 2026-11-26).
+      await send('DOM.scrollIntoViewIfNeeded', { backendNodeId: from.backendNodeId }).catch(() => {});
+      const a = await boxOf(from.backendNodeId);
+      const b = await boxOf(to.backendNodeId);
+      const vp = await evaluate('({w: innerWidth, h: innerHeight})');
+      const inView = b.x >= 0 && b.y >= 0 && b.x <= vp.w && b.y <= vp.h;
+
+      // HTML5 drag-and-drop needs the browser's own drag layer. With drags
+      // intercepted the browser reports the drag data, and the drop is ours to
+      // dispatch; without interception only plain mouse-mail UI moves.
+      if (cmd.html5 || cmd.mode === 'html5') {
+        lastDrag = null;
+        await send('Input.setInterceptDrags', { enabled: true });
+        try {
+          await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: a.x, y: a.y, buttons: 0 });
+          await send('Input.dispatchMouseEvent', { type: 'mousePressed', x: a.x, y: a.y, button: 'left', buttons: 1, clickCount: 1 });
+          await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: a.x + 8, y: a.y + 8, button: 'left', buttons: 1 });
+          const deadline = Date.now() + 1500;
+          while (!lastDrag && Date.now() < deadline) await new Promise((r) => setTimeout(r, 40));
+          if (!lastDrag) throw new Error('the browser reported no drag — element may not be draggable');
+          const data = lastDrag;
+          const over = { x: b.x, y: b.y, data, modifiers: 0 };
+          await send('Input.dispatchDragEvent', { type: 'dragEnter', ...over });
+          await send('Input.dispatchDragEvent', { type: 'dragOver', ...over });
+          await send('Input.dispatchDragEvent', { type: 'drop', ...over });
+          await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: b.x, y: b.y, button: 'left', buttons: 0, clickCount: 1 });
+          return { dragged: true, mode: 'html5', items: data.items?.length ?? null, to: [Math.round(b.x), Math.round(b.y)], toInViewport: inView };
+        } finally {
+          await send('Input.setInterceptDrags', { enabled: false }).catch(() => {});
+        }
+      }
+
+      await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: a.x, y: a.y, buttons: 0 });
+      await send('Input.dispatchMouseEvent', { type: 'mousePressed', x: a.x, y: a.y, button: 'left', buttons: 1, clickCount: 1 });
+      const steps = 12;
+      for (let i = 1; i <= steps; i++) {
+        const x = a.x + ((b.x - a.x) * i) / steps;
+        const y = a.y + ((b.y - a.y) * i) / steps;
+        await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, button: 'left', buttons: 1 });
+        await new Promise((r) => setTimeout(r, 16));
+      }
+      await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: b.x, y: b.y, button: 'left', buttons: 0, clickCount: 1 });
+      return {
+        dragged: true,
+        from: [Math.round(a.x), Math.round(a.y)],
+        to: [Math.round(b.x), Math.round(b.y)],
+        toInViewport: inView,
+        ...(inView ? {} : { warning: 'drop point is outside the viewport; scroll both into view first' }),
+      };
+    }
+
+    // Raw pointer, for canvases and anything with no DOM node to name.
+    case 'mouse': {
+      const x = Number(cmd.x), y = Number(cmd.y);
+      if (!Number.isFinite(x) || !Number.isFinite(y)) throw new Error('mouse needs numeric x and y');
+      // Bug fixed 2026-11-26, found on the pointer fixture: this read `cmd.type`,
+      // but the bridge always puts the command name ("mouse") in cmd.type, so
+      // 'move'/'down'/'up' were unreachable and a bare move silently CLICKED.
+      // The verb now comes from `action` (or the older `click` field).
+      const type = String(cmd.action || cmd.click || 'click').toLowerCase();
+      if (type === 'move') {
+        // A bare move is still a move: the old single mouseMoved is what made
+        // the pointer teleport when a caller only wanted to hover something.
+        if (cmd.human === false) { await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, buttons: 0 }); return { moved: [x, y], human: false, clicks: 0 }; }
+        const m = await humanMove(x, y, { speed: Number(cmd.speed || 1) });
+        return { moved: [x, y], human: true, clicks: 0, ...m };
+      }
+      if (type === 'down') { await send('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', buttons: 1, clickCount: 1 }); return { down: [x, y], clicks: 0 }; }
+      if (type === 'up') { await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', buttons: 0, clickCount: 1 }); return { up: [x, y], clicks: 0 }; }
+      await mouseAt(x, y, {
+        button: type === 'right' ? 'right' : type === 'middle' ? 'middle' : 'left',
+        clicks: Number(cmd.clicks || 1),
+        hold: Number(cmd.hold || 0),
+        human: cmd.human !== false,
+      });
+      return { clicked: [x, y], button: type === 'right' ? 'right' : type === 'middle' ? 'middle' : 'left' };
+    }
+
+
+    // Back-compat: the older command names keep working, now with real mouse
+    // input instead of el.click(), so hover-dependent UI and shadow DOM behave.
     case 'click': {
-      const sel = cmd.selector;
-      const expr = `(function(){var el=document.querySelector(${JSON.stringify(sel)});if(!el)throw new Error('not found: '+${JSON.stringify(sel)});el.scrollIntoView({block:'center'});el.click();return {tag:el.tagName,text:(el.innerText||'').slice(0,80)};})()`;
-      return { clicked: await evaluate(expr) };
+      const target = await resolveTarget({ selector: cmd.selector, ref: cmd.ref, name: cmd.name, role: cmd.role });
+      const r = await perform(cmd.how || 'click', target, cmd);
+      return { clicked: r, target };
     }
 
     case 'click_text': {
-      const t = cmd.text;
-      const expr = `(function(){var t=${JSON.stringify(t)};var all=[...document.querySelectorAll('button,[role=button],a,input[type=submit],li,span,div')];var el=all.find(e=>((e.innerText||e.value||'').trim()===t)&&e.offsetParent!==null)||all.find(e=>((e.innerText||'').trim().toLowerCase()===t.toLowerCase())&&e.offsetParent!==null);if(!el)throw new Error('no visible element with text: '+t);el.scrollIntoView({block:'center'});el.click();return {tag:el.tagName,text:(el.innerText||'').slice(0,80)};})()`;
-      return { clicked: await evaluate(expr) };
+      const target = await resolveTarget({ text: cmd.text });
+      const r = await perform('click', target, cmd);
+      return { clicked: r, target };
     }
 
+    // A <select> is not an input: calling an input's value setter on one throws
+    // "Illegal invocation" (proved 2026-11-26), so it takes its own path.
     case 'fill': {
-      const sel = cmd.selector, val = cmd.value;
-      const expr = `(function(){var el=document.querySelector(${JSON.stringify(sel)});if(!el)throw new Error('not found: '+${JSON.stringify(sel)});el.focus();var proto=el.tagName==='TEXTAREA'?window.HTMLTextAreaElement.prototype:window.HTMLInputElement.prototype;var setter=Object.getOwnPropertyDescriptor(proto,'value').set;setter.call(el,${JSON.stringify(val)});el.dispatchEvent(new Event('input',{bubbles:true}));el.dispatchEvent(new Event('change',{bubbles:true}));return el.value;})()`;
-      return { value: await evaluate(expr) };
+      if (!cmd.selector && !cmd.ref) throw new Error('fill needs selector or ref');
+      const target = await resolveTarget({ selector: cmd.selector, ref: cmd.ref });
+      const isSelect = await callOnNode(target.backendNodeId, 'function(){return this.tagName==="SELECT"}', []);
+      if (isSelect) {
+        const r = await perform('select', target, cmd);
+        return { value: r.value, how: 'select', label: r.label };
+      }
+      const val = cmd.value == null ? '' : String(cmd.value);
+      const out = await callOnNode(target.backendNodeId, `function(v){
+        this.focus();
+        var proto=this.tagName==='TEXTAREA'?window.HTMLTextAreaElement.prototype:window.HTMLInputElement.prototype;
+        var setter=Object.getOwnPropertyDescriptor(proto,'value').set;
+        setter.call(this,v);
+        this.dispatchEvent(new Event('input',{bubbles:true}));
+        this.dispatchEvent(new Event('change',{bubbles:true}));
+        return this.value;
+      }`, [val]);
+      return { value: out };
     }
 
     case 'network': {
       const limit = cmd.limit || 50;
       const rows = [...net.values()]
         .filter((r) => (cmd.filter ? (r.url || '').includes(cmd.filter) : true))
+        .filter((r) => (cmd.failedOnly ? !!r.failed : true))
         .slice(-limit)
         .map((r) => ({
-          requestId: r.requestId, method: r.method, status: r.status, type: r.type,
-          mimeType: r.mimeType, bytes: r.encodedBytes, failed: r.failed || null,
+          requestId: r.requestId, method: r.method, status: r.status, statusText: r.statusText,
+          type: r.type, mimeType: r.mimeType, bytes: r.encodedBytes, failed: r.failed || null,
           url: (r.url || '').slice(0, 300),
+          // Headers are where the useful facts are: which cookie was sent, where a
+          // redirect pointed, whether the reply was cached. Off by default because
+          // they are large and often carry a bearer token.
+          ...(cmd.headers ? { requestHeaders: r.reqHeaders || {}, responseHeaders: r.respHeaders || {} } : {}),
         }));
       return { count: rows.length, requests: rows };
     }
@@ -237,12 +811,462 @@ async function run(cmd) {
       return { base64Encoded: !!r.base64Encoded, length: raw.length, body: raw.slice(0, max) };
     }
 
-    case 'console':
-      return { entries: consoleLog.slice(-(cmd.limit || 100)) };
+    // Console with the things that make an error actionable: level filter, the
+    // throwing frame, and an explicit clear instead of guessing at the buffer.
+    case 'console': {
+      if (cmd.clear) { consoleLog.length = 0; return { cleared: true }; }
+      let rows = consoleLog.slice();
+      if (cmd.level) {
+        const want = Array.isArray(cmd.level) ? cmd.level : String(cmd.level).split(',');
+        rows = rows.filter((e) => want.includes(e.level));
+      }
+      if (cmd.grep) rows = rows.filter((e) => (e.text || '').includes(cmd.grep));
+      return { total: consoleLog.length, entries: rows.slice(-(cmd.limit || 100)) };
+    }
+
+    // ---------- proof kit ----------
+    // A viewport and a colour scheme you can set are what turn "check it in dark
+    // mode at 600px" from a manual routine into one call. Every one of these is
+    // emulation: it changes what the page believes, never Jay's real window.
+    case 'env': {
+      const out = {};
+      if (cmd.reset) {
+        await send('Emulation.clearDeviceMetricsOverride');
+        await send('Emulation.setEmulatedMedia', { features: [] });
+        return { reset: true };
+      }
+      if (cmd.width || cmd.height) {
+        await send('Emulation.setDeviceMetricsOverride', {
+          width: Number(cmd.width || 390),
+          height: Number(cmd.height || 844),
+          deviceScaleFactor: Number(cmd.dpr || 1),
+          mobile: !!cmd.mobile,
+        });
+        // A page without a viewport meta tag ignores `mobile` and lays out at the
+        // default 980px, so report what it actually became rather than the ask.
+        out.viewport = await evaluate('({w: innerWidth, h: innerHeight, dpr: devicePixelRatio, ua: /Mobile/.test(navigator.userAgent)})');
+      }
+      const features = [];
+      if (cmd.scheme) features.push({ name: 'prefers-color-scheme', value: cmd.scheme });
+      if (cmd.reducedMotion) features.push({ name: 'prefers-reduced-motion', value: cmd.reducedMotion === 'reduce' ? 'reduce' : 'no-preference' });
+      if (cmd.forcedColors) features.push({ name: 'forced-colors', value: cmd.forcedColors });
+      if (features.length) await send('Emulation.setEmulatedMedia', { features });
+      if (cmd.scheme || cmd.reducedMotion || cmd.forcedColors) {
+        out.media = await evaluate(`({
+          dark: matchMedia('(prefers-color-scheme: dark)').matches,
+          reduce: matchMedia('(prefers-reduced-motion: reduce)').matches,
+          forced: matchMedia('(forced-colors: active)').matches
+        })`);
+      }
+      return out;
+    }
+
+    case 'pdf': {
+      const r = await send('Page.printToPDF', {
+        printBackground: cmd.background !== false,
+        landscape: !!cmd.landscape,
+        paperWidth: Number(cmd.paperWidth || 8.27),
+        paperHeight: Number(cmd.paperHeight || 11.69),
+      });
+      return { base64: r.data, bytes: Math.round((r.data || '').length * 0.75) };
+    }
+
+    // ---------- session and network control ----------
+    case 'cookies': {
+      const action = cmd.action || 'get';
+      if (action === 'get') {
+        const r = await send('Storage.getCookies', {});
+        const list = (r.cookies || []).filter((c) =>
+          (cmd.domain ? (c.domain || '').includes(cmd.domain) : true) &&
+          (cmd.name ? c.name === cmd.name : true));
+        return {
+          count: list.length,
+          cookies: list.map((c) => ({
+            name: c.name, domain: c.domain, path: c.path, httpOnly: c.httpOnly,
+            secure: c.secure, expires: c.expires, size: (c.value || '').length,
+          })),
+          ...(cmd.values ? { values: list.map((c) => ({ name: c.name, value: c.value })) } : {}),
+        };
+      }
+      if (action === 'set') {
+        if (!cmd.name || !cmd.domain) throw new Error('cookies set needs name and domain');
+        const r = await send('Network.setCookie', {
+          name: cmd.name, value: cmd.value == null ? '' : String(cmd.value), domain: cmd.domain,
+          path: cmd.path || '/', secure: !!cmd.secure, httpOnly: !!cmd.httpOnly,
+          ...(cmd.expires ? { expires: Number(cmd.expires) } : {}),
+        });
+        return { saved: r.success !== false, name: cmd.name, domain: cmd.domain };
+      }
+      if (action === 'clear') {
+        await send('Network.clearBrowserCookies');
+        return { cleared: true };
+      }
+      throw new Error('cookies action must be get, set or clear');
+    }
+
+    case 'storage': {
+      const area = String(cmd.area || 'local');
+      const action = cmd.action || 'get';
+      if (area !== 'local' && area !== 'session') throw new Error('storage area is local or session');
+      if (action === 'get') {
+        const val = await evaluate(`(function(){
+          var a=${area === 'local' ? 'localStorage' : 'sessionStorage'};
+          if(${JSON.stringify(cmd.key || null)}==null){
+            var o={};for(var i=0;i<a.length;i++){var k=a.key(i);o[k]=a.getItem(k);}return {keys:Object.keys(o),items:o};
+          }
+          return {key:${JSON.stringify(cmd.key || '')},value:a.getItem(${JSON.stringify(cmd.key || '')})};
+        })()`);
+        return { area, ...val };
+      }
+      if (action === 'set') {
+        if (!cmd.key) throw new Error('storage set needs key');
+        await evaluate(`(function(){
+          var a=${area === 'local' ? 'localStorage' : 'sessionStorage'};
+          a.setItem(${JSON.stringify(cmd.key)}, ${JSON.stringify(cmd.value == null ? '' : String(cmd.value))});
+          return true;
+        })()`);
+        return { area, key: cmd.key, saved: true };
+      }
+      if (action === 'clear') {
+        await evaluate(`(function(){var a=${area === 'local' ? 'localStorage' : 'sessionStorage'};a.clear();return true;})()`);
+        return { area, cleared: true };
+      }
+      throw new Error('storage action must be get, set or clear');
+    }
+
+    case 'throttle': {
+      if (cmd.reset) {
+        await send('Network.emulateNetworkConditions', { offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
+        return { reset: true };
+      }
+      const kbps = (k) => (k == null || Number(k) < 0 ? -1 : Math.round(Number(k) * 1024 / 8));
+      await send('Network.emulateNetworkConditions', {
+        offline: !!cmd.offline,
+        latency: Number(cmd.latency || 0),
+        downloadThroughput: kbps(cmd.downloadKbps),
+        uploadThroughput: kbps(cmd.uploadKbps),
+      });
+      return { offline: !!cmd.offline, latency: Number(cmd.latency || 0), downloadKbps: cmd.downloadKbps ?? 'unlimited' };
+    }
+
+    // Serve our own reply instead of the real one, so a broken API is testable
+    // without unplugging anything. Rules are matched against the request URL.
+    case 'mock': {
+      if (cmd.clear || (Array.isArray(cmd.rules) && !cmd.rules.length)) {
+        mockRules = [];
+        await send('Fetch.disable').catch(() => {});
+        return { cleared: true, rules: 0 };
+      }
+      mockRules = (cmd.rules || []).map((r) => ({
+        urlPattern: r.urlPattern || r.url || r.contains,
+        status: r.status || 200,
+        body: r.body,
+        contentType: r.contentType || 'application/json',
+        headers: r.headers,
+      }));
+      await send('Fetch.enable', { patterns: [{ urlPattern: '*' }] });
+      return { rules: mockRules.length, patterns: mockRules.map((r) => r.urlPattern) };
+    }
+
+    // A script that runs before any page script on every load — the only way to
+    // stub something the page reads at parse time.
+    case 'inject': {
+      if (cmd.clear) {
+        for (const id of initScripts) await send('Page.removeScriptToEvaluateOnNewDocument', { identifier: id }).catch(() => {});
+        initScripts = [];
+        return { cleared: true };
+      }
+      if (!cmd.code) throw new Error('inject needs code');
+      const r = await send('Page.addScriptToEvaluateOnNewDocument', { source: String(cmd.code) });
+      initScripts.push(r.identifier);
+      if (cmd.run) await evaluate(String(cmd.code));
+      return { installed: initScripts.length, identifier: r.identifier, ranNow: !!cmd.run };
+    }
+
+    // Page recording, two ways. `mode:"frames"` (default) hands the caller the
+    // raw frames with timestamps. `mode:"video"` paints them onto an offscreen
+    // canvas and records that, so the caller gets a real .webm — the only route
+    // on a machine with no ffmpeg.
+    case 'record': {
+      const action = cmd.action || 'start';
+      const mode = cmd.mode === 'video' ? 'video' : 'frames';
+
+      if (action === 'start') {
+        // Emulation changes settle a frame later, so the viewport is read after a
+        // short pause — otherwise a just-reset page still reports the old size and
+        // the video comes back with the wrong aspect (proved 2026-11-26: 1948px).
+        await new Promise((r) => setTimeout(r, 120));
+        const vp = await evaluate('({w: innerWidth, h: innerHeight})').catch(() => ({ w: 1280, h: 800 }));
+        screencast = {
+          frames: [],
+          format: cmd.format || 'jpeg',
+          quality: Math.min(100, Math.max(1, Number(cmd.quality || 70))),
+          maxWidth: Number(cmd.maxWidth || 960),
+          maxFrames: Number(cmd.maxFrames || 600),
+          startedAt: Date.now(),
+        };
+        if (mode === 'video') {
+          if (!(await chrome.offscreen.hasDocument().catch(() => false))) {
+            await chrome.offscreen.createDocument({
+              url: 'offscreen.html',
+              reasons: ['BLOBS'],
+              justification: 'paint screencast frames onto a canvas and record them as video',
+            });
+          }
+          const width = Number(cmd.width || Math.min(1280, vp.w));
+          const height = Number(cmd.height || Math.min(1400, Math.round((width * vp.h) / Math.max(1, vp.w))));
+          const started = await toOffscreen({
+            target: 'offscreen', type: 'start', width, height,
+            fps: Number(cmd.fps || 12), bitrate: Number(cmd.bitrate || 2500000),
+          }, 6000);
+          if (!started || !started.started) {
+            throw new Error('the offscreen recorder did not start: ' + ((started && (started.error || JSON.stringify(started))) || 'no answer'));
+          }
+          videoActive = true;
+          await send('Page.startScreencast', { format: 'jpeg', quality: screencast.quality, maxWidth: Math.max(width, 640), everyNthFrame: 1 });
+          return { recording: true, mode, ...started, viewport: vp };
+        }
+        await send('Page.startScreencast', { format: screencast.format, quality: screencast.quality, maxWidth: screencast.maxWidth, everyNthFrame: 1 });
+        await send('Page.enable');
+        return { recording: true, mode, format: screencast.format, maxFrames: screencast.maxFrames };
+      }
+
+      if (action === 'stop') {
+        if (mode === 'video' || videoActive) {
+          videoActive = false;
+          await send('Page.stopScreencast').catch(() => {});
+          const out = await toOffscreen({ target: 'offscreen', type: 'stop' }, 20000);
+          await chrome.offscreen.closeDocument().catch(() => {});
+          screencast = null;
+          if (!out || !out.base64) throw new Error('the recorder produced no video — the page never painted: ' + ((out && JSON.stringify(out)) || 'no answer'));
+          return { recording: false, mode: 'video', mime: out.mime, bytes: out.bytes, frames: out.frames, durationMs: out.durationMs, base64: out.base64 };
+        }
+        if (!screencast) return { recording: false, frames: [] };
+        await send('Page.stopScreencast').catch(() => {});
+        const out = { recording: false, mode: 'frames', durationMs: Date.now() - screencast.startedAt, count: screencast.frames.length, frames: screencast.frames };
+        if (cmd.keep) { screencast.frames = []; return out; }
+        screencast = null;
+        return out;
+      }
+
+      if (action === 'status') {
+        if (videoActive) return { recording: true, mode: 'video', ...(await toOffscreen({ target: 'offscreen', type: 'status' }, 3000)) };
+        return { recording: !!screencast, mode, frames: screencast ? screencast.frames.length : 0 };
+      }
+      throw new Error('record action must be start, stop or status');
+    }
 
     case 'shot': {
-      const r = await send('Page.captureScreenshot', { format: cmd.format || 'png' });
-      return { format: cmd.format || 'png', base64: r.data };
+      const params = { format: cmd.format || 'png' };
+      if (cmd.quality && params.format !== 'png') params.quality = Math.max(1, Math.min(100, cmd.quality));
+      // Retina pages come back huge (2916x1658 here). A scale below 1 shrinks the
+      // image before it is base64'd, which is what actually costs an agent its time.
+      const scale = Number(cmd.scale || 1);
+      if (scale !== 1) {
+        const vp = await evaluate('({w: window.innerWidth, h: window.innerHeight})');
+        params.clip = { x: 0, y: 0, width: vp.w, height: vp.h, scale };
+      }
+      const r = await send('Page.captureScreenshot', params);
+      return { format: params.format, scale, base64: r.data };
+    }
+
+    // Many steps, one round trip. Stops on the first failure unless stopOnError:false.
+    case 'batch': {
+      const list = Array.isArray(cmd.cmds) ? cmd.cmds : [];
+      if (!list.length) throw new Error('batch needs cmds: []');
+      const steps = [];
+      for (const c of list) {
+        const t0 = Date.now();
+        const step = { type: c.type };
+        try { step.result = await run(c); step.ok = true; }
+        catch (e) { step.ok = false; step.error = String((e && e.message) || e); }
+        step.ms = Date.now() - t0;
+        steps.push(step);
+        if (!step.ok && cmd.stopOnError !== false) break;
+      }
+      return { steps, totalMs: steps.reduce((n, s) => n + s.ms, 0) };
+    }
+
+    // Event-driven wait, so callers never sleep blindly: returns the moment the
+    // element exists or the page text appears, with the text already in hand.
+    // Read-only page reads without the debugger. Chrome refuses chrome.debugger
+    // for a whole tab once another extension's frame is in it (a password
+    // manager's autofill frame, for one): "target_closed", then "Cannot access
+    // a chrome-extension:// URL of different extension" (proved on
+    // web.whatsapp.com 2026-11-27). chrome.scripting is not blocked by that
+    // frame. Host access is only what manifest host_permissions lists. Nothing
+    // here types or sends (Jay's approval, 28 Nov 2026).
+    case 'dom_read': {
+      const tabId = cmd.tabId != null ? cmd.tabId : attachedTabId;
+      if (tabId == null) throw new Error('dom_read needs tabId');
+      const [res] = await chrome.scripting.executeScript({
+        target: { tabId },
+        args: [cmd.mode || 'text', cmd.selector || null, Math.min(cmd.maxChars || 60000, 400000), !!cmd.scrollTopFirst, cmd.waitMs || 1500],
+        func: async (mode, selector, maxChars, scrollTopFirst, waitMs) => {
+          const msgs = () => [...document.querySelectorAll('#main [data-pre-plain-text]')];
+          if (scrollTopFirst) {
+            const first = msgs()[0];
+            let el = first ? first.parentElement : null;
+            while (el && !(el.scrollHeight > el.clientHeight + 10 && /auto|scroll/.test(getComputedStyle(el).overflowY))) el = el.parentElement;
+            if (el) { el.scrollTop = 0; await new Promise((r) => setTimeout(r, waitMs)); }
+          }
+          if (mode === 'wa_messages') {
+            return msgs().map((m) => ({ meta: m.getAttribute('data-pre-plain-text'), text: (m.innerText || '').slice(0, 4000) }));
+          }
+          if (mode === 'wa_chats') {
+            const pane = document.querySelector('#pane-side');
+            return pane ? [...pane.querySelectorAll('span[title]')].map((e) => e.getAttribute('title')).filter(Boolean) : [];
+          }
+          const root = selector ? document.querySelector(selector) : document.body;
+          return root ? (root.innerText || '').slice(0, maxChars) : null;
+        },
+      });
+      return { tabId, mode: cmd.mode || 'text', result: res ? res.result : null };
+    }
+
+    // Open one WhatsApp chat by its exact list title. Only shows the chat;
+    // never focuses the message box and never types.
+    case 'dom_open_chat': {
+      const tabId = cmd.tabId != null ? cmd.tabId : attachedTabId;
+      if (tabId == null || !cmd.title) throw new Error('dom_open_chat needs tabId and title');
+      const tab = await chrome.tabs.get(tabId);
+      if (!/^https:\/\/web\.whatsapp\.com\//.test(tab.url || '')) throw new Error('dom_open_chat is for web.whatsapp.com only');
+      const [res] = await chrome.scripting.executeScript({
+        target: { tabId },
+        args: [cmd.title],
+        func: (title) => {
+          const pane = document.querySelector('#pane-side');
+          if (!pane) return { opened: false, why: 'chat list not loaded' };
+          const span = [...pane.querySelectorAll('span[title]')].find((e) => e.getAttribute('title') === title);
+          if (!span) return { opened: false, why: 'no chat with that exact title in the loaded list' };
+          // This WhatsApp build exposes no role=listitem/role=row on the chat rows (measured 28 Nov:
+          // rows 0 while the pane text listed every chat), so a closest() on those roles falls back to
+          // the bare span and the click lands nowhere. Climb by geometry instead, then send the full
+          // pointer sequence, which is what the row handler actually listens for.
+          let row = span;
+          for (let el = span; el && el !== pane; el = el.parentElement) {
+            const r = el.getBoundingClientRect();
+            if (r.height >= 30 && r.height <= 140 && r.width >= 200) { row = el; break; }
+          }
+          const box = row.getBoundingClientRect();
+          const opts = { bubbles: true, cancelable: true, view: window,
+                         clientX: Math.round(box.left + box.width / 2), clientY: Math.round(box.top + box.height / 2) };
+          for (const t of ['pointerover', 'pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) {
+            const Ev = t.startsWith('pointer') ? PointerEvent : MouseEvent;
+            row.dispatchEvent(new Ev(t, opts));
+          }
+          return { opened: true, tag: row.tagName, h: Math.round(box.height), w: Math.round(box.width) };
+        },
+      });
+      return { tabId, ...(res ? res.result : { opened: false }) };
+    }
+
+    case 'wait_for': {
+      if (!cmd.selector && !cmd.text) throw new Error('wait_for needs selector or text');
+      const deadline = Date.now() + Math.max(200, (cmd.timeout || 15) * 1000);
+      const interval = Math.max(50, cmd.interval || 150);
+      const expr = cmd.selector
+        ? `(function(){var e=document.querySelector(${JSON.stringify(cmd.selector)});return e?{found:true,text:(e.innerText||'').slice(0,400)}:{found:false};})()`
+        : `(function(){var t=document.body?document.body.innerText:'';var i=t.indexOf(${JSON.stringify(cmd.text)});return i<0?{found:false}:{found:true,text:t.slice(Math.max(0,i-200),i+600)};})()`;
+      const t0 = Date.now();
+      for (;;) {
+        let r = null;
+        try { r = await evaluate(expr); } catch (e) { r = null; }
+        if (r && r.found) return { found: true, waitedMs: Date.now() - t0, text: r.text };
+        if (Date.now() >= deadline) return { found: false, waitedMs: Date.now() - t0 };
+        await new Promise((res) => setTimeout(res, interval));
+      }
+    }
+
+    // Instant text entry, or human-paced typing. `human: true` sends one real
+    // keyDown+textInput per character with jitter, so keydown listeners and
+    // keystroke cadence see typing; plain mode is a single Input.insertText.
+    case 'type': {
+      const text = cmd.text == null ? '' : String(cmd.text);
+      if (cmd.selector) {
+        await evaluate(`(function(){var e=document.querySelector(${JSON.stringify(cmd.selector)});if(!e)throw new Error('not found: '+${JSON.stringify(cmd.selector)});var f=(e.matches('input,textarea,[contenteditable]'))?e:e.querySelector('input,textarea,[contenteditable]');(f||e).focus();return true;})()`);
+      }
+      if (!cmd.human) {
+        await send('Input.insertText', { text });
+        return { typed: text.length, mode: 'insert' };
+      }
+      const base = Math.max(4, Number(cmd.charDelayMs || 60));
+      const jitter = Math.max(0, Number(cmd.jitterMs || 35));
+      const wordPause = Math.max(0, Number(cmd.wordPauseMs || 0));
+      // A keyDown carrying text lands the character; a gap before keyUp stops the
+      // last character being dropped when two events arrive too close together.
+      const settle = Math.max(0, Number(cmd.settleMs == null ? 12 : cmd.settleMs));
+      const keyUp = cmd.keyUp !== false;
+      const t0 = Date.now();
+      let chars = 0;
+      for (const ch of text) {
+        if (wordPause && ch === ' ') await new Promise((r) => setTimeout(r, wordPause));
+        // A virtual key code is only right for letters, digits, space and Enter.
+        // Sending the ASCII value for punctuation (46 for '.') reads as Delete and
+        // silently eats the character, so only set it where it is really a VK code.
+        const ev = { type: 'keyDown', text: ch, unmodifiedText: ch, key: ch };
+        if (/^[A-Za-z0-9]$/.test(ch)) ev.windowsVirtualKeyCode = ch.toUpperCase().charCodeAt(0);
+        else if (ch === ' ') ev.windowsVirtualKeyCode = 32;
+        else if (ch === '\n') ev.windowsVirtualKeyCode = 13;
+        await send('Input.dispatchKeyEvent', ev);
+        if (settle) await new Promise((r) => setTimeout(r, settle));
+        if (keyUp) await send('Input.dispatchKeyEvent', { type: 'keyUp', key: ch });
+        chars += 1;
+        if (chars < text.length) await new Promise((r) => setTimeout(r, base + Math.random() * jitter));
+      }
+      const ms = Date.now() - t0;
+      // Prove what actually landed: a dropped character must never pass silently.
+      let landed = null;
+      try {
+        landed = await evaluate('(function(){var a=document.activeElement;if(!a)return null;if("value" in a)return a.value.length;return (a.innerText||"").length;})()');
+      } catch (e) {}
+      return {
+        typed: chars, mode: 'human', ms,
+        charsPerSec: +(chars / (ms / 1000)).toFixed(1),
+        wpm: +((chars / 5) / (ms / 60000)).toFixed(1),
+        landed, dropped: typeof landed === 'number' && cmd.fieldWasEmpty !== false ? chars - landed : null,
+      };
+    }
+
+    // Put code straight into the page's editor: Monaco (LeetCode, CodePen, VS
+    // Code web), CodeMirror 5, or a plain textarea. No typing, no key events.
+    case 'editor_set': {
+      const code = cmd.code == null ? '' : String(cmd.code);
+      const idx = Number(cmd.modelIndex || 0);
+      const r = await evaluate(`(function(code,idx){
+        try{ if(window.monaco&&monaco.editor){var ms=monaco.editor.getModels();var m=ms[idx]||ms[0];if(m){m.setValue(code);return{via:'monaco',chars:m.getValue().length};}} }catch(e){}
+        try{ var cm=document.querySelector('.CodeMirror');if(cm&&cm.CodeMirror){cm.CodeMirror.setValue(code);return{via:'codemirror5',chars:code.length};} }catch(e){}
+        try{ var ta=document.querySelector('textarea');if(ta){var set=Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype,'value').set;set.call(ta,code);ta.dispatchEvent(new Event('input',{bubbles:true}));return{via:'textarea',chars:code.length};} }catch(e){}
+        return{via:null,chars:0};
+      })(${JSON.stringify(code)}, ${idx})`);
+      if (!r || !r.via) throw new Error('no editor found (monaco/codemirror/textarea)');
+      return r;
+    }
+
+    // One keystroke or shortcut, no button hunting. modifiers: 1 Alt, 2 Ctrl, 4 Cmd, 8 Shift.
+    case 'press': {
+      const keys = {
+        Enter: { code: 'Enter', key: 'Enter', vk: 13, text: '\r' },
+        Tab: { code: 'Tab', key: 'Tab', vk: 9, text: '\t' },
+        Escape: { code: 'Escape', key: 'Escape', vk: 27, text: null },
+        Backspace: { code: 'Backspace', key: 'Backspace', vk: 8, text: null },
+        Space: { code: 'Space', key: ' ', vk: 32, text: ' ' },
+      };
+      const k = keys[cmd.key || 'Enter'];
+      if (!k) throw new Error('unsupported key: ' + cmd.key + ' (Enter, Tab, Escape, Backspace, Space)');
+      const modifiers = Number(cmd.modifiers || 0);
+      const base = { modifiers, key: k.key, code: k.code, windowsVirtualKeyCode: k.vk, nativeVirtualKeyCode: k.vk };
+      const plain = k.text && !modifiers;
+      await send('Input.dispatchKeyEvent', { type: plain ? 'keyDown' : 'rawKeyDown', ...base, ...(plain ? { text: k.text } : {}) });
+      await send('Input.dispatchKeyEvent', { type: 'keyUp', ...base });
+      return { pressed: cmd.key || 'Enter', modifiers };
+    }
+
+    // Reload this extension from disk so an edited background.js goes live
+    // without a click in chrome://extensions. Answer is posted first, then reload.
+    case 'reload_extension': {
+      setTimeout(() => { try { chrome.runtime.reload(); } catch (e) {} }, 400);
+      return { reloading: true };
     }
 
     default:
@@ -263,7 +1287,24 @@ async function pollLoop() {
     for (;;) {
       let cmd = null;
       try {
-        const res = await fetch(BRIDGE + '/cmd', { cache: 'no-store' });
+        // The bridge holds an empty poll open for up to 25s (QUEUE_WAIT_S), so 40s of
+        // silence means it is not coming back. Without this the fetch can hang for ever
+        // on a half-open socket: `polling` stays true, no command is ever taken, and only
+        // a browser restart recovers it. That is the mirror of the bridge-side bug fixed
+        // on 26 Nov — same disease, other end. Aborting is safe: this fetch is only ever
+        // waiting for work, never carrying a command out.
+        const ctrl = new AbortController();
+        const giveUp = setTimeout(() => ctrl.abort(), 40000);
+        let res;
+        try {
+          res = await fetch(BRIDGE + '/cmd', {
+            cache: 'no-store',
+            headers: { 'x-bridge-token': BRIDGE_TOKEN },
+            signal: ctrl.signal,
+          });
+        } finally {
+          clearTimeout(giveUp);
+        }
         if (res.status === 200) cmd = await res.json();
         else await new Promise((r) => setTimeout(r, 500));
       } catch (e) {
