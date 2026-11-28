@@ -27,13 +27,14 @@ import { batchRefusal, isWhatsAppUrl, needsWhatsAppPage } from './whatsapp-guard
 const BRIDGE = 'http://127.0.0.1:9777';
 // Local bridge secret: read from bridge-token.txt beside this file, which is gitignored
 // and written by tools/rotate-token.py. A missing or empty file leaves the token blank and
-// the bridge refuses every call, which is the safe way to be wrong.
-let BRIDGE_TOKEN = '';
-try {
-  const tokenResponse = await fetch(chrome.runtime.getURL('bridge-token.txt'));
-  BRIDGE_TOKEN = (await tokenResponse.text()).trim();
-} catch {
-  BRIDGE_TOKEN = '';
+// the bridge refuses every call, which is the safe way to be wrong. Read lazily on first
+// use: a module service worker refuses top-level await, and Dia then will not start it.
+let tokenP = null;
+function bridgeToken() {
+  return tokenP ??= fetch(chrome.runtime.getURL('bridge-token.txt'))
+    .then((r) => r.text())
+    .then((t) => t.trim())
+    .catch(() => '');
 }
 
 let attachedTabId = null;
@@ -52,10 +53,10 @@ let screencast = null;       // {frames: [{ts, data}], format, quality, maxWidth
 let videoActive = false;     // frames go to the offscreen muxer instead of the caller
 let initScripts = [];        // ids from Page.addScriptToEvaluateOnNewDocument
 
-function post(path, payload) {
+async function post(path, payload) {
   return fetch(BRIDGE + path, {
     method: 'POST',
-    headers: { 'content-type': 'application/json', 'x-bridge-token': BRIDGE_TOKEN },
+    headers: { 'content-type': 'application/json', 'x-bridge-token': await bridgeToken() },
     body: JSON.stringify(payload),
   }).catch(() => null);
 }
@@ -1389,7 +1390,7 @@ async function pollLoop() {
         try {
           res = await fetch(BRIDGE + '/cmd', {
             cache: 'no-store',
-            headers: { 'x-bridge-token': BRIDGE_TOKEN },
+            headers: { 'x-bridge-token': await bridgeToken() },
             signal: ctrl.signal,
           });
         } finally {
