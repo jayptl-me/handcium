@@ -12,6 +12,12 @@ venv/
 shot*.png
 *.jsonl
 
+# local hardening secret (never commit)
+.bridge-token
+
+# learned element matches, per site (never commit, never share)
+.plainenglish-cache.json*
+
 # editor
 .idea/
 .vscode/
