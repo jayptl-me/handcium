@@ -13,12 +13,19 @@ Run it in the background, then drive it:
 
 Commands understood by the extension: status, list_tabs, attach, detach, eval, cdp,
 navigate, snapshot, click, click_text, fill, network, body, console, shot.
+
+Hardened 2026-11-20: /cmd, /result, /report, /request (and /events) require the
+x-bridge-token header matching .bridge-token at the repo root (chmod 600).
+No CORS headers are sent; only the extension (MV3 host_permissions) and local
+callers holding the token can talk to the bridge.
 """
 from __future__ import annotations
 
 import base64
+import hmac
 import json
 import os
+import socket
 import sys
 import threading
 import time
@@ -38,6 +45,69 @@ events: list[dict] = []
 # Liveness of the extension's long-poll, so /health can tell "asleep" from "broken".
 LAST_POLL = {"at": 0.0, "count": 0, "open": 0}
 
+# Who is holding what. A half-open connection (browser end gone, no FIN) looks
+# exactly like a live poller from here: it is open, it is silent, and anything
+# written into it disappears. Seen live on 2026-11-26 — commands were handed over,
+# `queue` emptied, and nothing ever came back, while /health still said
+# "pollers: 1". The tell was `polls` frozen at 1179.
+#
+# So: remember the connection each command went to, and on a caller's timeout
+# close the connections involved. The extension's fetch then fails at once, its
+# poll loop catches, sleeps a second and re-polls — which is the whole recovery
+# path it already has. Commands are NOT replayed: a retried click is worse than a
+# reported failure.
+POLLER_CONNS: set = set()
+POLLERS_LOCK = threading.Lock()
+INFLIGHT: dict = {}
+
+
+def _drop_pollers(conns) -> int:
+    """Close poller connections so the extension is forced to poll again."""
+    n = 0
+    for c in list(conns):
+        try:
+            c.shutdown(socket.SHUT_RDWR)
+        except Exception:
+            pass
+        try:
+            c.close()
+            n += 1
+        except Exception:
+            pass
+    return n
+
+
+def drop_stalled(cid: str | None = None) -> int:
+    """Close the connection that swallowed `cid`, plus every waiting poller."""
+    conns = []
+    if cid:
+        with POLLERS_LOCK:
+            dead = INFLIGHT.pop(cid, None)
+        if dead is not None:
+            conns.append(dead)
+    with POLLERS_LOCK:
+        conns.extend(POLLER_CONNS)
+        POLLER_CONNS.clear()
+    return _drop_pollers(conns)
+
+# Local shared secret (hardening 2026-11-20): every command/result path requires
+# the x-bridge-token header. Fail closed at startup when the file is missing.
+TOKEN_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, ".bridge-token")
+
+
+def _load_token() -> str:
+    try:
+        with open(TOKEN_PATH, encoding="utf-8") as fh:
+            tok = fh.read().strip()
+    except OSError:
+        tok = ""
+    if not tok:
+        raise SystemExit(f"bridge token missing or empty: {TOKEN_PATH} (create with: openssl rand -hex 24, chmod 600)")
+    return tok
+
+
+TOKEN = _load_token()
+
 
 def enqueue(cmd: dict) -> str:
     cid = cmd.get("id") or uuid.uuid4().hex[:12]
@@ -54,7 +124,13 @@ def wait_result(cid: str, timeout: float) -> dict:
         while cid not in results:
             left = deadline - time.time()
             if left <= 0:
-                return {"ok": False, "error": "timeout waiting for extension"}
+                # Nothing came back. Do not sit here believing in this poller.
+                dropped = drop_stalled(cid)
+                return {
+                    "ok": False,
+                    "error": "timeout waiting for extension",
+                    "dropped_pollers": dropped,
+                }
             cond.wait(min(left, 0.5))
         return results.pop(cid)
 
@@ -67,9 +143,11 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(code)
         self.send_header("content-type", "application/json")
         self.send_header("content-length", str(len(body)))
-        self.send_header("access-control-allow-origin", "*")
         self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
     def _read_json(self) -> dict:
         n = int(self.headers.get("content-length") or 0)
@@ -79,13 +157,14 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             return {}
 
-    def do_OPTIONS(self):
-        self.send_response(204)
-        self.send_header("access-control-allow-origin", "*")
-        self.send_header("access-control-allow-methods", "GET, POST, OPTIONS")
-        self.send_header("access-control-allow-headers", "content-type")
-        self.send_header("content-length", "0")
-        self.end_headers()
+    def _authed(self) -> bool:
+        return hmac.compare_digest(self.headers.get("x-bridge-token") or "", TOKEN)
+
+    def _forbidden(self) -> None:
+        self._json(403, {"ok": False, "error": "forbidden: missing or bad x-bridge-token"})
+
+    # No do_OPTIONS: cross-origin preflights fail, so malicious webpages cannot
+    # reach the bridge. The extension is CORS-exempt via MV3 host_permissions.
 
     def do_GET(self):
         if self.path.startswith("/health"):
@@ -96,14 +175,21 @@ class Handler(BaseHTTPRequestHandler):
                 "pollers": LAST_POLL["open"],
                 "polls": LAST_POLL["count"],
                 "last_poll_seconds_ago": round(age, 1) if age is not None else None,
+                "inflight": len(INFLIGHT),
             })
         if self.path.startswith("/events"):
+            if not self._authed():
+                return self._forbidden()
             return self._json(200, {"events": events[-50:]})
         if self.path.startswith("/cmd"):
+            if not self._authed():
+                return self._forbidden()
             # Long-poll: hand the extension one command, or 204 after QUEUE_WAIT_S.
             LAST_POLL["at"] = time.time()
             LAST_POLL["count"] += 1
             LAST_POLL["open"] += 1
+            with POLLERS_LOCK:
+                POLLER_CONNS.add(self.connection)
             try:
                 deadline = time.time() + QUEUE_WAIT_S
                 with cond:
@@ -112,20 +198,27 @@ class Handler(BaseHTTPRequestHandler):
                         if left <= 0:
                             self.send_response(204)
                             self.send_header("content-length", "0")
-                            self.send_header("access-control-allow-origin", "*")
                             self.end_headers()
                             return
                         cond.wait(left)
                     cmd = queue.pop(0)
+                with POLLERS_LOCK:
+                    INFLIGHT[cmd.get("id")] = self.connection
                 return self._json(200, cmd)
             finally:
                 LAST_POLL["open"] -= 1
+                with POLLERS_LOCK:
+                    POLLER_CONNS.discard(self.connection)
         self._json(404, {"error": "not found"})
 
     def do_POST(self):
+        if self.path.startswith(("/result", "/report", "/request")) and not self._authed():
+            return self._forbidden()
         payload = self._read_json()
         if self.path.startswith("/result"):
             cid = payload.get("id")
+            with POLLERS_LOCK:
+                INFLIGHT.pop(cid, None)
             with cond:
                 results[cid] = payload
                 cond.notify_all()
@@ -155,7 +248,9 @@ def serve() -> None:
 # ---------- CLI ----------
 def _post(path: str, payload: dict, timeout: float = CALL_WAIT_S + 10) -> dict:
     req = urllib.request.Request(
-        BASE + path, data=json.dumps(payload).encode(), headers={"content-type": "application/json"}
+        BASE + path,
+        data=json.dumps(payload).encode(),
+        headers={"content-type": "application/json", "x-bridge-token": TOKEN},
     )
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return json.loads(r.read() or b"{}")
