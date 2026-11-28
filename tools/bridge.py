@@ -240,9 +240,32 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
+def _already_serving() -> bool:
+    """True when a healthy bridge already owns the port (28 Nov: two starts raced and one crashed)."""
+    try:
+        with urllib.request.urlopen(BASE + "/health", timeout=2) as r:
+            return bool(json.loads(r.read() or b"{}").get("ok"))
+    except Exception:
+        return False
+
+
 def serve() -> None:
+    # One bridge only. The extension long-polls a single port, so a second
+    # instance would split the queue and hand commands to the wrong one — it is
+    # not a capacity problem that more ports could solve. If the port is taken
+    # by a healthy bridge, this start is redundant: say so and leave quietly
+    # instead of dying on EADDRINUSE with a traceback.
+    if _already_serving():
+        print(f"bridge already running on {BASE} — nothing to do", flush=True)
+        return
+    try:
+        httpd = ThreadingHTTPServer((HOST, PORT), Handler)
+    except OSError as e:
+        print(f"bridge could not bind {BASE}: {e} "
+              f"(is another copy running? check {BASE}/health)", flush=True)
+        raise SystemExit(1)
     print(f"bridge on {BASE}  (extension must be loaded in Dia)", flush=True)
-    ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()
+    httpd.serve_forever()
 
 
 # ---------- CLI ----------
