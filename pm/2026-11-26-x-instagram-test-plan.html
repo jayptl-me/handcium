@@ -1,0 +1,357 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>X and Instagram test plan</title>
+<style>
+/* Soft Clay house look (Jay's pick, 15 Nov 2026): the palette, radii and clay
+   shadows of notes.jayptl.me, read from its live CSS that day. Labels and tags
+   sit on their own row under each option's text. System fonts only: no network. */
+:root{
+ --bg:#eaf2fb;--ink:#212529;--ink-soft:#3f464d;--ink-faint:#596068;
+ --surface:#f5f9fe;--sunk:#e3edf8;--accent:#1976d2;--accent-soft:#dcebfb;--accent-ink:#0d47a1;
+ --chip:#d6f3f6;--chip-ink:#003c42;--amber:#fff3cf;--amber-ink:#7a3a0b;
+ --clay:14px 16px 32px rgba(25,118,210,.16),-10px -10px 24px rgba(255,255,255,.9),inset 6px 6px 12px rgba(255,255,255,.85),inset -8px -10px 16px rgba(25,118,210,.12);
+ --clay-sm:6px 7px 14px rgba(25,118,210,.14),-5px -5px 12px rgba(255,255,255,.85);
+ --press:6px 7px 14px rgba(25,118,210,.16),-5px -5px 12px rgba(255,255,255,.85),inset 8px 8px 16px rgba(25,118,210,.14),inset -4px -4px 10px rgba(255,255,255,.8);
+}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){
+ --bg:#0b0f12;--ink:#f1f3f5;--ink-soft:#d5dadf;--ink-faint:#adb5bd;
+ --surface:#141b20;--sunk:#10161a;--accent:#4dd6e2;--accent-soft:#163238;--accent-ink:#b3edf2;
+ --chip:#123238;--chip-ink:#b3edf2;--amber:#3a2c12;--amber-ink:#f6d58f;
+ --clay:0 18px 40px rgba(0,0,0,.55),inset 0 1px 0 rgba(255,255,255,.12);
+ --clay-sm:0 8px 20px rgba(0,0,0,.5),inset 0 1px 0 rgba(255,255,255,.1);
+ --press:inset 0 0 0 1px rgba(77,214,226,.55),0 0 18px rgba(0,184,204,.18)}}
+:root[data-theme="dark"]{
+ --bg:#0b0f12;--ink:#f1f3f5;--ink-soft:#d5dadf;--ink-faint:#adb5bd;
+ --surface:#141b20;--sunk:#10161a;--accent:#4dd6e2;--accent-soft:#163238;--accent-ink:#b3edf2;
+ --chip:#123238;--chip-ink:#b3edf2;--amber:#3a2c12;--amber-ink:#f6d58f;
+ --clay:0 18px 40px rgba(0,0,0,.55),inset 0 1px 0 rgba(255,255,255,.12);
+ --clay-sm:0 8px 20px rgba(0,0,0,.5),inset 0 1px 0 rgba(255,255,255,.1);
+ --press:inset 0 0 0 1px rgba(77,214,226,.55),0 0 18px rgba(0,184,204,.18)}
+*{box-sizing:border-box}
+html,body{overflow-x:hidden}
+body{margin:0;background:var(--bg);color:var(--ink);font:400 17px/1.65 -apple-system,BlinkMacSystemFont,"IBM Plex Sans","Segoe UI",system-ui,sans-serif;-webkit-font-smoothing:antialiased}
+main{max-width:780px;margin:0 auto;padding:32px 16px 180px}
+h1{font:700 34px/1.12 -apple-system,BlinkMacSystemFont,"Space Grotesk","Segoe UI",sans-serif;letter-spacing:-.02em;margin:8px 0 12px}
+h2{font-size:14px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:var(--ink-faint);margin:48px 6px 4px}
+.mono{font:13px/1.4 ui-monospace,"IBM Plex Mono",Menlo,monospace;color:var(--ink-faint)}
+.lead{color:var(--ink-soft);margin:0;max-width:62ch}
+.plate{background:var(--amber);color:var(--amber-ink);border-radius:30px;box-shadow:var(--clay);padding:18px 22px;margin:24px 0 8px}
+.plate b{display:block;font-size:18px}
+.plate .count{display:inline-block;background:var(--surface);color:var(--accent-ink);border-radius:999px;padding:2px 12px;margin-top:6px;font-weight:700;font-size:14px}
+.plate p{margin:8px 0 0;font-size:15px;color:var(--ink-soft)}
+.q{background:var(--surface);border-radius:30px;box-shadow:var(--clay);padding:24px 22px 20px;margin:20px 0}
+.q h3{margin:0 0 4px;font-size:20px;line-height:1.35;letter-spacing:-.01em}
+.ctx{color:var(--ink-soft);margin:0 0 6px;font-size:16px}
+.many{display:inline-block;font-size:12px;font-weight:700;letter-spacing:.05em;text-transform:uppercase;color:var(--accent-ink);background:var(--accent-soft);border-radius:999px;padding:2px 10px;margin-left:6px;vertical-align:3px}
+.opt{display:block;width:100%;text-align:left;background:var(--surface);color:var(--ink);border:2px solid transparent;border-radius:20px;box-shadow:var(--clay-sm);padding:14px 16px 14px 50px;margin:14px 0 0;font:inherit;cursor:pointer;position:relative;transition:box-shadow .15s,border-color .15s,background .15s}
+.opt::before{content:"";position:absolute;left:16px;top:17px;width:20px;height:20px;border-radius:7px;background:var(--sunk);box-shadow:inset 2px 2px 5px rgba(25,118,210,.18)}
+.opt .t{display:block;font-size:17px;font-weight:650;line-height:1.4;color:var(--ink)}
+.opt .d{display:block;font-size:16px;line-height:1.55;color:var(--ink-soft);margin-top:4px}
+.opt .meta{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px}
+.opt .meta:empty{display:none}
+.opt:hover{border-color:var(--accent-soft)}
+.opt.on{background:var(--accent-soft);border-color:var(--accent);box-shadow:var(--press)}
+.opt.on::before{background:var(--accent);box-shadow:none}
+.opt.on::after{content:"";position:absolute;left:16px;top:17px;width:20px;height:20px;background:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20'%3E%3Cpath d='M5 10.5l3.2 3.2L15 6.8' fill='none' stroke='%23fff' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") center/20px 20px no-repeat}
+.opt:focus-visible,textarea:focus-visible,#copy:focus-visible{outline:3px solid var(--accent);outline-offset:3px}
+.rec,.pred,.tag{display:inline-block;font-size:12.5px;font-weight:650;border-radius:999px;padding:2px 11px;line-height:1.6}
+.rec{background:var(--accent);color:#fff}
+.pred{background:var(--chip);color:var(--chip-ink)}
+.tag{background:var(--sunk);color:var(--ink-soft)}
+.opt.on .tag,.opt.on .pred{background:var(--surface)}
+textarea{width:100%;min-height:48px;margin-top:14px;border:0;border-radius:20px;background:var(--sunk);box-shadow:inset 3px 3px 8px rgba(25,118,210,.12);color:var(--ink);font:inherit;font-size:16px;padding:12px 14px;resize:vertical}
+textarea::placeholder{color:var(--ink-faint)}
+table{border-collapse:separate;border-spacing:0;width:100%;max-width:100%;font-size:15px;margin:6px 0 10px;border-radius:20px;overflow:hidden;box-shadow:var(--clay-sm)}
+/* A three-column comparison cannot stack readably, so at phone width it scrolls
+   sideways instead of squeezing 'Behaviour' into 'Behav iour'. */
+.tw{overflow-x:auto;-webkit-overflow-scrolling:touch;margin:6px 0 10px}
+.tw table{min-width:520px;margin:0}
+td,th{padding:8px 12px;text-align:left;vertical-align:top;word-break:break-word;border-bottom:1px solid var(--sunk)}
+th{background:var(--sunk);font-weight:650}
+.bar{position:sticky;bottom:12px;background:var(--surface);border-radius:30px;box-shadow:var(--clay);padding:14px 16px;margin-top:36px;display:flex;flex-direction:column;gap:10px}
+#copy{background:var(--accent);color:#fff;border:0;border-radius:999px;padding:12px 22px;font:inherit;font-weight:700;cursor:pointer;box-shadow:8px 10px 20px rgba(21,101,192,.32),inset 4px 5px 8px rgba(255,255,255,.35),inset -5px -6px 10px rgba(13,71,161,.45);align-self:flex-start}
+#out{height:76px;min-height:0;font:13px/1.45 ui-monospace,Menlo,monospace;white-space:pre;overflow:auto}
+.plan{background:var(--surface);border-radius:30px;box-shadow:var(--clay-sm);padding:20px 22px;margin:16px 0}
+.plan h4{margin:0 0 8px;font-size:17px;letter-spacing:-.01em}
+.plan ol{margin:0;padding-left:22px}
+.plan li{margin:4px 0;color:var(--ink-soft)}
+.plan li b{color:var(--ink);font-weight:650}
+.stop{background:var(--amber);color:var(--amber-ink);border-radius:22px;padding:14px 18px;margin:14px 0;font-size:16px}
+.stop b{display:block;margin-bottom:4px}
+@media (max-width:520px){h1{font-size:28px}.q{padding:20px 16px 16px;border-radius:24px}.opt{padding-left:46px}}
+@media print{body{background:#fff}.q,.plate,.bar,.opt,.plan{box-shadow:none;border:1px solid #c8d6e5}.bar{position:static}.opt{break-inside:avoid}}
+</style>
+</head>
+<body>
+<main>
+<p class="mono">dia-mcp · Thursday 26 Nov 2026 · the X and Instagram test, before it runs</p>
+<h1>The plan before I touch X or Instagram</h1>
+<p class="lead">Two things you asked for are hard rules here: I will not send a message, reply or DM to anyone, and I will not run a single step on either site until you answer this page. Below is the exact walk I would take, what "humanized" means in real terms, and where I stop. Every question takes several picks.</p>
+<div class="plate"><b>Your move: 17 picks</b><span class="count" id="counter">0 of 17 answered</span><p>Every question I have is on this one page. Nothing runs until you press copy and paste the block back. If you pick nothing, nothing happens.</p></div>
+
+<h2>1 · The honest position first</h2>
+<div class="plan">
+<h4>Humanizing makes automation less obvious. It does not make it safe.</h4>
+<p style="margin:0;color:var(--ink-soft)">Both sites actively look for exactly this. The risk is not zero at any speed, and I cannot promise you won't be flagged. What I can do is keep the footprint smaller than a normal person's own browsing: slow, few actions, read-only, and gone in minutes. The one truly safe option is the logged-out page, which proves the reading and the screenshots but not the logged-in feed.</p>
+</div>
+
+<h2>2 · The walk I would take</h2>
+<div class="plan">
+<h4>X, read-only</h4>
+<ol>
+<li>Open <b>x.com/home</b> in my own tab, brought to the front. Never your tab.</li>
+<li>Wait for the timeline, then <b>pause 2 to 5 seconds</b> before doing anything, the way a person reads.</li>
+<li>Read the visible posts: count them, note the top three authors, keep the text.</li>
+<li>Scroll down <b>three times</b>, with pauses of 1.5 to 4 seconds between and variable wheel speed.</li>
+<li>Take <b>four screenshots</b>: wide light, wide dark, phone light, phone dark.</li>
+<li>Open <b>one public post</b> to prove a thread reads, then go back.</li>
+<li>Close my tab and detach.</li>
+</ol>
+</div>
+<div class="plan">
+<h4>Instagram, read-only and lighter</h4>
+<ol>
+<li>Open <b>instagram.com</b> in my own tab.</li>
+<li>Wait for the feed, pause, then read what is visible.</li>
+<li>Scroll <b>twice</b>, gently.</li>
+<li>Take <b>two screenshots</b>: phone and wide, light and dark.</li>
+<li>Stop. No profile visits, no stories, no reels — those are the most-watched signals.</li>
+</ol>
+</div>
+
+<h2>3 · What "humanized" means, in real terms</h2>
+<div class="tw"><table>
+<tr><th>Behaviour</th><th>What it does now</th><th>What it becomes</th></tr>
+<tr><td>Mouse movement</td><td><b>Teleports.</b> One jump straight onto the target — the single clearest machine tell.</td><td>A curved path of 12 to 25 points, speed varying, a slight overshoot and correction, 300 to 900 ms per move.</td></tr>
+<tr><td>Typing</td><td>Already human: per-key jitter and word pauses, and it reports any dropped character.</td><td>Kept as is.</td></tr>
+<tr><td>Scrolling</td><td>Jumps to a position.</td><td>Variable wheel steps of 90 to 180 px with momentum, and now and then a small scroll back.</td></tr>
+<tr><td>Pauses</td><td>None between steps.</td><td>1.5 to 4 seconds, randomised, longer after a scroll.</td></tr>
+<tr><td>Volume</td><td>Unbounded.</td><td>A hard cap on actions and minutes, one tab per site, never two at once, never the same sequence twice.</td></tr>
+</table></div>
+<p class="lead" style="margin-top:10px">That is one small build: the human mouse path and the variable wheel. Everything else already exists.</p>
+
+<h2>4 · What I never do without asking you</h2>
+<div class="plan">
+<div class="tw"><table>
+<tr><th>Never, on either site</th><th>Why</th></tr>
+<tr><td>Send, reply, comment, quote or DM anyone</td><td>Your instruction, and my rule</td></tr>
+<tr><td>Like, follow, repost, save or bookmark</td><td>Each one is a public act on your account</td></tr>
+<tr><td>Post, story, reel or profile change</td><td>Outward and permanent</td></tr>
+<tr><td>Type your password, or log in for you</td><td>I use the session you already have, or nothing</td></tr>
+<tr><td>Open a second tab on the same site</td><td>Two sessions is itself a signal</td></tr>
+<tr><td>Report success from a page I did not actually read</td><td>A screenshot I cannot explain is not proof</td></tr>
+</table></div>
+</div>
+
+<div class="stop"><b>Where I stop, immediately, without asking</b>
+A captcha, "verify it's you", "unusual activity", a temporary lock, a forced logout, or a redirect to a login page. I close my tab, keep the screenshot of what appeared, and tell you plainly. I never retry through a challenge.</div>
+
+<h2>5 · The test itself</h2>
+
+<div class="q" id="q1" data-title="Whose account">
+<h3>Q1. Whose account does the test use?</h3>
+<p class="ctx">This is the real fork. An account you have used normally for months, reading slowly, looks unremarkable. A brand-new account doing the same gets flagged far faster, especially on Instagram.</p>
+<button class="opt" data-k="A"><span class="t">A. Your own session, already logged in inside Dia</span><span class="d">I open a tab of my own inside the session that is already there. No password, no login screen. Smallest footprint of the logged-in options, and it proves the real feed.</span><span class="meta"><span class="rec">Recommended</span><span class="pred">Your likely pick</span><span class="tag">risk</span></span></button>
+<button class="opt" data-k="B"><span class="t">B. A throwaway account you make</span><span class="d">Keeps your real account out of it entirely, at the cost of a new account looking suspicious on its own, and you having to make it and sign in.</span><span class="meta"><span class="tag">cost</span></span></button>
+<button class="opt" data-k="C"><span class="t">C. Not logged in at all: the public pages only</span><span class="d">Zero risk to any account. Proves reading, scrolling, screenshots and the plain-English matching, but not what a logged-in feed looks like, and Instagram shows very little logged out.</span><span class="meta"><span class="tag">risk</span><span class="tag">value</span></span></button>
+<button class="opt" data-k="N"><span class="t">None of these</span><span class="d">Say what instead in the note box.</span><span class="meta"></span></button>
+<textarea data-note placeholder="Note (optional)"></textarea>
+</div>
+
+<div class="q" id="q2" data-title="Which site first">
+<h3>Q2. Which site, and in what order?</h3>
+<p class="ctx">They are not equal. X tolerates gentle reading fairly well. Instagram watches scrolling and profile visits much harder and locks accounts faster, so it deserves its own decision.</p>
+<button class="opt" data-k="A"><span class="t">A. X first; Instagram only if X comes back clean</span><span class="d">One site per pass, so a problem on one never contaminates the other. I report X, then you say whether Instagram goes ahead.</span><span class="meta"><span class="rec">Recommended</span><span class="pred">Your likely pick</span><span class="tag">risk</span></span></button>
+<button class="opt" data-k="B"><span class="t">B. Both in one pass, X then Instagram</span><span class="d">Faster, one report at the end. If something goes wrong on Instagram you find out after both have run.</span><span class="meta"><span class="tag">value</span></span></button>
+<button class="opt" data-k="C"><span class="t">C. X only for now</span><span class="d">Prove the technique on the friendlier site and leave Instagram alone until you ask again.</span><span class="meta"><span class="tag">risk</span></span></button>
+<button class="opt" data-k="D"><span class="t">D. Instagram only for now</span><span class="d">The harder test first, on the theory that if it holds here it holds anywhere.</span><span class="meta"><span class="tag">risk</span></span></button>
+<textarea data-note placeholder="Note (optional)"></textarea>
+</div>
+
+<div class="q" id="q3" data-title="How cautious">
+<h3>Q3. How light should the footprint be?</h3>
+<p class="ctx">More proof costs more actions. These are the caps I would hold myself to, counted per site.</p>
+<button class="opt" data-k="A"><span class="t">A. Careful: about 20 actions, under 6 minutes, one scroll burst at a time</span><span class="d">Enough for the feed, three scrolls, one post and four screenshots. Reads like a person who opened a tab, looked, and left.</span><span class="meta"><span class="rec">Recommended</span><span class="pred">Your likely pick</span><span class="tag">risk</span></span></button>
+<button class="opt" data-k="B"><span class="t">B. Very light: about 8 actions, under 2 minutes, screenshots only</span><span class="d">No scrolling beyond what the first screen shows and no post opened. The least it is possible to learn anything from.</span><span class="meta"><span class="tag">risk</span></span></button>
+<button class="opt" data-k="C"><span class="t">C. Normal: about 40 actions, up to 12 minutes</span><span class="d">Adds a second timeline refresh, a profile read and a search. Better proof, a noticeably larger footprint.</span><span class="meta"><span class="tag">risk</span><span class="tag">value</span></span></button>
+<textarea data-note placeholder="Note (optional)"></textarea>
+</div>
+
+<div class="q" id="q4" data-title="First sign of trouble">
+<h3>Q4. When something looks off, what do I do?</h3>
+<p class="ctx">There is a difference between a soft nudge and a hard block. What I never do is push through a challenge.</p>
+<button class="opt" data-k="A"><span class="t">A. Stop at the very first thing and tell you</span><span class="d">A rate-limit toast, a slow load, a "checking your browser" flash: I stop, screenshot it and report. Costs the test, keeps the account.</span><span class="meta"><span class="rec">Recommended</span><span class="pred">Your likely pick</span><span class="tag">risk</span></span></button>
+<button class="opt" data-k="B"><span class="t">B. Stop only on a hard block; continue past a soft toast</span><span class="d">A "something went wrong, retry" banner is common on both sites for real people too. Gets more done, accepts a little more risk.</span><span class="meta"><span class="tag">risk</span></span></button>
+<button class="opt" data-k="C"><span class="t">C. Screenshot everything unusual and keep going, report at the end</span><span class="d">Fastest to a full picture, and the most exposure.</span><span class="meta"><span class="tag">risk</span></span></button>
+<textarea data-note placeholder="Note (optional)"></textarea>
+</div>
+
+<div class="q" id="q5" data-title="Build the mouse first">
+<h3>Q5. Do I build the human mouse before going near them?</h3>
+<p class="ctx">Today the pointer jumps straight onto a target. That is the most obvious machine tell we have, and it is one small build.</p>
+<button class="opt" data-k="A"><span class="t">A. Build it first and prove it on a local page</span><span class="d">Curved paths, variable speed, overshoot and correction, variable wheel. Proved on a fixture page where a wrong click costs nothing, then used on X. Adds a short step before the test.</span><span class="meta"><span class="rec">Recommended</span><span class="pred">Your likely pick</span><span class="tag">value</span></span></button>
+<button class="opt" data-k="B"><span class="t">B. Test with what exists, add the mouse after</span><span class="d">Faster to a real answer, with the jumpy pointer on the real site. The extractions and screenshots would still be true.</span><span class="meta"><span class="tag">risk</span></span></button>
+<button class="opt" data-k="C"><span class="t">C. Skip mouse movement entirely: keyboard, scroll and reading only</span><span class="d">Never move the pointer at all on those sites. Fewest tells of all, but no clicking, so no opening a post or a tab strip.</span><span class="meta"><span class="tag">risk</span></span></button>
+<textarea data-note placeholder="Note (optional)"></textarea>
+</div>
+
+<div class="q" id="q6" data-title="What it must prove">
+<h3>Q6. What does a successful test have to show? <span class="many">pick several</span></h3>
+<p class="ctx">Everything below is read-only. I would keep the evidence in a folder and send you the pictures.</p>
+<button class="opt" data-k="A"><span class="t">A. The timeline actually reads — real post text, authors, counts</span><span class="d">The core of it: the extension pulls what is on screen as text you can check against the screen.</span><span class="meta"><span class="rec">Recommended</span><span class="tag">value</span></span></button>
+<button class="opt" data-k="B"><span class="t">B. Scrolling works and new posts load</span><span class="d">Proves the variable wheel and that the page keeps feeding content instead of freezing.</span><span class="meta"><span class="rec">Recommended</span></span></button>
+<button class="opt" data-k="C"><span class="t">C. Screenshots, light and dark, at phone and wide width</span><span class="d">Four per site from one call, and I check the site really changed theme rather than assuming.</span><span class="meta"><span class="rec">Recommended</span><span class="tag">value</span></span></button>
+<button class="opt" data-k="D"><span class="t">D. One public post opened and its thread read</span><span class="d">Proves a click on a real control actually navigates, not just that a coordinate was hit.</span><span class="meta"><span class="rec">Recommended</span></span></button>
+<button class="opt" data-k="E"><span class="t">E. Plain English on the real site: "scroll down and read the top post"</span><span class="d">The matcher resolving against a real, messy, real-world page rather than a fixture. The second run must come back from the learned cache.</span><span class="meta"><span class="rec">Recommended</span><span class="tag">value</span></span></button>
+<button class="opt" data-k="F"><span class="t">F. A short video of the X walk</span><span class="d">Thirty seconds or so, so you can see it with your own eyes instead of trusting my description.</span><span class="meta"><span class="tag">value</span></span></button>
+<textarea data-note placeholder="Note (optional)"></textarea>
+</div>
+
+<div class="q" id="q7" data-title="Video">
+<h3>Q7. Video proof?</h3>
+<p class="ctx">One honest limit: the recording captures the page, not the pointer. The cursor's path will not appear in the video — the frames come from the browser's own paint stream. What the video proves is that the page moved calmly; the pointer's path is proved by its logged coordinates instead.</p>
+<button class="opt" data-k="A"><span class="t">A. Yes, the X walk only, kept short</span><span class="d">One recording of the X pass. Instagram stays screenshot-only, because the longer something runs the more it is watched.</span><span class="meta"><span class="rec">Recommended</span><span class="tag">value</span></span></button>
+<button class="opt" data-k="B"><span class="t">B. Both sites recorded</span><span class="d">A fuller picture, and a longer session on each.</span><span class="meta"><span class="tag">risk</span></span></button>
+<button class="opt" data-k="C"><span class="t">C. No video, screenshots are enough</span><span class="d">Shortest sessions of all.</span><span class="meta"><span class="tag">risk</span></span></button>
+<textarea data-note placeholder="Note (optional)"></textarea>
+</div>
+
+<div class="q" id="q8" data-title="If Instagram objects">
+<h3>Q8. If Instagram asks me to log in or check something mid-way</h3>
+<p class="ctx">This is the most likely single outcome of the pair, so it is worth deciding now rather than at the moment.</p>
+<button class="opt" data-k="A"><span class="t">A. Abandon Instagram there and keep the X result</span><span class="d">One attempt, no retry, and I report exactly what appeared so you can decide what to do about your account.</span><span class="meta"><span class="rec">Recommended</span><span class="pred">Your likely pick</span><span class="tag">risk</span></span></button>
+<button class="opt" data-k="B"><span class="t">B. Try once more, slowly, then stop</span><span class="d">One careful retry in case it was a transient check. A second attempt after a challenge is itself a signal.</span><span class="meta"><span class="tag">risk</span></span></button>
+<button class="opt" data-k="C"><span class="t">C. Stop everything, both sites, and wait for you</span><span class="d">Nothing further on either site that day.</span><span class="meta"><span class="tag">risk</span></span></button>
+<textarea data-note placeholder="Note (optional)"></textarea>
+</div>
+
+<h2>6 · Access and timing</h2>
+
+<div class="q" id="q9" data-title="Signed in now">
+<h3>Q9. Are you signed in to both, right now, in this Dia profile?</h3>
+<p class="ctx">If one of them is signed out, nothing I do there works, and only you can sign in — I will not type your password.</p>
+<button class="opt" data-k="A"><span class="t">A. Both, yes</span><span class="d">X and Instagram are already logged in in the profile the extension is loaded into.</span><span class="meta"><span class="rec">Recommended</span><span class="pred">Your likely pick</span></span></button>
+<button class="opt" data-k="B"><span class="t">B. X only</span><span class="d">Instagram is signed out, so it drops to the public pages or waits.</span><span class="meta"></span></button>
+<button class="opt" data-k="C"><span class="t">C. Instagram only</span><span class="d">X is signed out, so it drops to the public pages or waits.</span><span class="meta"></span></button>
+<button class="opt" data-k="D"><span class="t">D. Neither — I'll sign in first and tell you</span><span class="d">Nothing runs until you say it's done.</span><span class="meta"></span></button>
+<textarea data-note placeholder="Note (optional)"></textarea>
+</div>
+
+<div class="q" id="q10" data-title="Checking the login state">
+<h3>Q10. May I load each site once, silently, just to see which state it is in?</h3>
+<p class="ctx">One page load, no scroll and no click, reading only whether a feed or a login form came back. It is still a request from your account, which is why I am asking rather than doing it.</p>
+<button class="opt" data-k="A"><span class="t">A. Yes, one silent load per site before the real pass</span><span class="d">Removes the guesswork from Q9. Costs one request per site and nothing else.</span><span class="meta"><span class="rec">Recommended</span><span class="tag">risk</span></span></button>
+<button class="opt" data-k="B"><span class="t">B. No — take my answer to Q9 as it is</span><span class="d">If I am wrong, the pass fails early and I report it rather than acting differently.</span><span class="meta"><span class="tag">risk</span></span></button>
+<button class="opt" data-k="C"><span class="t">C. Only check the one you are testing first</span><span class="d">Half the requests, and the second site is checked only when its turn comes.</span><span class="meta"><span class="tag">risk</span></span></button>
+<textarea data-note placeholder="Note (optional)"></textarea>
+</div>
+
+<div class="q" id="q11" data-title="Challenge tab">
+<h3>Q11. If a challenge appears, leave the tab up for you or close it?</h3>
+<p class="ctx">A checkpoint is often easier to clear in a tab you can see and touch yourself. Closing it means starting fresh later.</p>
+<button class="opt" data-k="A"><span class="t">A. Leave it open and focused, and tell me to solve it</span><span class="d">You finish it yourself in the tab that is already there, which is what a person would do. I touch nothing further on that site.</span><span class="meta"><span class="rec">Recommended</span><span class="pred">Your likely pick</span></span></button>
+<button class="opt" data-k="B"><span class="t">B. Close it immediately and report</span><span class="d">Leaves no half-solved checkpoint behind, but you start from scratch later.</span><span class="meta"></span></button>
+<button class="opt" data-k="C"><span class="t">C. Leave it open in the background, not focused</span><span class="d">Out of your way until you choose to look.</span><span class="meta"></span></button>
+<textarea data-note placeholder="Note (optional)"></textarea>
+</div>
+
+<div class="q" id="q12" data-title="When to run it">
+<h3>Q12. When should it run?</h3>
+<p class="ctx">A burst of activity at an hour you never browse is its own signal. The same reading at your usual hour is unremarkable.</p>
+<button class="opt" data-k="A"><span class="t">A. At an hour you normally browse — tell me which</span><span class="d">The least unusual thing an account can do is be used when it is usually used. Name the window in the box and I wait for it.</span><span class="meta"><span class="rec">Recommended</span><span class="pred">Your likely pick</span><span class="tag">risk</span></span></button>
+<button class="opt" data-k="B"><span class="t">B. Right now, whatever the hour</span><span class="d">Fastest, and the honest trade is a slightly odder time for a small amount of activity.</span><span class="meta"><span class="tag">value</span></span></button>
+<button class="opt" data-k="C"><span class="t">C. It makes no difference, use your judgement</span><span class="d">I will run it at your machine's current hour and say what that was.</span><span class="meta"></span></button>
+<textarea data-note placeholder="Note (optional)"></textarea>
+</div>
+
+<h2>7 · Proving the guards</h2>
+
+<div class="q" id="q13" data-title="Proving it refuses">
+<h3>Q13. Should I prove the tool refuses to like, reply or send?</h3>
+<p class="ctx">A promise is not evidence. I can point it at a Like button and a Reply box, let it work out what they are, and confirm it declines to act. Nothing is clicked, nothing is typed. That turns "I won't" into something you can look at.</p>
+<button class="opt" data-k="A"><span class="t">A. Yes — resolve them, then prove the refusal</span><span class="d">The guard is tested on the real control rather than on a fixture. The most useful single result of the whole pass if you care about not being banned for the wrong reason.</span><span class="meta"><span class="rec">Recommended</span><span class="pred">Your likely pick</span><span class="tag">value</span></span></button>
+<button class="opt" data-k="B"><span class="t">B. No — don't so much as look at those controls</span><span class="d">Resolving is read-only, but you may prefer they are never touched at all.</span><span class="meta"></span></button>
+<button class="opt" data-k="C"><span class="t">C. Yes, and also prove the message composer refuses to type</span><span class="d">Adds the DM box opening and a typing attempt that must be blocked before a single character lands.</span><span class="meta"><span class="tag">risk</span><span class="tag">value</span></span></button>
+<textarea data-note placeholder="Note (optional)"></textarea>
+</div>
+
+<h2>8 · What comes back to you</h2>
+
+<div class="q" id="q14" data-title="The posts I read">
+<h3>Q14. Do I keep the posts I read, or only counts?</h3>
+<p class="ctx">Your timeline is other people's words, not yours. Some of it I need in order to show you I read it correctly.</p>
+<button class="opt" data-k="A"><span class="t">A. Keep the first five posts as a sample, with authors, and nothing else</span><span class="d">Enough for you to hold the file beside the screenshot and check it. A mobile screenshot holds about five posts anyway.</span><span class="meta"><span class="rec">Recommended</span><span class="pred">Your likely pick</span><span class="tag">value</span></span></button>
+<button class="opt" data-k="B"><span class="t">B. Counts and authors only, never the text</span><span class="d">The smallest footprint on other people's content. You judge from the screenshot alone.</span><span class="meta"><span class="tag">risk</span></span></button>
+<button class="opt" data-k="C"><span class="t">C. Everything visible, so nothing is left out</span><span class="d">The fullest check of the reading, and the most of other people's text stored on disk.</span><span class="meta"><span class="tag">risk</span></span></button>
+<textarea data-note placeholder="Note (optional)"></textarea>
+</div>
+
+<div class="q" id="q15" data-title="Screenshots of your feed">
+<h3>Q15. The screenshots show who you follow. Keep them, crop them, or delete them?</h3>
+<p class="ctx">They stay on this Mac, in a folder, and go nowhere else. Crop to the content column and the sidebar of suggested accounts is gone.</p>
+<button class="opt" data-k="A"><span class="t">A. Keep them full, in a local folder</span><span class="d">They are your own captures of your own account on your own machine, and the full frame is the honest evidence.</span><span class="meta"><span class="rec">Recommended</span><span class="pred">Your likely pick</span></span></button>
+<button class="opt" data-k="B"><span class="t">B. Keep them cropped to the content column</span><span class="d">Drops the "who to follow" strip and the sidebars. Slightly less context, less of your network visible.</span><span class="meta"><span class="tag">risk</span></span></button>
+<button class="opt" data-k="C"><span class="t">C. Delete them after I have read them; describe only</span><span class="d">Nothing visual survives. You have to take my description of what was on screen.</span><span class="meta"><span class="tag">risk</span></span></button>
+<textarea data-note placeholder="Note (optional)"></textarea>
+</div>
+
+<div class="q" id="q16" data-title="Something private on screen">
+<h3>Q16. If something private is on screen — a message preview, a private handle — what do I do?</h3>
+<p class="ctx">Both sites put notifications and message previews in the corner of the page whether you want them or not.</p>
+<button class="opt" data-k="A"><span class="t">A. Leave it — it is my own account and my own Mac</span><span class="d">No editing, so what you see is exactly what was there.</span><span class="meta"><span class="rec">Recommended</span><span class="pred">Your likely pick</span></span></button>
+<button class="opt" data-k="B"><span class="t">B. Blur or cover it before saving</span><span class="d">Keeps it off disk, and means the capture has been edited, which I would say plainly.</span><span class="meta"><span class="tag">risk</span></span></button>
+<button class="opt" data-k="C"><span class="t">C. Stop and tell me before saving anything</span><span class="d">Safest, and it ends the test at that point.</span><span class="meta"><span class="tag">risk</span></span></button>
+<textarea data-note placeholder="Note (optional)"></textarea>
+</div>
+
+<div class="q" id="q17" data-title="How long I keep it">
+<h3>Q17. How long do I keep the captures and the file of what I read?</h3>
+<p class="ctx">This includes the learned per-site cache the plain-English matcher writes, which stores the names of elements it matched on those sites.</p>
+<button class="opt" data-k="A"><span class="t">A. Until you tell me to delete them</span><span class="d">You can go back and look whenever you want, and nothing disappears before you have seen it.</span><span class="meta"><span class="rec">Recommended</span><span class="pred">Your likely pick</span></span></button>
+<button class="opt" data-k="B"><span class="t">B. Delete everything at the end of the test</span><span class="d">Only my written report survives. You cannot re-check the pictures later.</span><span class="meta"><span class="tag">risk</span></span></button>
+<button class="opt" data-k="C"><span class="t">C. Keep for 30 days, then delete</span><span class="d">A fixed limit nobody has to remember, and the pictures are gone whether or not you looked.</span><span class="meta"></span></button>
+<textarea data-note placeholder="Note (optional)"></textarea>
+</div>
+
+<div class="bar">
+<button id="copy">Copy all answers</button>
+<span class="mono" id="state"> picks, notes and a time stamp in one block</span>
+<textarea id="out" readonly aria-label="Your answers, ready to paste"></textarea>
+</div>
+</main>
+<script>
+var qs=[].slice.call(document.querySelectorAll(".q"));
+function picks(q){return [].slice.call(q.querySelectorAll(".opt.on")).map(function(b){return b.getAttribute("data-k");});}
+function render(){
+ var n=0,lines=["X and Instagram test plan, 26 Nov 2026 - copied "+new Date().toString().slice(0,24)];
+ qs.forEach(function(q,i){
+  var p=picks(q),t=q.querySelector("textarea[data-note]").value.trim();
+  if(p.length||t)n++;
+  lines.push("Q"+(i+1)+" ("+q.getAttribute("data-title")+") = "+(p.length?p.join("+"):"-"));
+  if(t)lines.push("  note: "+t);
+ });
+ document.getElementById("out").value=lines.join("\n");
+ document.getElementById("counter").textContent=n+" of "+qs.length+" answered";
+}
+/* Every question takes several picks (his standard); "None" clears the rest. */
+document.addEventListener("click",function(e){
+ var b=e.target.closest?e.target.closest(".opt"):null;if(!b)return;
+ var q=b.closest(".q"),k=b.getAttribute("data-k");
+ if(k==="N"){var was=b.classList.contains("on");[].forEach.call(q.querySelectorAll(".opt"),function(o){o.classList.remove("on");});if(!was)b.classList.add("on");}
+ else{var none=q.querySelector('.opt[data-k="N"]');if(none)none.classList.remove("on");b.classList.toggle("on");}
+ render();
+});
+document.addEventListener("input",render);
+document.getElementById("copy").addEventListener("click",function(){
+ render();var o=document.getElementById("out"),s=document.getElementById("state");
+ function done(){s.textContent=" copied - paste it in the chat";}
+ function fallback(){o.focus();o.select();try{if(document.execCommand("copy")){done();return;}}catch(x){}s.textContent=" the block is selected - press Cmd+C";}
+ if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(o.value).then(done,fallback);}else{fallback();}
+});
+render();
+</script>
+</body>
+</html>

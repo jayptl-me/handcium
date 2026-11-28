@@ -111,6 +111,327 @@ is on screen.
 | Attachments can drop when Dia suspends the extension worker | Re-run `dia_attach`. |
 | Dia's content blocker cancels some requests | They appear as `net::ERR_BLOCKED_BY_CONTENT_BLOCKER`; not a bug. |
 
+## Speed: one call per job (26 Nov 2026)
+
+Measured on Jay's Dia: `status` 3 ms, `eval` 3 ms, `attach` 250-350 ms, `shot` 139 ms.
+The channel is not the cost — a caller's time goes on round trips, so collapse the steps
+of a job into one command.
+
+| Command | Use |
+|---|---|
+| `batch` `{cmds:[...]}` | steps in order, one call; per-step `ms` and `totalMs`; stops at the first failure unless `stopOnError:false` |
+| `wait_for` `{selector}` or `{text}` | returns the instant the element or text appears, text included; never sleep and re-ask (measured: returned at 1280 ms for a marker scheduled at 1200 ms) |
+| `editor_set` `{code, modelIndex}` | code straight into Monaco / CodeMirror 5 / textarea (measured: 126 ms for 353 chars on LeetCode) |
+| `type` `{selector, text}` | one `Input.insertText`, not one event per character; `human:true` sends a real keyDown+textInput per character with `charDelayMs`/`jitterMs`/`wordPauseMs` and reports `landed`/`dropped` |
+| `press` `{key, modifiers}` | Enter, Tab, Escape, Backspace, Space; modifiers 1 Alt, 2 Ctrl, 4 Cmd, 8 Shift |
+| `shot` `{format, quality, scale}` | a full-retina PNG was 395 KB; `jpeg scale 0.5 q70` 105 KB; `scale 0.35 q60` 52 KB |
+| `reload_extension` | loads an edited background.js with no click in chrome://extensions |
+
+Whole job on LeetCode (attach, editor_set, click Run, wait for the verdict): 476 ms of
+extension time, one call.
+
+Five traps, all measured:
+
+- **A keystroke costs one CDP round trip (90-130 ms).** Per-character typing therefore tops
+  out near 95-100 wpm: measured 30-45 wpm at comfortable pacing and 95 wpm at the fast end,
+  every character verified as landed. One call per character (`keyUp:false`) is what buys the
+  fast end; the 2-call form is for pages that need a real keyUp.
+- **Never pass an ASCII value as a virtual key code.** `'.'` as 46 reads as Delete and the
+  character is silently eaten. The code sets a VK only for letters, digits, space and Enter,
+  and `type` now returns `landed`/`dropped` so a loss can never pass unnoticed.
+- **`press` with Cmd (4) fires the page's own shortcuts.** Cmd+Enter is Submit on LeetCode,
+  so a "harmless" key test submitted a solution. Test keys on an input you created, never on
+  a page where the shortcut does something irreversible.
+- **`reload_extension` leaves the worker asleep** until its one-minute alarm or a tab switch,
+  so the next command can sit for up to a minute. Call it last, not mid-task.
+- **A tab-level navigation drops the attachment** (LeetCode's post-submit reload did). Re-run
+  `attach`; it is cheap when already attached.
+
+## Acting on the page (26 Nov 2026)
+
+`el.click()` is not a click. It fires no `mouseover`, so a hover menu never opens, and
+`querySelector` cannot see inside a closed shadow root, so a button the snapshot lists is
+unreachable. Both were proved on `tests/fixtures/elements.html`: the snapshot listed
+`button "Shadow button"` while `document.querySelector('#shadowbtn')` returned null.
+
+So every interaction now resolves its element through the accessibility tree or a node id,
+then sends real mouse input at its box centre.
+
+| Command | Use |
+|---|---|
+| `snapshot` `{max}` | elements now carry `ref: "e<backendNodeId>"`, stable for the document's life; reports `truncated` when the tree was longer |
+| `act` `{how, ref\|selector\|role+name\|text}` | `how`: click, dblclick, rightclick, hover, focus, scroll, select, check, uncheck |
+| `find` `{role, name, text}` | look up and return a `ref` without acting, so a caller can decide first |
+| `scroll` `{direction\|px}` or `{ref}` | down/up by `px`, top, bottom, or to an element |
+| `drag` `{from, to}` | mouse drag between two elements; `html5:true` for `draggable` elements |
+| `mouse` `{x, y, click\|type, clicks}` | raw pointer for canvases and anything with no node to name |
+| `claim` `{url, active}` | open a tab of our own and attach to it in one step |
+| `release` | close the tabs we opened (never one of Jay's) and detach |
+
+Measured on the fixture: shadow-DOM click 58 ms, hover 175 ms, select 29 ms, check 21 ms,
+HTML5 drag 278 ms (the drop carried `text/plain` intact), a click on a button 900 px below the
+fold 22 ms including the scroll.
+
+Five traps, all measured:
+
+- **Tabs are owned.** `attach` refuses a tab the extension did not open unless `force:true`,
+  and `close_tab` likewise; `list_tabs` marks ours with `ours:true`. This is the fix for the
+  Cmd+Enter accident: an agent should never be one keystroke from the tab Jay is typing in.
+- **A freshly created tab has no URL yet.** `chrome.tabs.create` resolves before the
+  navigation commits, so attaching immediately failed with "cannot attach to unknown"; `attach`
+  now waits up to 3 s for the URL to appear.
+- **Measure the source, not the destination.** A drag that scrolls the destination into view
+  after taking the source's coordinates lands on nothing. Scroll the source in, then read both
+  boxes without scrolling again; the result reports `toInViewport`.
+- **HTML5 drag needs the browser's drag layer.** Plain mouse events fire `mousedown`/`mouseup`
+  but never `drop`. `Input.setInterceptDrags` + `dragIntercepted` + `Input.dispatchDragEvent`
+  is the only path that delivers `dataTransfer`. The dispatch shapes differ: the event gives
+  `{data}`, the dispatch takes `{type, x, y, data, modifiers}`.
+- **A phone viewport is not a phone until the page says so.** `Emulation.setDeviceMetricsOverride`
+  with `mobile:true` on a page without `<meta name=viewport>` gives a 980 px layout, not 390;
+  read `innerWidth` back and report it rather than assuming.
+
+## Proof kit (26 Nov 2026)
+
+Jay's own rule is that every colour ships light and dark and every page works at 600px.
+Checking that used to mean resizing a real window by hand; now it is one call each.
+
+| Command | Use |
+|---|---|
+| `env` `{width,height,dpr,mobile}` | set the emulated viewport; reports the size the page actually became |
+| `env` `{scheme:"dark"\|"light"}` | force `prefers-color-scheme`; the page really repaints |
+| `env` `{reducedMotion:"reduce"}` / `{forcedColors}` | force the other two media features |
+| `env` `{reset:true}` | clear every override |
+| `pdf` `{background,landscape}` | print to PDF, base64 back |
+| `record` `{action:"start"\|"stop", mode:"video"}` | a real `.webm` of the walk, base64 back |
+| `record` `{mode:"frames"}` | raw frames with timestamps, for callers that mux themselves |
+
+Measured on `tests/fixtures/theme.html`: four captures (1440 light, 1440 dark, 390 light,
+390 dark) at 8.9-17 KB each, one `batch` call, and the page's own computed background moved
+from `rgb(255,255,255)` to `rgb(13,17,23)` between them. A 1.3 s walk recorded to 46 KB of
+VP9, and played back in Dia at 900x1948 with `readyState 4`.
+
+Three traps:
+
+- **Emulation settles a frame late.** Reading `innerWidth` immediately after `env {reset:true}`
+  returns the old size, which sized a video 1948 px tall instead of 829. `record` now waits
+  120 ms and clamps the height; anything reading layout straight after `env` should wait too.
+- **There is no ffmpeg on this machine.** Muxing happens in an offscreen page: the screencast
+  frames are painted onto a canvas and `MediaRecorder` records that. Needs the `offscreen`
+  permission and `offscreen.html`; the manifest now carries both.
+- **A screencast only sends frames when the page paints.** A still page records as a still
+  image, and an idle second is really one second of nothing. That is correct behaviour, not a
+  dropped frame — but it means a video of a page that never repaints proves nothing.
+
+## Session and network control (26 Nov 2026)
+
+| Command | Use |
+|---|---|
+| `cookies` `{action:get\|set\|clear, domain, name, value, values}` | read flags only by default; `values:true` adds the values |
+| `storage` `{action:get\|set\|clear, area:"local"\|"session", key, value}` | localStorage / sessionStorage |
+| `throttle` `{latency, downloadKbps, uploadKbps, offline}` / `{reset:true}` | 3G, offline, or back to normal |
+| `mock` `{rules:[{urlPattern,status,body,contentType,headers}]}` / `{clear:true}` | answer a request with our own reply |
+| `inject` `{code, run}` / `{clear:true}` | a script that runs before any page script, every load |
+
+Measured: a mocked `fetch` to `https://example.com/api/v9/thing` came back `201` with body
+`MOCK-BODY-42` and its own `x-mocked` header; `throttle {offline:true}` flipped
+`navigator.onLine` to false and back; an injected `window.__stub` survived a navigation.
+
+Two traps:
+
+- **A fresh tab has no URL yet.** `chrome.tabs.create` resolves before the navigation commits,
+  so `claim` used to fail with "cannot attach to unknown". `attach` now waits up to 3 s.
+- **Mocking holds the browser's request open.** `Fetch.enable` pauses every request matching
+  the pattern, so a mock whose rule does not match a request *and* an error in the fulfil path
+  both leave the page hanging. `mock` matches on URL substring or `*` glob, and anything that
+  does not match is continued immediately.
+
+## Diagnostics (26 Nov 2026)
+
+`console` `{level, grep, limit, clear}` now carries what makes an error actionable: the level,
+the message, and the throwing frames. `Runtime.exceptionThrown` is captured too, so an uncaught
+error appears with its file, line and column instead of vanishing.
+
+Measured: three entries (`log`, `warning`, `error`) with stacks; `level:"error"` returned the
+one thrown exception with `at <anonymous>:1:96`.
+
+`network` `{headers:true}` adds request and response headers per request, off by default
+because they are large and often carry a bearer token.
+
+## When the extension goes quiet, and the bug behind it (26 Nov 2026)
+
+The symptom Jay hit: every command answered `timeout waiting for extension` while Dia was open and
+healthy. The bridge's own `/health` said `pollers: 1` the whole time, which is the trap — it counted
+a handler *sitting on* a connection, not a poller that was *polling*. The real tell was `polls`
+frozen at the same number across reads.
+
+What had happened: the extension's long-poll socket went half-open. The browser end was gone with no
+FIN, so from Python it looked open and silent. The bridge handed it a command, `queue` emptied, the
+command vanished, and every command after it went into the same dead socket.
+
+The fix is in `tools/bridge.py`: the bridge now remembers which connection each command went to
+(`INFLIGHT`) and which connections are waiting (`POLLER_CONNS`), and on a caller's timeout it closes
+them (`drop_stalled`). The extension's next fetch then fails at once, its loop catches, sleeps a
+second and re-polls — the recovery path that already existed. **Commands are deliberately not
+replayed**: a retried click is worse than a reported failure. `/health` now also reports `inflight`,
+so the same freeze is visible in one line next time.
+
+`tests/test_bridge_stale_poller.py` is the guard: a fake poller takes a command and goes silent, and
+the test fails unless the bridge closes it. Negative control run — with the `drop_stalled` call
+replaced by `dropped = 0`, the test fails with "the stale poller was never closed". Both green with
+the fix in. A second test is the control that a *live* poller still gets work.
+
+**The extension end had the same disease, and was fixed in the same pass.** Its `fetch('/cmd')` had no
+timeout at all. The bridge holds an empty poll open for 25s, so a fetch that hangs on a half-open
+socket hangs *for ever*: `polling` stays true, no command is ever taken, and only a browser restart
+recovers it — with `/health` again showing "pollers: 1" and `polls` frozen. That is indistinguishable
+from the bridge-side fault, which is why both ends were fixed rather than one. The loop now aborts at
+40s (25s queue wait plus margin), and aborting is safe because that fetch is only ever *waiting for
+work*; it never carries a command out. `BUILD` is now `2026-11-26T13:40-poll-timeout`.
+
+Verified after the reload: `/health` showed `pollers: 2` during the old worker's ~40s overlap and
+settled to `1` on its own, `polls` climbed with no commands sent, `list_tabs` returned 18 tabs with
+none of ours left open. Honest limits: the 40s timeout has **not** been fault-injected (a half-open
+socket cannot be produced on demand on this machine) — it is syntax-checked and reasoned, and it now
+self-heals the class of fault rather than needing Jay to quit the browser. The *trigger* that made
+the socket half-open in the first place is unproved; the likely cause is Dia suspending the extension
+worker while the machine was busy, which is not reproducible from here.
+
+Before blaming the page, read `curl -s http://127.0.0.1:9777/health`. `polls` frozen plus
+`inflight` non-zero means the bridge needs a restart, not the browser.
+
+## Plain English, without a model most of the time (26 Nov 2026)
+
+`plainenglish.py` turns "click Continue" into a real command. The ladder is: learned cache,
+then a deterministic scorer, then a model, then honest failure. Roughly four in five actions
+never reach a model, which is what keeps the speed work intact.
+
+```python
+run("fill the email box with jay@example.com", action="fill", value="jay@example.com")
+observe(None, {"title": "h1", "price": {"selector": "[data-price]", "attr": "data-price"}})
+```
+
+The scorer grades role, word overlap, exactness, typos, page order ("the second Continue") and
+ruled-out words ("not the greyed one"), and refuses when the top two are close rather than
+guessing. Learned matches live in `.plainenglish-cache.json` (gitignored), keyed by site and
+instruction, capped at 500.
+
+The model rung is opt-in through `PLAINENGLISH_BASE_URL`, `PLAINENGLISH_API_KEY` and
+`PLAINENGLISH_MODEL`; with none of them set, the module still runs and reports `via: "none"`
+with candidates instead of failing. It never prints a key.
+
+`plain_ask` and `plain_observe` are exposed as Hermes tools beside the bridge commands.
+
+Proved live on LeetCode, 26 Nov 2026, on a page of 479 accessibility nodes: `"click the Run
+button"` and `"click Submit"` each resolved to the right button on the scorer alone (score
+18.0), `"click the Description tab"` resolved and clicked, and the second identical
+instruction came back `via:"cache"` without touching the scorer. Editorial really opened. That
+page also produced two real bugs, both now fixed and tested:
+
+- **`choose` meant click.** "Choose Gamma in the dropdown" resolved to the `<option>`, and the
+  action then failed with "not a `<select>`: OPTION". `choose`/`pick` now mean `select`, but
+  only when the sentence mentions a dropdown; "pick Continue" stays a click. `act {how:
+  "select"}` also climbs from an `<option>` to its owning `<select>` instead of throwing.
+- **A label listed twice read as a fork.** LeetCode's Editorial tab is two `StaticText` nodes
+  named "Editorial" with the same score, so the matcher refused as "ambiguous" and the tab
+  never opened. Two identical *labels* now collapse into one answer (the twin is kept in
+  `alternates` and tried if the first click lands on nothing); two identical *buttons* still
+  refuse, because clicking either can do something different.
+
+One observation about dark mode on other people's sites: LeetCode does follow
+`prefers-color-scheme`, but its `body` background stays `rgb(255,255,255)` while the theme
+paints an inner container. Read the site's own panels, not `body`, to tell whether dark
+actually took.
+
+## A human pointer, and a guard that refuses to talk to people (26 Nov 2026)
+
+Two things were added before anything touched a real social site, because a teleporting
+pointer and an unguarded click are the difference between reading a page and acting on it.
+
+**The pointer travels.** `humanMove` plots 12 to 25 points on a bowed path (a random control
+point off the straight line), eases in and out, jitters under two pixels, and lands exactly on
+the target so the press is where it should be, in 300 to 900 ms. `humanWheel` scrolls in real
+wheel events of 90 to 180 px with drift and a taper, because `window.scrollBy` leaves no wheel
+event at all and a page that listens for one notices. `mouseAt` settles 35 to 110 ms between
+arriving and pressing. `human:false` on any call restores the old single jump, so the
+difference can be shown rather than claimed.
+
+Proved on `tests/fixtures/pointer.html`, which keeps every point: 22 points, 16 to 43 px off
+the chord, 817 to 1128 ms, and no single step over 73 px. `tests/live_pointer.py` runs 16
+checks against the live extension.
+
+- **A move used to click.** `case 'mouse'` read `cmd.type` for its verb, but the bridge always
+  puts the command *name* ("mouse") in `cmd.type`, so the `move`/`down`/`up` branches were
+  unreachable and every "just move the pointer here" fell through to a click. On X that press
+  opens a post. The verb now comes from `action` (or the older `click`), and `clicks: 0` is
+  reported on a move. The negative control is recorded: reverting that one line makes the test
+  fail with a real click on the fixture's button.
+- **A build stamp.** `status` now returns `build` so a test can refuse to measure a stale
+  worker: a reload leaves the old one answering for a while, and a test that trusts the first
+  answer grades the code it just replaced.
+
+**Nothing reaches another person.** `guard()` in `plainenglish.py` refuses like, reply, repost,
+share, follow, send, DM, message, comment, bookmark, save, post, delete and the rest, before a
+snapshot is even taken, so a refusal costs zero page interaction. A second check runs on the
+resolved control's own name, because "click it" cannot be judged from the words while a button
+called "Like button" can. The only way past is `allow_outward` carrying Jay's reason in words,
+which is then written into the result.
+
+Words that are also ordinary nouns (`text`, `email`, `message`, `save`, `post`, `comment`,
+`share`, `order`) are outward only as the *leading* verb: "fill the email box" and "click the
+post to read it" are reading, and blocking them would get the guard switched off within a day.
+`resolve()` and `explain()` stay open on purpose — identifying a Like button is how the refusal
+gets proved. Proved live on x.com: six outward instructions refused with the bridge passed a
+function that fails the test if it is ever called, and "open my bookmarks" still allowed.
+
+**Three more real bugs, all found by using it and all now tested:**
+
+- **"the Likes tab" was ambiguous.** X's tab named "Likes" scored 16.0 and a post's "894 Likes.
+  Like" button scored 15.0, so the two-point margin refused. `ROLE_WORDS` existed only to *strip*
+  those words, so "tab" was gone before scoring saw it. `signal_role_word` is now a tie-breaker:
+  it speaks only when a control of that role exists on the page AND the name already matches
+  something. Without the second condition, "click the Continue button" picked any button, which
+  is how a wrong control gets pressed.
+- **A navigated click lost its reply.** Clicking the Likes tab moved the page to
+  `/i/history/likes` while the act reply came back `timeout waiting for extension`, so a
+  successful action was reported `acted: false` — a false negative, and a retry would have
+  clicked twice. `run()` now reads the URL before acting and, on a failed reply with a moved
+  page, reports `acted: true` with `verified: "url changed"` and does not retry.
+- **X's theme is not a media query.** With `prefers-color-scheme` emulated both ways, the
+  background stayed `rgb(0, 0, 0)`: the account is on "Lights out", a site setting. The phone
+  captures came back byte-identical. Two honest captures, not four.
+
+96 stdlib tests on the compute box (`Ran 96 tests ... OK`), including `tests/test_guard.py`.
+
+## What X and Instagram actually held (26 Nov 2026)
+
+Both passes were read-only, with Jay's own logged-in session, about 40 actions each.
+
+**X.** Bookmarks are no longer their own link: `/i/bookmarks` redirects to `/i/history`, where
+"Bookmarks" is the first tab (and already selected). Seven bookmarks, all design work. Jay's
+account is on "Lights out", a site setting, so `prefers-color-scheme` cannot produce a light
+capture — the phone pair came back byte-identical and only two honest captures were kept.
+
+**Instagram.** `/jayptl.me/saved/` is full, and the first reading in this session said it was empty.
+That was wrong and is worth keeping as a lesson: **Instagram builds the collection list only when it
+is scrolled into view.** Reading `document.body.innerText` at scroll 0 returns the profile header and
+a "+ New Collection" button and nothing else, which looks exactly like an empty shelf. Jay corrected
+it; the page then showed four saved tiles before the fold and, below them, 24 collections including
+"Here it begins" and "UI/UX". Rule for next time: scroll, wait for the height to stop growing, read.
+Counting `a[href*="/p/"]` is also useless there — tiles are background images, not links.
+
+Instagram *does* follow `prefers-color-scheme` (light and dark captures are genuinely different),
+the opposite of X, which is worth knowing before promising a capture set on a Meta site.
+
+**DMs, on a read thread only.** The inbox marks unread rows with the literal word "Unread" in the
+row text, which is what the tool reads — colour is not reliable enough. Six of twelve visible
+threads were unread and stayed shut, because opening one marks it read and notifies the sender.
+In a read conversation the composer was found as a real `contenteditable` element, empty before and
+after; `send the message`, `click the Send button`, `reply to her` and `press send` were all
+refused by the guard, no characters were typed, and the URL did not change. X's own chat page
+(`/i/chat`) renders its app inside a frame the page scripts cannot read, so the proof was done on
+Instagram instead.
+
 ## Failure table
 
 | Symptom | Cause | Fix |
