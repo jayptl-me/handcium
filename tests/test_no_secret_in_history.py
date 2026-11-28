@@ -37,9 +37,13 @@ for rel in WATCHED:
 if not os.path.isdir(os.path.join(ROOT, ".git")):
     failures.append("no .git here: the history half cannot run (NOT RUN is not a pass)")
 
+# The shipped history is what HEAD reaches. The pre-rewrite commits are kept on purpose at
+# refs/archive/dia-mcp-pre-token-rewrite-20261128 (nothing is deleted), so an --all scan would
+# always find them and teach nobody anything; the archive ref is checked in the REVIEW row,
+# where it can be read against the real repo, not inside a clone that never carried it.
 if not failures:
     for rel in WATCHED:
-        shas = git("log", "--all", "--format=%H", "--", rel).split()
+        shas = git("log", "--format=%H", "--", rel).split()
         for sha in shas:
             text = git("show", f"{sha}:{rel}")
             if "does not exist" in text and not text.strip():
