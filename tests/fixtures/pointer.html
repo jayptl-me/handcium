@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Pointer fixture</title>
+<style>
+  body{margin:0;height:2600px;font:16px system-ui;background:#eaf2fb;color:#212529}
+  #log{position:fixed;top:8px;left:8px;background:#fff;padding:8px;border-radius:8px;font:12px ui-monospace;white-space:pre;max-height:200px;overflow:auto}
+  #a{position:absolute;left:120px;top:420px;width:160px;height:60px;background:#1976d2;color:#fff;border-radius:12px}
+  #b{position:absolute;left:700px;top:1500px;width:200px;height:70px;background:#0d47a1;color:#fff;border-radius:12px}
+</style>
+</head>
+<body>
+<div id="log">no events yet</div>
+<button id="a">target A</button>
+<button id="b">target B (far)</button>
+<script>
+// A pointer path is only provable if every point is kept: a straight line has
+// zero deviation from the chord, a bowed one does not.
+window.__pts = [];
+window.__wheel = [];
+window.__clicks = [];
+addEventListener('mousemove', function (e) { window.__pts.push([e.clientX, e.clientY]); });
+addEventListener('click', function (e) { window.__clicks.push({id: e.target.id, x: e.clientX, y: e.clientY}); }, true);
+addEventListener('wheel', function (e) { window.__wheel.push(e.deltaY); }, {passive: true});
+window.__analyse = function () {
+  var p = window.__pts.slice();
+  // Every field is always present: a short path is a RESULT, not a failure to
+  // report, and omitting keys made the caller read undefined as "no clicks".
+  var out = {
+    n: p.length,
+    wheel: window.__wheel.length,
+    wheelSum: window.__wheel.reduce(function (a, b) { return a + b; }, 0),
+    clicks: window.__clicks.slice(),
+    note: ''
+  };
+  if (p.length < 3) {
+    out.straight = true; out.maxDev = 0; out.maxJump = 0; out.note = 'too few points';
+    return out;
+  }
+  var x0 = p[0][0], y0 = p[0][1], x1 = p[p.length-1][0], y1 = p[p.length-1][1];
+  var dx = x1-x0, dy = y1-y0, len = Math.hypot(dx,dy) || 1;
+  var maxDev = 0;
+  for (var i=1;i<p.length-1;i++){
+    var dev = Math.abs(dy*(p[i][0]-x0) - dx*(p[i][1]-y0)) / len;
+    if (dev > maxDev) maxDev = dev;
+  }
+  var maxJump = 0;
+  for (var j=1;j<p.length;j++) {
+    var d = Math.hypot(p[j][0]-p[j-1][0], p[j][1]-p[j-1][1]);
+    if (d > maxJump) maxJump = d;
+  }
+  out.straight = maxDev < 2;
+  out.maxDev = Math.round(maxDev*10)/10;
+  out.maxJump = Math.round(maxJump);
+  out.ms = window.__t0 ? (Date.now() - window.__t0) : null;
+  out.first = p[0];
+  out.last = p[p.length-1];
+  return out;
+};
+</script>
+</body>
+</html>

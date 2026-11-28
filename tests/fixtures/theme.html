@@ -1,0 +1,50 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>proof kit fixture</title>
+<style>
+  :root { --bg: #ffffff; --fg: #111111; --accent: #1f6f43; --line: #e2e2e2; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #0d1117; --fg: #e6edf3; --accent: #56d364; --line: #30363d; }
+  }
+  body { margin: 0; font: 16px -apple-system, sans-serif; background: var(--bg); color: var(--fg); }
+  .wrap { padding: 24px; }
+  h1 { font-size: 28px; margin: 0 0 8px; }
+  .card { border: 1px solid var(--line); border-radius: 10px; padding: 16px; margin: 16px 0; }
+  .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }
+  @media (max-width: 600px) { .grid { grid-template-columns: 1fr; } .wrap { padding: 14px; } }
+  .pill { background: var(--accent); color: #fff; border-radius: 999px; padding: 6px 14px; display: inline-block; }
+  @media (prefers-reduced-motion: no-preference) {
+    .spin { animation: spin 2s linear infinite; }
+    @keyframes spin { to { transform: rotate(360deg); } }
+  }
+</style>
+<div class="wrap">
+  <h1>Proof kit</h1>
+  <p id="readout">reading…</p>
+  <div class="grid">
+    <div class="card">one</div><div class="card">two</div><div class="card">three</div>
+  </div>
+  <p><span class="pill spin" id="pill">animated only when motion is allowed</span></p>
+</div>
+<script>
+  function paint() {
+    const dark = matchMedia('(prefers-color-scheme: dark)').matches;
+    const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
+    document.getElementById('readout').textContent =
+      `${innerWidth}x${innerHeight} · ${dark ? 'dark' : 'light'} · motion ${reduce ? 'reduced' : 'allowed'}`;
+  }
+  paint();
+  matchMedia('(prefers-color-scheme: dark)').addEventListener('change', paint);
+  matchMedia('(prefers-reduced-motion: reduce)').addEventListener('change', paint);
+  window.addEventListener('resize', paint);
+  window.__proof = () => ({
+    w: innerWidth, h: innerHeight,
+    dark: matchMedia('(prefers-color-scheme: dark)').matches,
+    reduce: matchMedia('(prefers-reduced-motion: reduce)').matches,
+    bg: getComputedStyle(document.body).backgroundColor,
+    fg: getComputedStyle(document.body).color,
+    columns: getComputedStyle(document.querySelector('.grid')).gridTemplateColumns,
+    animated: getComputedStyle(document.getElementById('pill')).animationName,
+  });
+</script>
