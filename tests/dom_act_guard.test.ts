@@ -5,7 +5,7 @@
 // stop them. That also means nothing but this allow-list stops them landing on the
 // wrong site. Only pages the owner named for this job are allowed.
 import { expect, test } from "bun:test";
-import { domActRefusal, isDomActSite, DOM_ACT_TOOLS } from "../extension/dom-act-guard.js";
+import { domActRefusal, isDomActSite, DOM_ACT_TOOLS, DOM_ACT_ORIGINS, domActBatchRefusal } from "../extension/dom-act-guard.js";
 
 test("only app.devin.ai over https is an allowed site", () => {
   expect(isDomActSite("https://app.devin.ai/org/jayptl-me/settings")).toBe(true);
@@ -16,6 +16,19 @@ test("only app.devin.ai over https is an allowed site", () => {
   expect(isDomActSite("https://mail.google.com/")).toBe(false);
   expect(isDomActSite(undefined)).toBe(false);
   expect(isDomActSite("")).toBe(false);
+  expect(isDomActSite("https://appxdevin.ai/settings")).toBe(false);
+  expect(isDomActSite("https://app-devin.ai/settings")).toBe(false);
+  expect(isDomActSite("https://evil.test/?u=https://app.devin.ai/")).toBe(false);
+});
+
+test("the in-page origin list matches the site list", () => {
+  expect(DOM_ACT_ORIGINS).toEqual(["https://app.devin.ai"]);
+});
+
+test("a batch may not carry a dom_click or dom_fill", () => {
+  expect(domActBatchRefusal([{ type: "dom_read" }])).toBe(null);
+  expect(domActBatchRefusal([{ type: "dom_read" }, { type: "dom_click", text: "Send" }])).toContain("step 1");
+  expect(domActBatchRefusal([{ type: "dom_fill", value: "x" }])).toContain("step 0");
 });
 
 test("the act tools are dom_click and dom_fill", () => {

@@ -23,7 +23,7 @@ const BUILD = '2026-11-28-wa-tools';
 // of per-key events) and `press` (a shortcut instead of hunting a button).
 
 import { batchRefusal, isWhatsAppUrl, needsWhatsAppPage } from './whatsapp-guard.js';
-import { domActRefusal } from './dom-act-guard.js';
+import { domActRefusal, domActBatchRefusal, DOM_ACT_ORIGINS } from './dom-act-guard.js';
 
 const BRIDGE = 'http://127.0.0.1:9777';
 // Local bridge secret: read from bridge-token.txt beside this file, which is gitignored
@@ -1090,7 +1090,7 @@ async function run(cmd) {
     case 'batch': {
       const list = Array.isArray(cmd.cmds) ? cmd.cmds : [];
       if (!list.length) throw new Error('batch needs cmds: []');
-      const refusal = batchRefusal(list);
+      const refusal = batchRefusal(list) || domActBatchRefusal(list);
       if (refusal) throw new Error(refusal);
       const steps = [];
       for (const c of list) {
@@ -1283,10 +1283,20 @@ async function run(cmd) {
       if (!cmd.selector && !cmd.text) throw new Error(`${cmd.type} needs selector or text`);
       const [res] = await chrome.scripting.executeScript({
         target: { tabId },
-        args: [cmd.type, cmd.selector || null, cmd.text || null, cmd.value == null ? null : String(cmd.value)],
-        func: (type, selector, text, value) => {
+        args: [cmd.type, cmd.selector || null, cmd.text || null, cmd.value == null ? null : String(cmd.value), DOM_ACT_ORIGINS],
+        func: (type, selector, text, value, origins) => {
+          // The tab can navigate between the page check and this script; check again here.
+          if (!origins.includes(location.origin)) return { done: false, why: `page is now ${location.origin}; nothing was clicked or typed` };
           const CONTROLS = 'button,a,[role=button],[role=switch],[role=checkbox],[role=tab],[role=option],[role=menuitem],[role=combobox],label,input,textarea,select,[contenteditable=true]';
-          const seen = (e) => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+          const seen = (e) => {
+            const r = e.getBoundingClientRect();
+            if (!(r.width > 0 && r.height > 0)) return false;
+            const cs = getComputedStyle(e);
+            if (cs.visibility === 'hidden' || Number(cs.opacity) === 0) return false;
+            // On top at its centre: a control behind an open dialog is not clickable.
+            const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+            return !!hit && (hit === e || e.contains(hit) || hit.contains(e));
+          };
           let el = null, matches = 0;
           if (selector) {
             const all = [...document.querySelectorAll(selector)].filter(seen);
@@ -1324,7 +1334,8 @@ async function run(cmd) {
             el.dispatchEvent(new Event('input', { bubbles: true }));
             el.dispatchEvent(new Event('change', { bubbles: true }));
           }
-          return { done: true, now: (el.value ?? el.innerText ?? '').slice(0, 200) };
+          // Length only: the value may be a secret (a password or API key field).
+          return { done: true, length: (el.value ?? el.innerText ?? '').length };
         },
       });
       return { tabId, type: cmd.type, ...(res ? res.result : { done: false }) };
