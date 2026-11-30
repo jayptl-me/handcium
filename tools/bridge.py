@@ -124,7 +124,8 @@ TOKEN = _load_token()
 
 
 def enqueue(cmd: dict) -> str:
-    cid = cmd.get("id") or uuid.uuid4().hex[:12]
+    # Always a fresh id: a caller-chosen one could match an old result or a live command.
+    cid = uuid.uuid4().hex[:12]
     cmd["id"] = cid
     with cond:
         queue.append(cmd)
@@ -270,12 +271,14 @@ class Handler(BaseHTTPRequestHandler):
                             return
                         cond.wait(min(left, 0.5))
                     cmd = queue.pop(0)
-                with POLLERS_LOCK:
-                    INFLIGHT[cmd.get("id")] = self.connection
-                    if acks:
-                        LEASE[0] += 1
-                        cmd = {**cmd, "lease": LEASE[0]}
-                        UNACKED[cmd.get("id")] = (time.time(), {k: v for k, v in cmd.items() if k != "lease"}, LEASE[0])
+                    # Still under cond: a deadline withdrawal must never find the command
+                    # in neither the queue nor UNACKED.
+                    with POLLERS_LOCK:
+                        INFLIGHT[cmd.get("id")] = self.connection
+                        if acks:
+                            LEASE[0] += 1
+                            cmd = {**cmd, "lease": LEASE[0]}
+                            UNACKED[cmd.get("id")] = (time.time(), {k: v for k, v in cmd.items() if k != "lease"}, LEASE[0])
                 return self._json(200, cmd)
             finally:
                 LAST_POLL["open"] -= 1

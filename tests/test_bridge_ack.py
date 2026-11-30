@@ -169,6 +169,14 @@ class TestBridgeAck(unittest.TestCase):
         self.assertFalse(self._ack(cmd["id"], cmd.get("lease")).get("ok"), "withdrawn means it must never run")
         s.close()
 
+    def test_a_caller_chosen_id_is_ignored(self):
+        # A reused id would hand call 2 the stale result of call 1 while call 2 runs unseen.
+        self.bridge.results["x"] = {"id": "x", "ok": True, "result": "stale"}
+        self._live_poller(delay=0.2)
+        res = post(self.port, "/request", {"cmd": {"type": "status", "id": "x"}, "timeout": 4}, TOKEN)
+        self.assertEqual(res.get("result"), "status", res)
+        self.assertNotEqual(res.get("id"), "x")
+
     def test_ack_without_id_is_refused(self):
         self.assertFalse(self._ack(None, None).get("ok"))
 

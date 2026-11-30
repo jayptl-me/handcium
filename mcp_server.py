@@ -160,11 +160,15 @@ def _call(cmd: dict[str, Any], timeout: float | None = None) -> Any:
     if not res.get("ok"):
         error = str(res.get("error") or "unknown bridge error")
         if "timeout waiting for extension" in error:
-            woke = "asked Dia to come forward" if _wake_dia() else "could not wake Dia"
+            state = (
+                "It started, so it may still finish: check the page before repeating it."
+                if res.get("started")
+                else "It never started."
+            )
             raise ToolError(
-                "Dia's extension worker is parked and did not answer despite being woken "
-                f"({woke}). Click any tab in Dia, then call again. If it never answers, reload "
-                "the extension in chrome://extensions."
+                f"Dia's extension did not answer in time. {state} Its worker may be parked: "
+                "call status to wake it (the 1-minute alarm also does), then call again. If it "
+                "never answers, reload the extension in chrome://extensions."
             )
         raise ToolError(error)
     return res.get("result")

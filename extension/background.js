@@ -24,6 +24,7 @@ const BUILD = '2026-11-28-wa-tools';
 
 import { batchRefusal, isWhatsAppUrl, needsWhatsAppPage } from './whatsapp-guard.js';
 import { domActRefusal, domActBatchRefusal, DOM_ACT_ORIGINS } from './dom-act-guard.js';
+import { commandLimitMs, frozenTabRefusal, runWithLimit } from './run-limits.js';
 
 const BRIDGE = 'http://127.0.0.1:9777';
 // Local bridge secret: read from bridge-token.txt beside this file, which is gitignored
@@ -630,7 +631,7 @@ async function run(cmd) {
       // Wait for the load to finish (default 15 s, wait:0 returns at once) so the next read
       // sees the new page. A tab can still say "complete" for the old page for a moment, so
       // first wait (up to 2 s) for it to start loading or change URL.
-      const waitS = Math.max(0, Math.min(30, cmd.wait ?? 15));
+      const waitS = Math.max(0, Math.min(30, Number.isFinite(Number(cmd.wait)) ? Number(cmd.wait) : 15));
       const until = Date.now() + waitS * 1000;
       const startBy = Date.now() + Math.min(2000, waitS * 1000);
       let tab = await chrome.tabs.get(tabId);
@@ -644,7 +645,9 @@ async function run(cmd) {
         await new Promise((r) => setTimeout(r, 200));
         tab = await chrome.tabs.get(tabId);
       }
-      return { tabId, url: tab.url, title: tab.title, loaded: left && tab.status === 'complete' };
+      // A fast or cached load can finish before the first check, so `left` stays false:
+      // report it rather than calling a finished load a failure.
+      return { tabId, url: tab.url, title: tab.title, loaded: tab.status === 'complete', sawNavigation: left };
     }
 
     case 'activate_tab': {
@@ -1592,12 +1595,21 @@ async function pollLoop() {
       await ownedReady;
       let out;
       try {
-        out = { id: cmd.id, ok: true, result: await run(cmd) };
+        if (cmd.tabId != null) {
+          const tab = await chrome.tabs.get(cmd.tabId).catch(() => null);
+          const why = frozenTabRefusal(tab, cmd.type);
+          if (why) throw new Error(why);
+        }
+        out = { id: cmd.id, ok: true, result: await runWithLimit(run(cmd), commandLimitMs(cmd), cmd.type) };
       } catch (e) {
         out = { id: cmd.id, ok: false, error: String(e && e.message ? e.message : e) };
       }
       try {
-        await post('/result', out);
+        // post() never throws; null means the bridge did not take it. Try once more.
+        if (!(await post('/result', out))) {
+          await new Promise((r) => setTimeout(r, 1000));
+          await post('/result', out);
+        }
       } catch (e) {
         // The bridge restarted mid-flight. Do not let this rejection kill the loop.
         await new Promise((r) => setTimeout(r, 1000));
