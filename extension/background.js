@@ -1135,6 +1135,12 @@ async function run(cmd) {
             const pane = document.querySelector('#pane-side');
             return pane ? [...pane.querySelectorAll('span[title]')].map((e) => e.getAttribute('title')).filter(Boolean) : [];
           }
+          if (mode === 'links') {
+            // Read-only: every link with its text and target, for picking one by href.
+            return [...document.querySelectorAll('a[href]')].map((a) => ({
+              text: (a.innerText || a.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim().slice(0, 60),
+              href: a.getAttribute('href') })).filter((l) => l.href && !l.href.startsWith('javascript:'));
+          }
           if (mode === 'controls') {
             // Read-only: every visible switch, checkbox and select-like control with its state
             // and the text of the row it sits in, so a caller can pick one by id or selector.

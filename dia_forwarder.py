@@ -120,7 +120,7 @@ TOOLS: list[tuple[str, str, dict, list[str]]] = [
      {"level": {"type": "string"}, "grep": {"type": "string"}, "limit": {"type": "integer"}, "clear": {"type": "boolean"}}, []),
     ("reload_extension", "Reload the extension after editing background.js.", {}, []),
     ("dom_read", "Read a tab WITHOUT the debugger (works when another extension's frame blocks attach, e.g. WhatsApp Web). Read-only. mode: text | wa_messages (open chat: sender, time, text) | wa_chats (chat list titles). scrollTopFirst loads older messages first.",
-     {"tabId": {"type": "integer"}, "mode": {"type": "string", "enum": ["text", "wa_messages", "wa_chats", "controls"]}, "selector": {"type": "string"}, "maxChars": {"type": "integer"}, "scrollTopFirst": {"type": "boolean"}, "waitMs": {"type": "integer"}}, ["tabId"]),
+     {"tabId": {"type": "integer"}, "mode": {"type": "string", "enum": ["text", "wa_messages", "wa_chats", "controls", "links"]}, "selector": {"type": "string"}, "maxChars": {"type": "integer"}, "scrollTopFirst": {"type": "boolean"}, "waitMs": {"type": "integer"}}, ["tabId"]),
     ("dom_open_chat", "Open one WhatsApp Web chat by its exact list title, without the debugger. Only shows the chat; never types or sends.",
      {"tabId": {"type": "integer"}, "title": {"type": "string"}}, ["tabId", "title"]),
 
