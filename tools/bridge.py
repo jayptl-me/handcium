@@ -22,6 +22,7 @@ callers holding the token can talk to the bridge.
 from __future__ import annotations
 
 import base64
+import select
 import hmac
 import json
 import os
@@ -36,6 +37,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 HOST, PORT = "127.0.0.1", 9777
 BASE = f"http://{HOST}:{PORT}"
 QUEUE_WAIT_S = 25
+# A poller that confirms (/cmd?ack=1) must POST /ack before running a command. No ack
+# within this many seconds means the command never started, so it is re-queued.
+ACK_WAIT_S = 3.0
 CALL_WAIT_S = 90
 
 cond = threading.Condition()
@@ -58,6 +62,8 @@ LAST_POLL = {"at": 0.0, "count": 0, "open": 0}
 # reported failure.
 POLLER_CONNS: set = set()
 POLLERS_LOCK = threading.Lock()
+# cid -> (time handed out, command): commands given to a confirming poller, not yet acked.
+UNACKED: dict = {}
 INFLIGHT: dict = {}
 
 
@@ -118,10 +124,39 @@ def enqueue(cmd: dict) -> str:
     return cid
 
 
+def _alive(conn) -> bool:
+    """False when the client has closed its end: a parked handler must not take work."""
+    try:
+        readable, _, _ = select.select([conn], [], [], 0)
+        if not readable:
+            return True
+        return conn.recv(1, socket.MSG_PEEK) != b""
+    except BlockingIOError:
+        return True
+    except OSError:
+        return False
+
+
+def _requeue_unacked(cid: str) -> bool:
+    """Put back a command its confirming poller never acked (it never started). Caller holds cond."""
+    with POLLERS_LOCK:
+        entry = UNACKED.get(cid)
+        if not entry or time.time() - entry[0] < ACK_WAIT_S:
+            return False
+        UNACKED.pop(cid, None)
+        dead = INFLIGHT.pop(cid, None)
+    if dead is not None:
+        _drop_pollers([dead])
+    queue.insert(0, entry[1])
+    cond.notify_all()
+    return True
+
+
 def wait_result(cid: str, timeout: float) -> dict:
     deadline = time.time() + timeout
     with cond:
         while cid not in results:
+            _requeue_unacked(cid)
             left = deadline - time.time()
             if left <= 0:
                 # Nothing came back. Do not sit here believing in this poller.
@@ -192,18 +227,28 @@ class Handler(BaseHTTPRequestHandler):
                 POLLER_CONNS.add(self.connection)
             try:
                 deadline = time.time() + QUEUE_WAIT_S
+                acks = "ack=1" in self.path
                 with cond:
-                    while not queue:
+                    while True:
+                        # The client that sent this poll may be gone (worker slept or
+                        # reloaded). A dead handler never takes a command.
+                        if not _alive(self.connection):
+                            self.close_connection = True
+                            return
+                        if queue:
+                            break
                         left = deadline - time.time()
                         if left <= 0:
                             self.send_response(204)
                             self.send_header("content-length", "0")
                             self.end_headers()
                             return
-                        cond.wait(left)
+                        cond.wait(min(left, 0.5))
                     cmd = queue.pop(0)
                 with POLLERS_LOCK:
                     INFLIGHT[cmd.get("id")] = self.connection
+                    if acks:
+                        UNACKED[cmd.get("id")] = (time.time(), cmd)
                 return self._json(200, cmd)
             finally:
                 LAST_POLL["open"] -= 1
@@ -212,13 +257,18 @@ class Handler(BaseHTTPRequestHandler):
         self._json(404, {"error": "not found"})
 
     def do_POST(self):
-        if self.path.startswith(("/result", "/report", "/request")) and not self._authed():
+        if self.path.startswith(("/result", "/report", "/request", "/ack")) and not self._authed():
             return self._forbidden()
         payload = self._read_json()
+        if self.path.startswith("/ack"):
+            with POLLERS_LOCK:
+                UNACKED.pop(payload.get("id"), None)
+            return self._json(200, {"ok": True})
         if self.path.startswith("/result"):
             cid = payload.get("id")
             with POLLERS_LOCK:
                 INFLIGHT.pop(cid, None)
+                UNACKED.pop(cid, None)
             with cond:
                 results[cid] = payload
                 cond.notify_all()
