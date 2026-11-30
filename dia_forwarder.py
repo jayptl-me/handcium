@@ -124,8 +124,8 @@ TOOLS: list[tuple[str, str, dict, list[str]]] = [
     ("dom_open_chat", "Open one WhatsApp Web chat by its exact list title, without the debugger. Only shows the chat; never types or sends.",
      {"tabId": {"type": "integer"}, "title": {"type": "string"}}, ["tabId", "title"]),
 
-    ("dom_click", "Click one control WITHOUT the debugger, on app.devin.ai only (the guard refuses any other site). Target by CSS selector or exact visible text; refuses when several match. Returns the control's state before and after.",
-     {"tabId": {"type": "integer"}, "selector": {"type": "string"}, "text": {"type": "string"}}, ["tabId"]),
+    ("dom_click", "Click one control WITHOUT the debugger, on app.devin.ai only (the guard refuses any other site). Target by CSS selector or exact visible text; refuses when several match. Returns the control's state before and after. press:'down' opens a select or menu without the release that would pick an item; an option matches on its first line.",
+     {"tabId": {"type": "integer"}, "selector": {"type": "string"}, "text": {"type": "string"}, "press": {"type": "string", "enum": ["down"]}}, ["tabId"]),
     ("dom_fill", "Fill one input, textarea or rich-text box WITHOUT the debugger, on app.devin.ai only. Target by CSS selector or exact visible text or placeholder. Never presses submit, but fires input and change, so a page that autosaves will save. Returns the length only, never the value.",
      {"tabId": {"type": "integer"}, "selector": {"type": "string"}, "text": {"type": "string"}, "value": {"type": "string"}}, ["tabId", "value"]),
 

@@ -1289,8 +1289,8 @@ async function run(cmd) {
       if (!cmd.selector && !cmd.text) throw new Error(`${cmd.type} needs selector or text`);
       const [res] = await chrome.scripting.executeScript({
         target: { tabId },
-        args: [cmd.type, cmd.selector || null, cmd.text || null, cmd.value == null ? null : String(cmd.value), DOM_ACT_ORIGINS],
-        func: (type, selector, text, value, origins) => {
+        args: [cmd.type, cmd.selector || null, cmd.text || null, cmd.value == null ? null : String(cmd.value), DOM_ACT_ORIGINS, cmd.press === 'down'],
+        func: (type, selector, text, value, origins, pressOnly) => {
           // The tab can navigate between the page check and this script; check again here.
           if (!origins.includes(location.origin)) return { done: false, why: `page is now ${location.origin}; nothing was clicked or typed` };
           const CONTROLS = 'button,a,[role=button],[role=switch],[role=checkbox],[role=tab],[role=option],[role=menuitem],[role=combobox],label,input,textarea,select,[contenteditable=true]';
@@ -1314,8 +1314,12 @@ async function run(cmd) {
             matches = all.length; el = all[0] || null;
           } else {
             const want = text.trim();
-            const all = [...document.querySelectorAll(CONTROLS)].filter(seen).filter((e) =>
-              (e.innerText || e.getAttribute('aria-label') || e.getAttribute('placeholder') || '').trim() === want);
+            // An option's label is its first line; the lines under it are a description.
+            const label = (e) => {
+              const t = (e.innerText || e.getAttribute('aria-label') || e.getAttribute('placeholder') || '').trim();
+              return e.getAttribute('role') === 'option' ? t.split('\n')[0].trim() : t;
+            };
+            const all = [...document.querySelectorAll(CONTROLS)].filter(seen).filter((e) => label(e) === want);
             matches = all.length; el = all[0] || null;
           }
           if (!el) return { done: false, why: 'no visible element matches', matches };
@@ -1327,11 +1331,15 @@ async function run(cmd) {
             const o = { bubbles: true, cancelable: true, view: window,
               clientX: Math.round(r.left + r.width / 2), clientY: Math.round(r.top + r.height / 2) };
             const before = state(el);
-            for (const t of ['pointerover', 'pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) {
+            // press:'down' opens a select or menu without a release: a release over the open
+            // list picks whatever item sits under the pointer (1 Dec 2026, it picked Ultra).
+            const seq = pressOnly ? ['pointerover', 'pointerdown', 'mousedown']
+              : ['pointerover', 'pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click'];
+            for (const t of seq) {
               const Ev = t.startsWith('pointer') ? PointerEvent : MouseEvent;
-              el.dispatchEvent(new Ev(t, o));
+              el.dispatchEvent(new Ev(t, { ...o, pointerType: 'mouse', button: 0 }));
             }
-            return { done: true, before, after: state(el) };
+            return { done: true, pressOnly, before, after: state(el) };
           }
           if (value == null) return { done: false, why: 'dom_fill needs value' };
           el.focus();
