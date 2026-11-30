@@ -1289,8 +1289,8 @@ async function run(cmd) {
       if (!cmd.selector && !cmd.text) throw new Error(`${cmd.type} needs selector or text`);
       const [res] = await chrome.scripting.executeScript({
         target: { tabId },
-        args: [cmd.type, cmd.selector || null, cmd.text || null, cmd.value == null ? null : String(cmd.value), DOM_ACT_ORIGINS, cmd.press === 'down'],
-        func: (type, selector, text, value, origins, pressOnly) => {
+        args: [cmd.type, cmd.selector || null, cmd.text || null, cmd.value == null ? null : String(cmd.value), DOM_ACT_ORIGINS, cmd.press === 'down', cmd.commit === true],
+        func: (type, selector, text, value, origins, pressOnly, commit) => {
           // The tab can navigate between the page check and this script; check again here.
           if (!origins.includes(location.origin)) return { done: false, why: `page is now ${location.origin}; nothing was clicked or typed` };
           const CONTROLS = 'button,a,[role=button],[role=switch],[role=checkbox],[role=tab],[role=option],[role=menuitem],[role=combobox],label,input,textarea,select,[contenteditable=true]';
@@ -1352,6 +1352,14 @@ async function run(cmd) {
             Object.getOwnPropertyDescriptor(proto, 'value').set.call(el, value);
             el.dispatchEvent(new Event('input', { bubbles: true }));
             el.dispatchEvent(new Event('change', { bubbles: true }));
+          }
+          if (commit) {
+            // Finish the way a person does, so pages that save on Enter or on blur save.
+            for (const t of ['keydown', 'keyup']) {
+              el.dispatchEvent(new KeyboardEvent(t, { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true }));
+            }
+            el.blur();
+            el.dispatchEvent(new FocusEvent('focusout', { bubbles: true }));
           }
           // Length only: the value may be a secret (a password or API key field).
           return { done: true, length: (el.value ?? el.innerText ?? '').length };

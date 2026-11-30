@@ -127,7 +127,7 @@ TOOLS: list[tuple[str, str, dict, list[str]]] = [
     ("dom_click", "Click one control WITHOUT the debugger, on app.devin.ai only (the guard refuses any other site). Target by CSS selector or exact visible text; refuses when several match. Returns the control's state before and after. press:'down' opens a select or menu without the release that would pick an item; an option matches on its first line.",
      {"tabId": {"type": "integer"}, "selector": {"type": "string"}, "text": {"type": "string"}, "press": {"type": "string", "enum": ["down"]}}, ["tabId"]),
     ("dom_fill", "Fill one input, textarea or rich-text box WITHOUT the debugger, on app.devin.ai only. Target by CSS selector or exact visible text or placeholder. Never presses submit, but fires input and change, so a page that autosaves will save. Returns the length only, never the value.",
-     {"tabId": {"type": "integer"}, "selector": {"type": "string"}, "text": {"type": "string"}, "value": {"type": "string"}}, ["tabId", "value"]),
+     {"tabId": {"type": "integer"}, "selector": {"type": "string"}, "text": {"type": "string"}, "value": {"type": "string"}, "commit": {"type": "boolean", "description": "press Enter and leave the field after filling, for pages that save on Enter or blur"}}, ["tabId", "value"]),
 
     # ---- plain English (in-process, no bridge) ----
     ("plain_ask", "Do something described in English: 'click Continue', 'fill the email box with a@b.c'. A fast matcher answers first, a free model only when it cannot, and the answer is remembered per site.",
