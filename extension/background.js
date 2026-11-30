@@ -1144,7 +1144,7 @@ async function run(cmd) {
           if (mode === 'controls') {
             // Read-only: every visible switch, checkbox and select-like control with its state
             // and the text of the row it sits in, so a caller can pick one by id or selector.
-            const sel = '[role=switch],[role=checkbox],input[type=checkbox],[role=combobox],select';
+            const sel = '[role=switch],[role=checkbox],input[type=checkbox],[role=combobox],select,[role=option]';
             return [...document.querySelectorAll(sel)].filter((e) => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; })
               .map((e, i) => {
                 let row = e.parentElement;
