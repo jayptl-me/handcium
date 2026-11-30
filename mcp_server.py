@@ -78,6 +78,15 @@ def _ensure_bridge() -> None:
         time.sleep(0.25)
 
 
+def _bridge_token() -> str:
+    """The bridge refuses calls without x-bridge-token since 20 Nov; read it per call, never log it."""
+    try:
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".bridge-token"), encoding="utf-8") as fh:
+            return fh.read().strip()
+    except OSError:
+        return ""
+
+
 def _bridge(cmd: dict[str, Any], timeout: float | None = None) -> dict[str, Any]:
     if not _bridge_alive():
         _ensure_bridge()
@@ -85,7 +94,7 @@ def _bridge(cmd: dict[str, Any], timeout: float | None = None) -> dict[str, Any]
     req = urllib.request.Request(
         BRIDGE + "/request",
         data=json.dumps(payload).encode(),
-        headers={"content-type": "application/json"},
+        headers={"content-type": "application/json", "x-bridge-token": _bridge_token()},
     )
     try:
         with urllib.request.urlopen(req, timeout=(timeout or CALL_TIMEOUT) + 10) as r:
@@ -113,7 +122,9 @@ def _wake_dia() -> bool:
     fetch does not count. Nothing wakes it while the browser sits in the background,
     but activating the app fires window and tab events. Set DIA_WAKE=0 to skip this.
     """
-    if os.environ.get("DIA_WAKE", "1") == "0" or sys.platform != "darwin":
+    # Off by default (1 Dec 2026): `open -a Dia` takes the owner's screen. The bridge now
+    # re-queues work an asleep worker never took, and the 1-minute alarm wakes it.
+    if os.environ.get("DIA_WAKE", "0") != "1" or sys.platform != "darwin":
         return False
     try:
         subprocess.run(

@@ -112,5 +112,14 @@ class TestBridgeAck(unittest.TestCase):
         self.assertEqual(self.seen, [], "the command must not reach a second poller")
 
 
+    def test_a_timed_out_command_that_never_started_is_withdrawn(self):
+        # No poller at all: the command must not sit in the queue and run later.
+        res = post(self.port, "/request", {"cmd": {"type": "click"}, "timeout": 0.6}, TOKEN)
+        self.assertFalse(res.get("ok"))
+        self.assertIs(res.get("started"), False)
+        self.assertTrue(res.get("withdrawn"), res)
+        self.assertEqual(self.bridge.queue, [])
+
+
 if __name__ == "__main__":
     unittest.main()

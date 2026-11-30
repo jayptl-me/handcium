@@ -35,13 +35,17 @@ TOOLS: list[tuple[str, str, dict, list[str]]] = [
     ("status", "Bridge/extension status: attached tab id, captured network/console counts. No tab needed.", {}, []),
     ("list_tabs", "List Dia's attachable web tabs (tabId, title, url, active). chrome:// pages are filtered out.", {}, []),
     ("attach", "Attach the debugger to ONE tab. Pass a tabId from list_tabs that Jay named for this task; omitting tabId picks the most recent web tab (avoid unless told).",
-     {"tabId": {"type": "integer", "description": "tab id from list_tabs"}}, []),
+     {"tabId": {"type": "integer", "description": "tab id from list_tabs"}, "force": {"type": "boolean", "description": "only when the owner named this tab"}}, []),
     ("detach", "Detach the debugger from the attached tab. Run at the end of every browser task.", {}, []),
     ("eval", "Evaluate JavaScript in the attached tab and return the value.",
      {"expression": {"type": "string"}, "awaitPromise": {"type": "boolean"}}, ["expression"]),
     ("cdp", "Send a raw Chrome DevTools Protocol command to the attached tab.",
      {"method": {"type": "string", "description": "e.g. Page.reload"}, "params": {"type": "object"}}, ["method"]),
-    ("navigate", "Navigate the attached tab to a URL.", {"url": {"type": "string"}}, ["url"]),
+    ("navigate", "Navigate the attached tab to a URL (needs the debugger; tab_go works without it).", {"url": {"type": "string"}}, ["url"]),
+    ("tab_go", "Navigate, reload, go back or forward in one of our tabs WITHOUT the debugger, and wait for the load. Works where another extension blocks attach.",
+     {"tabId": {"type": "integer"}, "url": {"type": "string"}, "action": {"type": "string", "enum": ["reload", "back", "forward"]},
+      "hard": {"type": "boolean", "description": "reload bypassing the cache"}, "wait": {"type": "number", "description": "seconds to wait for the load, default 15"},
+      "force": {"type": "boolean", "description": "only when the owner named this tab"}}, ["tabId"]),
     ("snapshot", "Compact accessibility map of the attached tab: role, name, backendNodeId (max 400).", {}, []),
     ("click", "Click the first element matching a CSS selector in the attached tab.", {"selector": {"type": "string"}}, ["selector"]),
     ("click_text", "Click a visible element whose exact text matches.", {"text": {"type": "string"}}, ["text"]),
@@ -53,13 +57,13 @@ TOOLS: list[tuple[str, str, dict, list[str]]] = [
      {"requestId": {"type": "string"}, "max": {"type": "integer", "description": "max chars, default 4000"}}, ["requestId"]),
     ("shot", "Screenshot of the attached tab; returns the image.",
      {"format": {"type": "string", "enum": ["png", "jpeg"]}}, []),
-    ("create_tab", "Open a new Dia tab.", {"url": {"type": "string"}, "active": {"type": "boolean"}}, ["url"]),
-    ("close_tab", "Close a Dia tab by id.", {"tabId": {"type": "integer"}}, ["tabId"]),
-    ("activate_tab", "Focus a Dia tab and its window (Dia freezes background tabs).", {"tabId": {"type": "integer"}}, ["tabId"]),
+    ("create_tab", "Open a new Dia tab in the background (never takes the owner's screen unless active:true).", {"url": {"type": "string"}, "active": {"type": "boolean"}}, ["url"]),
+    ("close_tab", "Close a tab we opened. Refuses the owner's tabs unless force.", {"tabId": {"type": "integer"}, "force": {"type": "boolean"}}, ["tabId"]),
+    ("activate_tab", "Make a tab the active one in its window. Raises the window over the owner's other apps only with focus:true; avoid that.", {"tabId": {"type": "integer"}, "focus": {"type": "boolean"}}, ["tabId"]),
 
     # ---- ownership (2026-11-26): work in our own tab, never Jay's ----
-    ("claim", "Open a tab of our own and attach to it in one step. Use this unless Jay named the tab.",
-     {"url": {"type": "string"}, "active": {"type": "boolean", "description": "bring it to the front (default true); background tabs are frozen by Dia"}}, ["url"]),
+    ("claim", "Open a tab of our own (in the background unless active:true) and attach to it in one step. Use this unless Jay named the tab.",
+     {"url": {"type": "string"}, "active": {"type": "boolean", "description": "bring it to the front; default false so the owner's screen is never taken"}}, ["url"]),
     ("release", "Close only the tabs we opened and detach. Never touches one of Jay's tabs.", {}, []),
 
     # ---- real input ----
@@ -189,6 +193,10 @@ async def on_call_tool(ctx, params) -> types.CallToolResult:
             is_error=True,
         )
     timeout = float(args.pop("timeout", DEFAULT_TIMEOUT))
+    if name == "wait_for":
+        # wait_for's own timeout is the page wait; keep it, and give the call room for it.
+        args["timeout"] = timeout
+        timeout = timeout + 10
 
     # The plain-English tools run in this process: they compose bridge commands
     # and never need the bridge to know they exist.
@@ -230,6 +238,14 @@ async def on_call_tool(ctx, params) -> types.CallToolResult:
             is_error=True,
         )
     res = await asyncio.to_thread(_post_request, cmd, timeout)
+    if (not res.get("ok") and "timeout waiting for extension" in str(res.get("error") or "")
+            and res.get("started") is False and res.get("withdrawn")):
+        # The worker was asleep and the bridge says the command never started and was
+        # withdrawn, so one retry cannot repeat it. A started command is never retried.
+        res = await asyncio.to_thread(_post_request, cmd, timeout)
+        if not res.get("ok") and "timeout waiting for extension" in str(res.get("error") or ""):
+            res["next"] = ("The extension did not answer twice. It wakes on its own within a minute; "
+                           "call status, then retry. Do not bring Dia to the front.")
     if name == "shot" and res.get("ok"):
         r = res.get("result") or {}
         if r.get("base64"):
@@ -251,7 +267,9 @@ def build_server() -> Server:
             "Discipline: the bridge runs only during active browser tasks; detach and stop it after; "
             "never attach a tab Jay has not named for the task. "
             "Flow: list_tabs -> attach(tabId) -> work -> detach. "
-            "Dia freezes background tabs: activate_tab before page work if calls time out."
+            "Never bring Dia or a tab to the front unless the owner asks: tabs open in the background. "
+            "When attach fails because another extension is in the tab, use dom_read, tab_go, dom_click and dom_fill. "
+            "dom_read returns 8000 characters by default; use selector or mode controls/links to read less."
         ),
         on_list_tools=on_list_tools,
         on_call_tool=on_call_tool,

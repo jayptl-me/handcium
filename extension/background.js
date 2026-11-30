@@ -46,6 +46,12 @@ let lastDrag = null;         // drag data captured from Input.dragIntercepted
 // are his: work in our own tab, refuse his unless it is named (force), and only
 // ever close what we opened.
 const ownedTabs = new Set();
+// A worker restart wipes globals, so the list of tabs we opened lives in session
+// storage too (1 Dec 2026: after a reload, close_tab refused our own tab).
+const ownedReady = chrome.storage.session.get('ownedTabs')
+  .then((v) => { for (const id of (v && v.ownedTabs) || []) ownedTabs.add(id); })
+  .catch(() => {});
+function saveOwned() { chrome.storage.session.set({ ownedTabs: [...ownedTabs] }).catch(() => {}); }
 const net = new Map();       // requestId -> record
 const consoleLog = [];       // {level, text, ts, stack?}
 const MAX_LOG = 500;
@@ -86,7 +92,17 @@ async function attach(tabId) {
     if (!tab) throw new Error('no such tab: ' + tabId);
   }
   if (!/^(https?|file|about):/i.test(tab.url || '')) throw new Error('cannot attach to ' + (tab.url || 'unknown').slice(0, 40));
-  await chrome.debugger.attach({ tabId }, '1.3');
+  try {
+    await chrome.debugger.attach({ tabId }, '1.3');
+  } catch (e) {
+    const m = String((e && e.message) || e);
+    if (/different extension|target_closed|Another debugger/i.test(m)) {
+      throw new Error(`cannot attach the debugger to tab ${tabId} (${m}). Another extension's frame or debugger is in this tab. ` +
+        'Use the debugger-free tools instead: dom_read (text, controls, links), tab_go (navigate, reload, back), ' +
+        'and dom_click / dom_fill on allowed sites.');
+    }
+    throw e;
+  }
   attachedTabId = tabId;
   await send('Runtime.enable');
   await send('Network.enable', { maxTotalBufferSize: 100000000, maxResourceBufferSize: 20000000 });
@@ -228,7 +244,7 @@ chrome.debugger.onDetach.addListener((source, reason) => {
   }
 });
 
-chrome.tabs.onRemoved.addListener((tabId) => { ownedTabs.delete(tabId); });
+chrome.tabs.onRemoved.addListener((tabId) => { ownedTabs.delete(tabId); saveOwned(); });
 
 // ---------- helpers ----------
 async function evaluate(expression, awaitPromise = false) {
@@ -495,7 +511,7 @@ async function perform(how, target, cmd) {
 const TAB_AGNOSTIC = new Set([
   'status', 'list_tabs', 'claim', 'release', 'attach', 'detach',
   'close_tab', 'activate_tab', 'reload_extension', 'dom_read', 'dom_open_chat',
-  'dom_click', 'dom_fill',
+  'dom_click', 'dom_fill', 'dom_search', 'dom_type', 'dom_send', 'tab_go',
 ]);
 
 // The page check every WhatsApp-only tool runs first (28 Nov 2026): the send selector
@@ -532,8 +548,9 @@ async function run(cmd) {
 
     // Open a tab of our own and attach to it in one step.
     case 'claim': {
-      const tab = await chrome.tabs.create({ url: cmd.url || 'about:blank', active: cmd.active !== false });
-      ownedTabs.add(tab.id);
+      // Background by default: an agent never takes the owner's screen unless asked.
+      const tab = await chrome.tabs.create({ url: cmd.url || 'about:blank', active: cmd.active === true });
+      ownedTabs.add(tab.id); saveOwned();
       const r = await attach(tab.id);
       return { ...r, tabId: tab.id, ours: true };
     }
@@ -546,6 +563,7 @@ async function run(cmd) {
         catch (e) {}
         ownedTabs.delete(id);
       }
+      saveOwned();
       if (attachedTabId != null) await detach();
       return { closed };
     }
@@ -569,8 +587,8 @@ async function run(cmd) {
     }
 
     case 'create_tab': {
-      const tab = await chrome.tabs.create({ url: cmd.url, active: cmd.active !== false });
-      ownedTabs.add(tab.id);
+      const tab = await chrome.tabs.create({ url: cmd.url, active: cmd.active === true });
+      ownedTabs.add(tab.id); saveOwned();
       return { tabId: tab.id, url: tab.url || cmd.url, title: tab.title || '', ours: true };
     }
 
@@ -580,15 +598,40 @@ async function run(cmd) {
         throw new Error('refusing to close a tab we did not open: ' + JSON.stringify((t && (t.title || t.url)) || cmd.tabId) + ' — pass force:true only once Jay has named this tab');
       }
       await chrome.tabs.remove(cmd.tabId);
-      ownedTabs.delete(cmd.tabId);
+      ownedTabs.delete(cmd.tabId); saveOwned();
       if (attachedTabId === cmd.tabId) attachedTabId = null;
       return { closed: cmd.tabId };
+    }
+
+    // Navigate, reload, back or forward without the debugger, so it works when another
+    // extension's frame vetoes chrome.debugger. Only on tabs we opened unless force.
+    case 'tab_go': {
+      await ownedReady;
+      const tabId = cmd.tabId;
+      if (tabId == null) throw new Error('tab_go needs tabId');
+      if (!ownedTabs.has(tabId) && cmd.force !== true) {
+        throw new Error('refusing to move a tab we did not open; pass force:true only once the owner named this tab');
+      }
+      if (cmd.url) await chrome.tabs.update(tabId, { url: cmd.url });
+      else if (cmd.action === 'reload') await chrome.tabs.reload(tabId, { bypassCache: !!cmd.hard });
+      else if (cmd.action === 'back') await chrome.tabs.goBack(tabId);
+      else if (cmd.action === 'forward') await chrome.tabs.goForward(tabId);
+      else throw new Error('tab_go needs url, or action reload | back | forward');
+      // Wait for the load to finish (up to 15 s) so the next read sees the new page.
+      const until = Date.now() + Math.min(30, cmd.wait || 15) * 1000;
+      let tab = await chrome.tabs.get(tabId);
+      while (tab.status !== 'complete' && Date.now() < until) {
+        await new Promise((r) => setTimeout(r, 200));
+        tab = await chrome.tabs.get(tabId);
+      }
+      return { tabId, url: tab.url, title: tab.title, loaded: tab.status === 'complete' };
     }
 
     case 'activate_tab': {
       const tab = await chrome.tabs.get(cmd.tabId);
       await chrome.tabs.update(cmd.tabId, { active: true });
-      if (tab.windowId != null) await chrome.windows.update(tab.windowId, { focused: true });
+      // Raising the window takes the owner's screen; only when the caller asks for it.
+      if (cmd.focus === true && tab.windowId != null) await chrome.windows.update(tab.windowId, { focused: true });
       return { tabId: cmd.tabId, url: tab.url, title: tab.title };
     }
 
@@ -1119,7 +1162,7 @@ async function run(cmd) {
       if (tabId == null) throw new Error('dom_read needs tabId');
       const [res] = await chrome.scripting.executeScript({
         target: { tabId },
-        args: [cmd.mode || 'text', cmd.selector || null, Math.min(cmd.maxChars || 60000, 400000), !!cmd.scrollTopFirst, cmd.waitMs || 1500],
+        args: [cmd.mode || 'text', cmd.selector || null, Math.min(cmd.maxChars || 8000, 100000), !!cmd.scrollTopFirst, cmd.waitMs || 1500],
         func: async (mode, selector, maxChars, scrollTopFirst, waitMs) => {
           const msgs = () => [...document.querySelectorAll('#main [data-pre-plain-text]')];
           if (scrollTopFirst) {
@@ -1129,7 +1172,7 @@ async function run(cmd) {
             if (el) { el.scrollTop = 0; await new Promise((r) => setTimeout(r, waitMs)); }
           }
           if (mode === 'wa_messages') {
-            return msgs().map((m) => ({ meta: m.getAttribute('data-pre-plain-text'), text: (m.innerText || '').slice(0, 4000) }));
+            return msgs().slice(-200).map((m) => ({ meta: m.getAttribute('data-pre-plain-text'), text: (m.innerText || '').slice(0, 4000) }));
           }
           if (mode === 'wa_chats') {
             const pane = document.querySelector('#pane-side');
@@ -1504,7 +1547,7 @@ async function pollLoop() {
         const giveUp = setTimeout(() => ctrl.abort(), 40000);
         let res;
         try {
-          res = await fetch(BRIDGE + '/cmd', {
+          res = await fetch(BRIDGE + '/cmd?ack=1', {
             cache: 'no-store',
             headers: { 'x-bridge-token': await bridgeToken() },
             signal: ctrl.signal,
@@ -1519,6 +1562,10 @@ async function pollLoop() {
         continue;
       }
       if (!cmd || !cmd.id) continue;
+      // Confirm before running: the bridge re-queues a command nobody confirmed, which is
+      // safe only because a command is confirmed before it starts.
+      try { await post('/ack', { id: cmd.id }); } catch (e) {}
+      await ownedReady;
       let out;
       try {
         out = { id: cmd.id, ok: true, result: await run(cmd) };

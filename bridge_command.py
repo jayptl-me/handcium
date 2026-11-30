@@ -21,7 +21,8 @@ def build_command(name: str, args: dict | None, allowed: set[str] | frozenset[st
     arguments = dict(args or {})
     claimed = arguments.pop("type", None)
     # how long the caller waits is the forwarder's business, not the bridge's
-    arguments.pop("timeout", None)
+    if name != "wait_for":  # wait_for's timeout is its own page wait, not the caller's
+        arguments.pop("timeout", None)
     if claimed is not None and claimed != name:
         return None, (
             f"a tool call may not set its own command type: {name} asked the bridge to run "

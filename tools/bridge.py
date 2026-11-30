@@ -64,6 +64,8 @@ POLLER_CONNS: set = set()
 POLLERS_LOCK = threading.Lock()
 # cid -> (time handed out, command): commands given to a confirming poller, not yet acked.
 UNACKED: dict = {}
+# cids the extension confirmed it started, so a caller knows a retry could repeat it.
+ACKED: set = set()
 INFLIGHT: dict = {}
 
 
@@ -160,11 +162,27 @@ def wait_result(cid: str, timeout: float) -> dict:
             left = deadline - time.time()
             if left <= 0:
                 # Nothing came back. Do not sit here believing in this poller.
+                # Still queued means no poller ever took it: withdraw it so it cannot
+                # run late, and tell the caller it never started.
+                withdrawn = False
+                for i, c in enumerate(queue):
+                    if c.get("id") == cid:
+                        queue.pop(i)
+                        withdrawn = True
+                        break
+                with POLLERS_LOCK:
+                    started = cid in ACKED
+                    ACKED.discard(cid)
+                    if cid in UNACKED:
+                        UNACKED.pop(cid, None)
+                        withdrawn = True
                 dropped = drop_stalled(cid)
                 return {
                     "ok": False,
                     "error": "timeout waiting for extension",
                     "dropped_pollers": dropped,
+                    "started": started,
+                    "withdrawn": withdrawn,
                 }
             cond.wait(min(left, 0.5))
         return results.pop(cid)
@@ -263,12 +281,14 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.startswith("/ack"):
             with POLLERS_LOCK:
                 UNACKED.pop(payload.get("id"), None)
+                ACKED.add(payload.get("id"))
             return self._json(200, {"ok": True})
         if self.path.startswith("/result"):
             cid = payload.get("id")
             with POLLERS_LOCK:
                 INFLIGHT.pop(cid, None)
                 UNACKED.pop(cid, None)
+                ACKED.discard(cid)
             with cond:
                 results[cid] = payload
                 cond.notify_all()
