@@ -66,6 +66,12 @@ POLLERS_LOCK = threading.Lock()
 UNACKED: dict = {}
 # cids the extension confirmed it started, so a caller knows a retry could repeat it.
 ACKED: set = set()
+# Each hand-out of a command gets a fresh lease; an ack counts only for the live lease,
+# so a poller whose command was re-queued or withdrawn can never start it late.
+LEASE = [0]
+# When each result arrived, so results nobody waits for any more can be dropped.
+RESULT_AT: dict = {}
+RESULT_TTL_S = 120.0
 INFLIGHT: dict = {}
 
 
@@ -135,7 +141,7 @@ def _alive(conn) -> bool:
         return conn.recv(1, socket.MSG_PEEK) != b""
     except BlockingIOError:
         return True
-    except OSError:
+    except (OSError, ValueError):  # closed socket, or a fd select cannot take
         return False
 
 
@@ -185,6 +191,7 @@ def wait_result(cid: str, timeout: float) -> dict:
                     "withdrawn": withdrawn,
                 }
             cond.wait(min(left, 0.5))
+        RESULT_AT.pop(cid, None)
         return results.pop(cid)
 
 
@@ -266,7 +273,9 @@ class Handler(BaseHTTPRequestHandler):
                 with POLLERS_LOCK:
                     INFLIGHT[cmd.get("id")] = self.connection
                     if acks:
-                        UNACKED[cmd.get("id")] = (time.time(), cmd)
+                        LEASE[0] += 1
+                        cmd = {**cmd, "lease": LEASE[0]}
+                        UNACKED[cmd.get("id")] = (time.time(), {k: v for k, v in cmd.items() if k != "lease"}, LEASE[0])
                 return self._json(200, cmd)
             finally:
                 LAST_POLL["open"] -= 1
@@ -279,9 +288,17 @@ class Handler(BaseHTTPRequestHandler):
             return self._forbidden()
         payload = self._read_json()
         if self.path.startswith("/ack"):
+            cid, lease = payload.get("id"), payload.get("lease")
+            if not cid:
+                return self._json(400, {"ok": False, "error": "ack needs an id"})
             with POLLERS_LOCK:
-                UNACKED.pop(payload.get("id"), None)
-                ACKED.add(payload.get("id"))
+                entry = UNACKED.get(cid)
+                if entry is None or entry[2] != lease:
+                    # Re-queued to another poller, or withdrawn at the caller's deadline:
+                    # this poller must not run it.
+                    return self._json(409, {"ok": False, "error": "lease is no longer live"})
+                UNACKED.pop(cid, None)
+                ACKED.add(cid)
             return self._json(200, {"ok": True})
         if self.path.startswith("/result"):
             cid = payload.get("id")
@@ -290,7 +307,13 @@ class Handler(BaseHTTPRequestHandler):
                 UNACKED.pop(cid, None)
                 ACKED.discard(cid)
             with cond:
+                now = time.time()
+                for old in [k for k, t in RESULT_AT.items() if now - t > RESULT_TTL_S]:
+                    RESULT_AT.pop(old, None)
+                    results.pop(old, None)
+                    ACKED.discard(old)
                 results[cid] = payload
+                RESULT_AT[cid] = now
                 cond.notify_all()
             return self._json(200, {"ok": True})
         if self.path.startswith("/report"):

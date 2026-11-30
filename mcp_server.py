@@ -120,7 +120,8 @@ def _wake_dia() -> bool:
 
     Manifest V3 kills an extension worker after ~30s without events, and a pending
     fetch does not count. Nothing wakes it while the browser sits in the background,
-    but activating the app fires window and tab events. Set DIA_WAKE=0 to skip this.
+    but activating the app fires window and tab events. Off unless DIA_WAKE=1,
+    because it takes the owner's screen.
     """
     # Off by default (1 Dec 2026): `open -a Dia` takes the owner's screen. The bridge now
     # re-queues work an asleep worker never took, and the 1-minute alarm wakes it.
@@ -146,7 +147,14 @@ def _call(cmd: dict[str, Any], timeout: float | None = None) -> Any:
         # Parked worker: waking first turns a 30s stall into a normal call.
         _wake_dia()
     res = _bridge(cmd, window)
-    if not res.get("ok") and "timeout waiting for extension" in str(res.get("error") or ""):
+    if (
+        not res.get("ok")
+        and "timeout waiting for extension" in str(res.get("error") or "")
+        and res.get("started") is False
+        and res.get("withdrawn")
+    ):
+        # Retry only what the bridge proves never started and can no longer start:
+        # a second send of a click that did run would click twice.
         _wake_dia()
         res = _bridge(cmd, max(45.0, window))
     if not res.get("ok"):

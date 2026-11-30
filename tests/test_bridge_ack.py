@@ -75,7 +75,9 @@ class TestBridgeAck(unittest.TestCase):
                 return
             self.seen.append(cmd["id"])
             if ack:
-                post(self.port, "/ack", {"id": cmd["id"]}, TOKEN)
+                r = self._ack(cmd["id"], cmd.get("lease"))
+                if not r.get("ok"):
+                    return  # the bridge took it back: never run it
             post(self.port, "/result", {"id": cmd["id"], "ok": True, "result": cmd["type"]}, TOKEN)
         t = threading.Thread(target=go, daemon=True)
         t.start()
@@ -119,6 +121,56 @@ class TestBridgeAck(unittest.TestCase):
         self.assertIs(res.get("started"), False)
         self.assertTrue(res.get("withdrawn"), res)
         self.assertEqual(self.bridge.queue, [])
+
+    def _ack(self, cid, lease):
+        try:
+            return post(self.port, "/ack", {"id": cid, "lease": lease}, TOKEN)
+        except Exception as e:  # urllib raises on 409
+            return {"ok": False, "code": getattr(e, "code", None)}
+
+    def _take(self):
+        s = raw_poll(self.port, "/cmd?ack=1")
+        s.settimeout(5)
+        data = b""
+        while b"\r\n\r\n" not in data or not data.rstrip().endswith(b"}"):
+            data += s.recv(65536)
+        return s, json.loads(data.split(b"\r\n\r\n", 1)[1])
+
+    def test_a_late_ack_after_requeue_is_rejected(self):
+        # Poller A takes the command and stalls past ACK_WAIT_S; it is re-queued to B.
+        # A's late ack must be refused, or the command runs twice.
+        out = {}
+        threading.Thread(
+            target=lambda: out.update(post(self.port, "/request", {"cmd": {"type": "click"}, "timeout": 4}, TOKEN)),
+            daemon=True,
+        ).start()
+        a, cmd_a = self._take()
+        time.sleep(1.2)  # past ACK_WAIT_S and one requeue sweep
+        b, cmd_b = self._take()
+        self.assertEqual(cmd_a["id"], cmd_b["id"])
+        self.assertNotEqual(cmd_a.get("lease"), cmd_b.get("lease"))
+        late = self._ack(cmd_a["id"], cmd_a.get("lease"))
+        self.assertFalse(late.get("ok"), "a late ack for an old lease must be refused")
+        self.assertTrue(self._ack(cmd_b["id"], cmd_b.get("lease")).get("ok"))
+        a.close(); b.close()
+
+    def test_a_timeout_while_unacked_rejects_the_late_ack(self):
+        out = {}
+        t = threading.Thread(
+            target=lambda: out.update(post(self.port, "/request", {"cmd": {"type": "click"}, "timeout": 0.3}, TOKEN)),
+            daemon=True,
+        )
+        self.bridge.ACK_WAIT_S = 5.0  # no requeue: the caller's deadline comes first
+        t.start()
+        s, cmd = self._take()
+        t.join(3)
+        self.assertIs(out.get("started"), False, out)
+        self.assertTrue(out.get("withdrawn"), out)
+        self.assertFalse(self._ack(cmd["id"], cmd.get("lease")).get("ok"), "withdrawn means it must never run")
+        s.close()
+
+    def test_ack_without_id_is_refused(self):
+        self.assertFalse(self._ack(None, None).get("ok"))
 
 
 if __name__ == "__main__":

@@ -244,7 +244,11 @@ chrome.debugger.onDetach.addListener((source, reason) => {
   }
 });
 
-chrome.tabs.onRemoved.addListener((tabId) => { ownedTabs.delete(tabId); saveOwned(); });
+chrome.tabs.onRemoved.addListener(async (tabId) => {
+  await ownedReady; // a wake restore must not re-add a tab that just closed
+  ownedTabs.delete(tabId);
+  saveOwned();
+});
 
 // ---------- helpers ----------
 async function evaluate(expression, awaitPromise = false) {
@@ -612,19 +616,35 @@ async function run(cmd) {
       if (!ownedTabs.has(tabId) && cmd.force !== true) {
         throw new Error('refusing to move a tab we did not open; pass force:true only once the owner named this tab');
       }
-      if (cmd.url) await chrome.tabs.update(tabId, { url: cmd.url });
+      const before = await chrome.tabs.get(tabId);
+      if (cmd.url) {
+        let u;
+        try { u = new URL(cmd.url); } catch (e) { throw new Error('tab_go url is not a valid URL'); }
+        if (u.protocol !== 'https:' && u.protocol !== 'http:') throw new Error('tab_go opens only http and https pages');
+        await chrome.tabs.update(tabId, { url: u.href });
+      }
       else if (cmd.action === 'reload') await chrome.tabs.reload(tabId, { bypassCache: !!cmd.hard });
       else if (cmd.action === 'back') await chrome.tabs.goBack(tabId);
       else if (cmd.action === 'forward') await chrome.tabs.goForward(tabId);
       else throw new Error('tab_go needs url, or action reload | back | forward');
-      // Wait for the load to finish (up to 15 s) so the next read sees the new page.
-      const until = Date.now() + Math.min(30, cmd.wait || 15) * 1000;
+      // Wait for the load to finish (default 15 s, wait:0 returns at once) so the next read
+      // sees the new page. A tab can still say "complete" for the old page for a moment, so
+      // first wait (up to 2 s) for it to start loading or change URL.
+      const waitS = Math.max(0, Math.min(30, cmd.wait ?? 15));
+      const until = Date.now() + waitS * 1000;
+      const startBy = Date.now() + Math.min(2000, waitS * 1000);
       let tab = await chrome.tabs.get(tabId);
+      let left = tab.status === 'loading' || tab.url !== before.url;
+      while (!left && Date.now() < startBy) {
+        await new Promise((r) => setTimeout(r, 100));
+        tab = await chrome.tabs.get(tabId);
+        left = tab.status === 'loading' || tab.url !== before.url;
+      }
       while (tab.status !== 'complete' && Date.now() < until) {
         await new Promise((r) => setTimeout(r, 200));
         tab = await chrome.tabs.get(tabId);
       }
-      return { tabId, url: tab.url, title: tab.title, loaded: tab.status === 'complete' };
+      return { tabId, url: tab.url, title: tab.title, loaded: left && tab.status === 'complete' };
     }
 
     case 'activate_tab': {
@@ -1564,7 +1584,11 @@ async function pollLoop() {
       if (!cmd || !cmd.id) continue;
       // Confirm before running: the bridge re-queues a command nobody confirmed, which is
       // safe only because a command is confirmed before it starts.
-      try { await post('/ack', { id: cmd.id }); } catch (e) {}
+      // Run only on an accepted ack (200), or a 404 from an older bridge with no /ack. A 409
+      // means the bridge gave it to another poller or withdrew it; no answer means we cannot
+      // know, so skip: a missed command is reported, a doubled click is not.
+      const ack = await post('/ack', { id: cmd.id, lease: cmd.lease });
+      if (!ack || (ack.status !== 200 && ack.status !== 404)) continue;
       await ownedReady;
       let out;
       try {
