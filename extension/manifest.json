@@ -13,7 +13,8 @@
   ],
   "host_permissions": [
     "http://127.0.0.1:9777/*",
-    "https://web.whatsapp.com/*"
+    "https://web.whatsapp.com/*",
+    "https://app.devin.ai/*"
   ],
   "action": {
     "default_title": "Run Dia Live Bridge probe"

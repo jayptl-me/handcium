@@ -23,6 +23,7 @@ const BUILD = '2026-11-28-wa-tools';
 // of per-key events) and `press` (a shortcut instead of hunting a button).
 
 import { batchRefusal, isWhatsAppUrl, needsWhatsAppPage } from './whatsapp-guard.js';
+import { domActRefusal } from './dom-act-guard.js';
 
 const BRIDGE = 'http://127.0.0.1:9777';
 // Local bridge secret: read from bridge-token.txt beside this file, which is gitignored
@@ -494,6 +495,7 @@ async function perform(how, target, cmd) {
 const TAB_AGNOSTIC = new Set([
   'status', 'list_tabs', 'claim', 'release', 'attach', 'detach',
   'close_tab', 'activate_tab', 'reload_extension', 'dom_read', 'dom_open_chat',
+  'dom_click', 'dom_fill',
 ]);
 
 // The page check every WhatsApp-only tool runs first (28 Nov 2026): the send selector
@@ -1250,6 +1252,67 @@ async function run(cmd) {
         },
       });
       return { tabId, ...(res ? res.result : { opened: false }) };
+    }
+
+    // Click or fill without the debugger, on the sites dom-act-guard.js allows only
+    // (1 Dec 2026). A foreign extension frame vetoes chrome.debugger for a whole tab,
+    // but not chrome.scripting, so the guard is the only thing between this and a
+    // wrong tab. Target: a CSS selector, or the exact visible text of a control.
+    case 'dom_click':
+    case 'dom_fill': {
+      const tabId = cmd.tabId != null ? cmd.tabId : attachedTabId;
+      if (tabId == null) throw new Error(`${cmd.type} needs tabId`);
+      const tab = await chrome.tabs.get(tabId);
+      const refusal = domActRefusal(cmd.type, tab && tab.url);
+      if (refusal) throw new Error(refusal);
+      if (!cmd.selector && !cmd.text) throw new Error(`${cmd.type} needs selector or text`);
+      const [res] = await chrome.scripting.executeScript({
+        target: { tabId },
+        args: [cmd.type, cmd.selector || null, cmd.text || null, cmd.value == null ? null : String(cmd.value)],
+        func: (type, selector, text, value) => {
+          const CONTROLS = 'button,a,[role=button],[role=switch],[role=checkbox],[role=tab],[role=option],[role=menuitem],[role=combobox],label,input,textarea,select,[contenteditable=true]';
+          const seen = (e) => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+          let el = null, matches = 0;
+          if (selector) {
+            const all = [...document.querySelectorAll(selector)].filter(seen);
+            matches = all.length; el = all[0] || null;
+          } else {
+            const want = text.trim();
+            const all = [...document.querySelectorAll(CONTROLS)].filter(seen).filter((e) =>
+              (e.innerText || e.getAttribute('aria-label') || e.getAttribute('placeholder') || '').trim() === want);
+            matches = all.length; el = all[0] || null;
+          }
+          if (!el) return { done: false, why: 'no visible element matches', matches };
+          if (matches > 1) return { done: false, why: `${matches} visible elements match; give a selector`, matches };
+          const state = (e) => ({ tag: e.tagName, text: (e.innerText || e.getAttribute('aria-label') || '').slice(0, 80),
+            checked: e.getAttribute('aria-checked') ?? e.getAttribute('data-state') ?? (e.checked === undefined ? null : e.checked) });
+          if (type === 'dom_click') {
+            const r = el.getBoundingClientRect();
+            const o = { bubbles: true, cancelable: true, view: window,
+              clientX: Math.round(r.left + r.width / 2), clientY: Math.round(r.top + r.height / 2) };
+            const before = state(el);
+            for (const t of ['pointerover', 'pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) {
+              const Ev = t.startsWith('pointer') ? PointerEvent : MouseEvent;
+              el.dispatchEvent(new Ev(t, o));
+            }
+            return { done: true, before, after: state(el) };
+          }
+          if (value == null) return { done: false, why: 'dom_fill needs value' };
+          el.focus();
+          if (el.isContentEditable) {
+            const sel = window.getSelection(); const range = document.createRange();
+            range.selectNodeContents(el); sel.removeAllRanges(); sel.addRange(range);
+            document.execCommand('insertText', false, value);
+          } else {
+            const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+            Object.getOwnPropertyDescriptor(proto, 'value').set.call(el, value);
+            el.dispatchEvent(new Event('input', { bubbles: true }));
+            el.dispatchEvent(new Event('change', { bubbles: true }));
+          }
+          return { done: true, now: (el.value ?? el.innerText ?? '').slice(0, 200) };
+        },
+      });
+      return { tabId, type: cmd.type, ...(res ? res.result : { done: false }) };
     }
 
     case 'wait_for': {
