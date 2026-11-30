@@ -1135,6 +1135,21 @@ async function run(cmd) {
             const pane = document.querySelector('#pane-side');
             return pane ? [...pane.querySelectorAll('span[title]')].map((e) => e.getAttribute('title')).filter(Boolean) : [];
           }
+          if (mode === 'controls') {
+            // Read-only: every visible switch, checkbox and select-like control with its state
+            // and the text of the row it sits in, so a caller can pick one by id or selector.
+            const sel = '[role=switch],[role=checkbox],input[type=checkbox],[role=combobox],select';
+            return [...document.querySelectorAll(sel)].filter((e) => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; })
+              .map((e, i) => {
+                let row = e.parentElement;
+                for (let k = 0; k < 6 && row && (row.innerText || '').trim().length < 12; k++) row = row.parentElement;
+                return { i, tag: e.tagName, role: e.getAttribute('role'), id: e.id || null, name: e.getAttribute('name'),
+                  ariaLabel: e.getAttribute('aria-label'),
+                  state: e.getAttribute('aria-checked') ?? e.getAttribute('data-state') ?? (e.checked === undefined ? null : e.checked),
+                  value: (e.value ?? e.innerText ?? '').toString().slice(0, 60),
+                  row: (row ? row.innerText : '').replace(/\s+/g, ' ').trim().slice(0, 140) };
+              });
+          }
           const root = selector ? document.querySelector(selector) : document.body;
           return root ? (root.innerText || '').slice(0, maxChars) : null;
         },
