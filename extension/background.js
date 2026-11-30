@@ -1289,8 +1289,13 @@ async function run(cmd) {
           if (!origins.includes(location.origin)) return { done: false, why: `page is now ${location.origin}; nothing was clicked or typed` };
           const CONTROLS = 'button,a,[role=button],[role=switch],[role=checkbox],[role=tab],[role=option],[role=menuitem],[role=combobox],label,input,textarea,select,[contenteditable=true]';
           const seen = (e) => {
-            const r = e.getBoundingClientRect();
+            let r = e.getBoundingClientRect();
             if (!(r.width > 0 && r.height > 0)) return false;
+            // elementFromPoint sees only the viewport, so bring an off-screen control in first.
+            if (r.top < 0 || r.bottom > innerHeight || r.left < 0 || r.right > innerWidth) {
+              e.scrollIntoView({ block: 'center', inline: 'center' });
+              r = e.getBoundingClientRect();
+            }
             const cs = getComputedStyle(e);
             if (cs.visibility === 'hidden' || Number(cs.opacity) === 0) return false;
             // On top at its centre: a control behind an open dialog is not clickable.
