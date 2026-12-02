@@ -56,10 +56,22 @@ let lastDrag = null;         // drag data captured from Input.dragIntercepted
 const ownedTabs = new Set();
 // A worker restart wipes globals, so the list of tabs we opened lives in session
 // storage too (1 Dec 2026: after a reload, close_tab refused our own tab).
-const ownedReady = chrome.storage.session.get('ownedTabs')
-  .then((v) => { for (const id of (v && v.ownedTabs) || []) ownedTabs.add(id); })
+// Windows this extension created (3 Dec 2026). A window whose last tab closes is supposed to
+// go with it, and on this build it did not always: Jay found a pile of Dia windows, each with
+// nothing in it, because a probe opened one per chat and only closed the tab. Remembering the
+// window ids is what lets a later pass find them again after a worker restart.
+const ownedWindows = new Set();
+const ownedReady = chrome.storage.session.get(['ownedTabs', 'ownedWindows'])
+  .then((v) => {
+    for (const id of (v && v.ownedTabs) || []) ownedTabs.add(id);
+    for (const id of (v && v.ownedWindows) || []) ownedWindows.add(id);
+  })
   .catch(() => {});
-function saveOwned() { chrome.storage.session.set({ ownedTabs: [...ownedTabs] }).catch(() => {}); }
+function saveOwned() {
+  chrome.storage.session
+    .set({ ownedTabs: [...ownedTabs], ownedWindows: [...ownedWindows] })
+    .catch(() => {});
+}
 const net = new Map();       // requestId -> record
 const consoleLog = [];       // {level, text, ts, stack?}
 const MAX_LOG = 500;
@@ -529,6 +541,7 @@ async function perform(how, target, cmd) {
 // is attached first (see run()).
 const TAB_AGNOSTIC = new Set([
   'status', 'list_tabs', 'claim', 'release', 'attach', 'detach', 'new_window',
+  'list_windows', 'close_window', 'ensure_window',
   'close_tab', 'activate_tab', 'reload_extension', 'dom_read', 'dom_open_chat',
   'dom_click', 'dom_fill', 'dom_search', 'dom_type', 'dom_send', 'tab_go',
 ]);
@@ -572,10 +585,52 @@ async function run(cmd) {
     // Open a tab of our own and attach to it in one step.
     case 'claim': {
       // Background by default: an agent never takes the owner's screen unless asked.
-      const tab = await chrome.tabs.create({ url: cmd.url || 'about:blank', active: cmd.active === true });
+      const tab = await chrome.tabs.create({
+        url: cmd.url || 'about:blank',
+        active: cmd.active === true,
+        ...(cmd.windowId != null ? { windowId: cmd.windowId } : {}),
+      });
       ownedTabs.add(tab.id); saveOwned();
+      // A window has to be born with a tab, so `ensure_window` leaves an about:blank in it.
+      // That placeholder would keep the window alive after the real chat's tab closes, which
+      // is the same empty-window problem one layer down. Drop it now that a real tab is here.
+      if (cmd.windowId != null) {
+        const sibs = await chrome.tabs.query({ windowId: cmd.windowId }).catch(() => []);
+        for (const s of sibs) {
+          if (s.id !== tab.id && ownedTabs.has(s.id) && (s.url || '') === 'about:blank') {
+            ownedTabs.delete(s.id);
+            try { await chrome.tabs.remove(s.id); } catch (e) {}
+          }
+        }
+        saveOwned();
+      }
       const r = await attach(tab.id);
       return { ...r, tabId: tab.id, ours: true };
+    }
+
+    // The one window our chats live in: reuse the window we already made, or make it once.
+    // A window per chat is what produced 32 empty Dia windows on Jay's Mac (3 Dec 2026); the
+    // measurement that made a window look necessary only needs the tab to be front *once*
+    // (`probe_parallel_tabs.py`: a tab shown once keeps running in the background).
+    case 'ensure_window': {
+      await ownedReady;
+      for (const id of [...ownedWindows]) {
+        try {
+          const w = await chrome.windows.get(id);
+          if (w) return { windowId: id, reused: true };
+        } catch (e) { ownedWindows.delete(id); saveOwned(); }
+      }
+      const win = await chrome.windows.create({
+        url: cmd.url || 'about:blank',
+        focused: false,
+        width: 1100,
+        height: 800,
+      });
+      ownedWindows.add(win.id);
+      const tab = (win.tabs && win.tabs[0]) || null;
+      if (tab) ownedTabs.add(tab.id);
+      saveOwned();
+      return { windowId: win.id, reused: false, tabId: tab ? tab.id : null };
     }
 
     // A window of our own, for the parallel-tab measurement (2 Dec 2026). Dia freezes every tab
@@ -589,8 +644,47 @@ async function run(cmd) {
         height: cmd.height || 600,
       });
       const tab = (win.tabs && win.tabs[0]) || null;
-      if (tab) { ownedTabs.add(tab.id); saveOwned(); }
+      ownedWindows.add(win.id);
+      if (tab) ownedTabs.add(tab.id);
+      saveOwned();
       return { windowId: win.id, tabId: tab ? tab.id : null, url: (tab && tab.url) || cmd.url };
+    }
+
+    // Every window, with what is in it and whether it is ours. Read-only.
+    case 'list_windows': {
+      await ownedReady;
+      const wins = await chrome.windows.getAll({ populate: true });
+      return wins.map((w) => {
+        const tabs = (w.tabs || []).map((t) => ({
+          tabId: t.id, url: t.url || '', ours: ownedTabs.has(t.id),
+        }));
+        return {
+          windowId: w.id,
+          focused: !!w.focused,
+          tabCount: tabs.length,
+          ours: ownedWindows.has(w.id),
+          emptyOfHis: tabs.every((t) => t.ours),
+          tabs: tabs,
+        };
+      });
+    }
+
+    // Close one window, and only if every tab in it is ours (or it is empty). A window that
+    // holds even one tab of Jay's is refused, not emptied: his work is not a side effect of
+    // our clean-up.
+    case 'close_window': {
+      await ownedReady;
+      const win = await chrome.windows.get(cmd.windowId, { populate: true });
+      const his = (win.tabs || []).filter((t) => !ownedTabs.has(t.id));
+      if (his.length && cmd.force !== true) {
+        return { closed: false, why: 'that window holds ' + his.length + ' of his tabs',
+                 windowId: cmd.windowId, keptTabs: his.map((t) => t.id) };
+      }
+      for (const t of win.tabs || []) ownedTabs.delete(t.id);
+      ownedWindows.delete(cmd.windowId);
+      saveOwned();
+      await chrome.windows.remove(cmd.windowId);
+      return { closed: true, windowId: cmd.windowId };
     }
 
     // Close every tab we opened (never one of his) and detach.
@@ -634,6 +728,26 @@ async function run(cmd) {
       if (!ownedTabs.has(cmd.tabId) && cmd.force !== true) {
         const t = await chrome.tabs.get(cmd.tabId).catch(() => null);
         throw new Error('refusing to close a tab we did not open: ' + JSON.stringify((t && (t.title || t.url)) || cmd.tabId) + ' — pass force:true only once Jay has named this tab');
+      }
+      // Read the window BEFORE the tab goes. The first version of this read it afterwards,
+      // `chrome.tabs.get` threw on the id it had just removed, and the cleanup silently did
+      // nothing — which is how 32 empty Dia windows survived their tabs (3 Dec 2026).
+      const before = await chrome.tabs.get(cmd.tabId).catch(() => null);
+      const wid = before ? before.windowId : null;
+      let lastOfOurs = false;
+      if (wid != null && ownedWindows.has(wid)) {
+        const win = await chrome.windows.get(wid, { populate: true }).catch(() => ({ tabs: [] }));
+        lastOfOurs = ((win.tabs || []).filter((t) => t.id !== cmd.tabId)).length === 0;
+      }
+      if (lastOfOurs) {
+        // Dia answers a closed last tab by putting a start page in the window instead of
+        // closing it, so the window has to be removed while it is still empty.
+        ownedWindows.delete(wid);
+        ownedTabs.delete(cmd.tabId);
+        saveOwned();
+        await detachTab(cmd.tabId);
+        await chrome.windows.remove(wid);
+        return { closed: cmd.tabId, windowClosed: wid };
       }
       await chrome.tabs.remove(cmd.tabId);
       ownedTabs.delete(cmd.tabId); saveOwned();
