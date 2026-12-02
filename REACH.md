@@ -71,17 +71,18 @@ only where the block goes — and whether the shape has been written down for th
 | harness | where the block goes | shape | `dia` today |
 |---|---|---|---|
 | **OpenCode / T3** | `~/.config/opencode/opencode.jsonc` → `mcp.servers` | `{"type":"local","command":[…]}` | **registered** — every T3 session has it |
-| **Codex** | `~/.codex/config.toml` → `[mcp_servers.dia]` | `command = "…python"`, `args = ["…mcp_server.py"]` | not registered (6 other servers) |
-| **Claude Code** | `~/.claude.json` → `mcpServers`, or `claude mcp add --transport stdio dia -- <python> <server>` | same `command`/`args` | not registered |
+| **Codex** | `~/.codex/config.toml` → `[mcp_servers.dia]` | `command = "…python"`, `args = ["…mcp_server.py"]` | **registered 3 Dec** — `codex mcp list` shows it `enabled` |
+| **Claude Code** | `~/.claude.json` → top-level `mcpServers` (9 servers there now; no `claude` binary on PATH, so the file was edited directly) | same `command`/`args` | **registered 3 Dec** |
 | **Cursor** | `~/.cursor/mcp.json` → `mcpServers` | same `command`/`args` | only `arms` |
-| **Kilo** | `~/.config/kilo/kilo.jsonc` → `mcp` | OpenCode's shape (`type`,`command`) | 4 servers, no `dia` |
-| **Zed** | `~/.config/zed/settings.json` → `context_servers` | `{"command":{"path":…,"args":[…]}}` | only a remote `arms` |
+| **Kilo** | `~/.config/kilo/kilo.jsonc` → `mcp` | OpenCode's shape (`type`,`command`), JSONC — insert textually so comments survive | **registered 3 Dec** |
+| **Zed** | `~/.config/zed/settings.json` → `context_servers` | `{"command":{"path":…,"args":[…]}}` | not registered |
 | **Muse** | `~/.config/muse/settings.json` → `mcpServers` | entries carry a `mode`; the stdio mode's keys must be read from Muse's own docs before writing | only `arms` (remote) |
 | **Vibe** | `~/.vibe/config.toml` → `[[mcp_servers]]` | table array: `name`, `transport`, then command/args for stdio | only a remote `arms` |
-| **Hermes** | `~/.hermes/config.yaml` | YAML mcp block | one server (figma) |
+| **Hermes** | `hermes mcp add dia --connect-timeout 60 --command <python> --args <server>` (writes `~/.hermes/config.yaml`) | its own CLI; it connects, lists the tools and asks which to enable | **registered 3 Dec** — connected and found **35/35 tools**; a running session needs `/reload-mcp` or a new session |
 | **Sixth** | `~/.config/sixth/mcp_config.json` → `mcpServers` | `command`/`args` | only `pixellab` |
 | **Devin** | `~/.config/devin/mcp_config.json` | remote-oriented (`arms`, `yarda`) — whether a local command runs from Devin's side is unproved | no `dia` |
 | **Goose** | `~/.config/goose` — no config file yet | extensions | nothing |
+| **Antigravity** | `~/.gemini/config/mcp_config.json` (docs: shared by App, IDE and CLI; file was **empty**), plus the app-written `~/.gemini/antigravity/mcp_config.json` | `mcpServers` → `command`, `args`, `cwd`, `timeoutSeconds` | **registered 3 Dec in both** — the docs name the central file, the older app copy was written on 18 Nov, so both carry it |
 | Claude Desktop | `~/Library/Application Support/Claude/claude_desktop_config.json` | holds only `preferences` today | nothing |
 
 **The idea worth having: one registrar, not twelve hand edits.** A four-line script
@@ -112,3 +113,29 @@ is not the live one. Until that exists, the rule is: **copy the block from this 
 - `dia-agent/AGENTS.md` — the browser-side rules (window, tab, residues) and the guards to run.
 - The guards themselves, which are the real documentation because they fail when a rule is broken:
   `dia-agent/probe_mcp_parallel.py` (two sessions, two tabs), `probe_windows.py`, `probe_window_cap.py`.
+
+## What was written on 3 Dec 2026 (the exact entries)
+
+Codex, `~/.codex/config.toml`:
+
+```toml
+[mcp_servers.dia]
+command = "/Users/jay/Development/Projects/PersonalProjects/dia-mcp/.venv/bin/python"
+args = ["/Users/jay/Development/Projects/PersonalProjects/dia-mcp/mcp_server.py"]
+```
+
+Claude Code (`~/.claude.json` → `mcpServers`), Kilo (`~/.config/kilo/kilo.jsonc` → `mcp`),
+Antigravity (`mcpServers` in `~/.gemini/config/mcp_config.json` and
+`~/.gemini/antigravity/mcp_config.json`) all take the same two values, `command` = the venv python
+and `args` = `["…/mcp_server.py"]`; Kilo spells the transport `"type": "local"`. Hermes was written by
+its own CLI, not by hand:
+
+```
+hermes mcp add dia --connect-timeout 60 \
+  --command /Users/jay/Development/Projects/PersonalProjects/dia-mcp/.venv/bin/python \
+  --args /Users/jay/Development/Projects/PersonalProjects/dia-mcp/mcp_server.py
+```
+
+Every write made a backup beside the file (`*.bak-dia-20261202-2130`). The command line itself is
+proved by Hermes, which connected and listed **35 tools**; the other four were checked to parse and,
+for Codex, `codex mcp list` shows `dia` as `enabled`.
