@@ -120,7 +120,19 @@ async function attach(tabId) {
     await chrome.debugger.attach({ tabId }, '1.3');
   } catch (e) {
     const m = String((e && e.message) || e);
-    if (/different extension|target_closed|Another debugger/i.test(m)) {
+    // Dia runs more than one service worker for this extension, and `chrome.debugger`
+    // attaches per tab for the whole extension, not per worker. So the second worker to
+    // touch this tab is told "Another debugger is already attached" — by US. That used to
+    // be thrown as "another extension's frame is in this tab", and a live lane (NudgiFi,
+    // 2 Dec 2026 08:01) gave up on a tab it could have driven. Adopt it instead: this
+    // worker's own `attached` map still has to learn the tab, because the map is per worker.
+    if (/Another debugger is already attached/i.test(m)) {
+      attached.set(tabId, true);
+      attachedTabId = tabId;
+      lastTabId = tabId;
+      return { tabId, url: tab.url, title: tab.title, adopted: true };
+    }
+    if (/different extension|another extension|target_closed/i.test(m)) {
       throw new Error(`cannot attach the debugger to tab ${tabId} (${m}). Another extension's frame or debugger is in this tab. ` +
         'Use the debugger-free tools instead: dom_read (text, controls, links), tab_go (navigate, reload, back), ' +
         'and dom_click / dom_fill on allowed sites.');
@@ -803,9 +815,43 @@ async function run(cmd) {
     }
 
     case 'create_tab': {
-      const tab = await chrome.tabs.create({ url: cmd.url, active: cmd.active === true });
+      await ownedReady;
+      // A private tab belongs in our window, not Jay's: `chrome.tabs.create` with no windowId
+      // lands in whatever window he is looking at, and `active:true` moves his selection even
+      // when the window is not raised. Measured 3 Dec 2026 while checking parallel use — the
+      // MCP server's `new_page` went through here with active:true.
+      let windowId = cmd.windowId;
+      if (windowId == null) {
+        for (const id of [...ownedWindows]) {
+          const w = await chrome.windows.get(id).catch(() => null);
+          if (w) { windowId = id; break; }
+          ownedWindows.delete(id);
+        }
+        if (windowId == null) {
+          const win = await chrome.windows.create({ url: 'about:blank', focused: false,
+                                                    width: 1100, height: 800 });
+          ownedWindows.add(win.id);
+          windowId = win.id;
+          const placeholder = (win.tabs && win.tabs[0]) || null;
+          if (placeholder) ownedTabs.add(placeholder.id);
+        }
+        saveOwned();
+      }
+      const tab = await chrome.tabs.create({
+        url: cmd.url, active: cmd.active === true, windowId,
+      });
       ownedTabs.add(tab.id); saveOwned();
-      return { tabId: tab.id, url: tab.url || cmd.url, title: tab.title || '', ours: true };
+      // Drop the about:blank a fresh window is born with, so it cannot keep the window alive.
+      const sibs = await chrome.tabs.query({ windowId }).catch(() => []);
+      for (const s of sibs) {
+        if (s.id !== tab.id && ownedTabs.has(s.id) && (s.url || '') === 'about:blank') {
+          ownedTabs.delete(s.id);
+          try { await chrome.tabs.remove(s.id); } catch (e) {}
+        }
+      }
+      saveOwned();
+      return { tabId: tab.id, url: tab.url || cmd.url, title: tab.title || '', ours: true,
+               windowId };
     }
 
     case 'close_tab': {

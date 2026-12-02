@@ -140,7 +140,30 @@ def _wake_dia() -> bool:
         return False
 
 
+## Commands that carry their own tab handling in the extension (mirrors TAB_AGNOSTIC there).
+# Everything else is a command *about one tab* and must name it. Without the name the
+# extension used whichever tab it had touched last, and Dia runs more than one service
+# worker, so two MCP servers driving two tabs at once read each other's page — measured
+# by dia-agent/probe_mcp_parallel.py on 3 Dec 2026 (A asked page 13 and got B's tab).
+_TAB_AGNOSTIC = {
+    "status", "list_tabs", "claim", "release", "attach", "detach", "new_window",
+    "list_windows", "close_window", "ensure_window", "tidy_windows", "create_tab",
+    "close_tab", "activate_tab", "reload_extension",
+}
+
+
+def _tabbed(cmd: dict[str, Any]) -> dict[str, Any]:
+    """Give a tab-targeted command the tab this server is attached to, if it names none."""
+    if cmd.get("type") in _TAB_AGNOSTIC or "tabId" in cmd:
+        return cmd
+    tab = _state.get("attached_tab")
+    if tab is None:
+        return cmd
+    return {**cmd, "tabId": tab}
+
+
 def _call(cmd: dict[str, Any], timeout: float | None = None) -> Any:
+    cmd = _tabbed(cmd)
     window = timeout or CALL_TIMEOUT
     age = _poller_age()
     if age is None or age > 10:
@@ -361,7 +384,11 @@ def new_page(url: str, timeout: float = 15.0) -> str:
         url: Address to open.
         timeout: Seconds to wait for the tab to appear.
     """
-    created = _call({"type": "create_tab", "url": url, "active": True}, timeout=timeout) or {}
+    # Background, in the harness's own window (3 Dec 2026). `active:True` used to move Jay's
+    # own tab selection every time any session opened a page for itself, which is also what made
+    # one session able to disturb another's screen. The tab is activated below, unfocused, so
+    # Dia does not park it — the freeze rule needs one activation, not the user's attention.
+    created = _call({"type": "create_tab", "url": url, "active": False}, timeout=timeout) or {}
     _state["attached_tab"] = None
     tab_id = int(created.get("tabId") or 0)
     # The new tab can take a moment to show up in the tab list.
@@ -375,6 +402,10 @@ def new_page(url: str, timeout: float = 15.0) -> str:
         time.sleep(0.2)
     if page_id is None:
         raise ToolError("the new tab did not show up; call list_pages")
+    try:
+        _call({"type": "activate_tab", "tabId": tab_id, "focus": False}, timeout=15)
+    except Exception:
+        pass
     _use_page(page_id)
     return _pages_text()
 

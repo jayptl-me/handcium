@@ -184,6 +184,18 @@ Five traps, all measured:
 - **Tabs are owned.** `attach` refuses a tab the extension did not open unless `force:true`,
   and `close_tab` likewise; `list_tabs` marks ours with `ours:true`. This is the fix for the
   Cmd+Enter accident: an agent should never be one keystroke from the tab Jay is typing in.
+- **Every command names its own tab.** Dia runs more than one service worker for this
+  extension, and the bridge gives each command to whichever worker polled first, so a command
+  with no tab id is driven by that worker's last attachment — not by your page. Measured 3 Dec
+  2026 (`dia-agent/probe_mcp_parallel.py`): two MCP servers, lane A asked page 13 and read lane
+  B's page. `mcp_server.py` now adds the tab itself (`_tabbed()`, mirroring this extension's
+  `TAB_AGNOSTIC`); anything speaking to the bridge directly must do the same. The habit is:
+  open your own tab with `new_page`, never assume "page 1" is yours.
+- **"Another debugger is already attached" is us, not another extension.** `chrome.debugger`
+  attaches per tab for the whole extension; the `attached` map is per worker. The second worker
+  to touch a tab gets that message, and until 3 Dec 2026 `attach()` threw it as the
+  other-extension refusal, so a live lane gave up on a tab it could have driven (NudgiFi,
+  2 Dec 08:01Z). It now adopts that case and drives.
 - **Windows are owned, and there is one.** A window we create is remembered in session storage
   (`ownedWindows`) and closed with its last tab. `new_window` refuses a second one unless
   `force:true`; use `ensure_window` + `claim` instead. `tidy_windows` clears our empty
