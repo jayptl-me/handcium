@@ -63,6 +63,33 @@ by that worker's last attachment. That was a real cross-session read on 3 Dec 20
 `turn.send(...)` types and waits for the page's own witness, `close()` deletes the tab and tidies
 the window. Sites live in `sites.py`.
 
+## Which harnesses on this Mac can reach it (surveyed 3 Dec 2026)
+
+Every harness below can spawn a local stdio server, so the same one block connects it. What differs is
+only where the block goes — and whether the shape has been written down for that file.
+
+| harness | where the block goes | shape | `dia` today |
+|---|---|---|---|
+| **OpenCode / T3** | `~/.config/opencode/opencode.jsonc` → `mcp.servers` | `{"type":"local","command":[…]}` | **registered** — every T3 session has it |
+| **Codex** | `~/.codex/config.toml` → `[mcp_servers.dia]` | `command = "…python"`, `args = ["…mcp_server.py"]` | not registered (6 other servers) |
+| **Claude Code** | `~/.claude.json` → `mcpServers`, or `claude mcp add --transport stdio dia -- <python> <server>` | same `command`/`args` | not registered |
+| **Cursor** | `~/.cursor/mcp.json` → `mcpServers` | same `command`/`args` | only `arms` |
+| **Kilo** | `~/.config/kilo/kilo.jsonc` → `mcp` | OpenCode's shape (`type`,`command`) | 4 servers, no `dia` |
+| **Zed** | `~/.config/zed/settings.json` → `context_servers` | `{"command":{"path":…,"args":[…]}}` | only a remote `arms` |
+| **Muse** | `~/.config/muse/settings.json` → `mcpServers` | entries carry a `mode`; the stdio mode's keys must be read from Muse's own docs before writing | only `arms` (remote) |
+| **Vibe** | `~/.vibe/config.toml` → `[[mcp_servers]]` | table array: `name`, `transport`, then command/args for stdio | only a remote `arms` |
+| **Hermes** | `~/.hermes/config.yaml` | YAML mcp block | one server (figma) |
+| **Sixth** | `~/.config/sixth/mcp_config.json` → `mcpServers` | `command`/`args` | only `pixellab` |
+| **Devin** | `~/.config/devin/mcp_config.json` | remote-oriented (`arms`, `yarda`) — whether a local command runs from Devin's side is unproved | no `dia` |
+| **Goose** | `~/.config/goose` — no config file yet | extensions | nothing |
+| Claude Desktop | `~/Library/Application Support/Claude/claude_desktop_config.json` | holds only `preferences` today | nothing |
+
+**The idea worth having: one registrar, not twelve hand edits.** A four-line script
+`tools/register.py --list` printing the exact block for each harness above, and `--write <harness>`
+doing the edit behind a yes, means a future agent never invents a shape and never writes a path that
+is not the live one. Until that exists, the rule is: **copy the block from this file, point it at
+`PersonalProjects/dia-mcp/mcp_server.py`, and never at a copy.**
+
 ## What a future agent must know before its first call
 
 1. **Health first**: `curl -s http://127.0.0.1:9777/health` → `{"ok":true,...}`. `last_poll_seconds_ago`
