@@ -17,6 +17,13 @@ test. The user should end up with an agent that can read and drive their own Dia
   is done; ask them to do it and wait.
 - Point the extension at the folder in place. Unpacked extensions store absolute paths, so a
   later move of this repo breaks the extension until it is removed and re-added.
+- **One window, always.** A browser session opens **one** Dia window, puts every page it
+  needs in it as a tab, and closes what it opened. `new_window` is **refused** while we own a
+  window; `ensure_window` is the command that reuses the one window. On 3 Dec 2026 a probe
+  that opened a window per chat left **34 empty Dia windows** on Jay's Mac, because Dia puts
+  a start page in a window whose last tab closes rather than closing it. `close_tab` now
+  takes its window with it and `Conversation.close()` calls `tidy_windows`. Read
+  `dia-agent/AGENTS.md` before writing anything that opens tabs.
 
 ## Preflight
 
@@ -177,6 +184,15 @@ Five traps, all measured:
 - **Tabs are owned.** `attach` refuses a tab the extension did not open unless `force:true`,
   and `close_tab` likewise; `list_tabs` marks ours with `ours:true`. This is the fix for the
   Cmd+Enter accident: an agent should never be one keystroke from the tab Jay is typing in.
+- **Windows are owned, and there is one.** A window we create is remembered in session storage
+  (`ownedWindows`) and closed with its last tab. `new_window` refuses a second one unless
+  `force:true`; use `ensure_window` + `claim` instead. `tidy_windows` clears our empty
+  windows; `close_window` refuses any window holding a tab of Jay's. 34 empty windows on 3 Dec
+  2026 are why this is enforced in the tool and not only written down. Guards:
+  `dia-agent/probe_windows.py`, `dia-agent/probe_window_cap.py`. Ownership lives in
+  `chrome.storage.local` (session storage forgot its own window across a reload, measured
+  3 Dec 2026), and `tidy_windows` with `orphans:true` reports and closes an unfocused
+  single-tab shell nobody owns.
 - **A freshly created tab has no URL yet.** `chrome.tabs.create` resolves before the
   navigation commits, so attaching immediately failed with "cannot attach to unknown"; `attach`
   now waits up to 3 s for the URL to appear.

@@ -218,7 +218,8 @@ the right tool. The difference is where it gets its browser.
 | Your existing tabs and logins | no, unless you relaunch with `--remote-debugging-port` | yes, immediately |
 | Restart required | yes, for your own session | never |
 | Headless | yes | no, Dia is a GUI app |
-| Several tabs at once | yes, routed by page id | one tab at a time |
+| Several tabs at once | yes, routed by page id | yes — one tab per caller; the extension keeps a map of attachments |
+| Windows it opens | its own browser window | **one** window, reused, closed with its last tab |
 
 ### What dia mcp does the same
 

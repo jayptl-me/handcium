@@ -61,14 +61,22 @@ const ownedTabs = new Set();
 // nothing in it, because a probe opened one per chat and only closed the tab. Remembering the
 // window ids is what lets a later pass find them again after a worker restart.
 const ownedWindows = new Set();
-const ownedReady = chrome.storage.session.get(['ownedTabs', 'ownedWindows'])
-  .then((v) => {
+// Storage that survives a reload. `session` does not: measured 3 Dec 2026, after a
+// reload_extension the extension had forgotten the window it made a minute earlier, so
+// `tidy_windows` could no longer recognise it and the shell stayed on Jay's screen. Local
+// storage persists; ids are verified before use, and a stale one is dropped.
+const ownedReady = chrome.storage.local.get(['ownedTabs', 'ownedWindows'])
+  .then(async (v) => {
     for (const id of (v && v.ownedTabs) || []) ownedTabs.add(id);
-    for (const id of (v && v.ownedWindows) || []) ownedWindows.add(id);
+    for (const id of (v && v.ownedWindows) || []) {
+      const win = await chrome.windows.get(id).catch(() => null);
+      if (win) ownedWindows.add(id);
+    }
+    saveOwned();   // a window that closed while we were asleep is dropped from the list
   })
   .catch(() => {});
 function saveOwned() {
-  chrome.storage.session
+  chrome.storage.local
     .set({ ownedTabs: [...ownedTabs], ownedWindows: [...ownedWindows] })
     .catch(() => {});
 }
@@ -541,7 +549,7 @@ async function perform(how, target, cmd) {
 // is attached first (see run()).
 const TAB_AGNOSTIC = new Set([
   'status', 'list_tabs', 'claim', 'release', 'attach', 'detach', 'new_window',
-  'list_windows', 'close_window', 'ensure_window',
+  'list_windows', 'close_window', 'ensure_window', 'tidy_windows',
   'close_tab', 'activate_tab', 'reload_extension', 'dom_read', 'dom_open_chat',
   'dom_click', 'dom_fill', 'dom_search', 'dom_type', 'dom_send', 'tab_go',
 ]);
@@ -636,7 +644,23 @@ async function run(cmd) {
     // A window of our own, for the parallel-tab measurement (2 Dec 2026). Dia freezes every tab
     // that is not in front of its own window, so the number of windows is the number of chats
     // that can really run at once. Created unfocused by default: Jay's screen is his.
+    //
+    // REFUSED SINCE 3 DEC 2026 unless forced. `ensure_window` is the command agents call; this
+    // one exists for the measurement and for a deliberate second window. On 3 Dec a probe called
+    // it once per chat and left 32 empty windows on Jay's Mac. A rule in a doc did not stop that;
+    // the tool refusing does. force:true is for `probe_window_cap.py`'s control and for a
+    // measurement Jay has asked for — never for a normal session.
     case 'new_window': {
+      await ownedReady;
+      if (ownedWindows.size >= 1 && cmd.force !== true) {
+        return {
+          refused: true,
+          reason: 'we already own a window (' + [...ownedWindows].join(',') + ')',
+          fix: 'call ensure_window and claim a tab into it; pass force:true only for a ' +
+               'measurement Jay asked for',
+          windows: [...ownedWindows],
+        };
+      }
       const win = await chrome.windows.create({
         url: cmd.url || 'about:blank',
         focused: cmd.focus === true,
@@ -648,6 +672,66 @@ async function run(cmd) {
       if (tab) ownedTabs.add(tab.id);
       saveOwned();
       return { windowId: win.id, tabId: tab ? tab.id : null, url: (tab && tab.url) || cmd.url };
+    }
+
+    // Close the windows we made that hold nothing but an empty page. Called when a session
+    // closes its last chat, so a crashed or interrupted run cannot leave a shell behind.
+    // Refuses to touch a window holding any tab of Jay's by construction: it only looks at
+    // windows in ownedWindows, and only when every tab in them is ours.
+    case 'tidy_windows': {
+      await ownedReady;
+      const closed = [];
+      for (const wid of [...ownedWindows]) {
+        try {
+          const win = await chrome.windows.get(wid, { populate: true });
+          const tabs = win.tabs || [];
+          const his = tabs.filter((t) => !ownedTabs.has(t.id));
+          // Empty means: every tab in it is ours and none is a real page. Covers about:blank,
+          // Dia's start page, and the chrome-extension:// URL that a tab left parked can report
+          // (seen 3 Dec 2026 — one window held `chrome-extension://<id>/claude` and survived a
+          // tidy that only knew about start pages). An http/https/file page is never "empty".
+          const empty = tabs.every((t) => {
+            const u = t.url || '';
+            return ownedTabs.has(t.id) && !/^(https?|file):/i.test(u);
+          });
+          if (his.length === 0 && empty) {
+            for (const t of tabs) ownedTabs.delete(t.id);
+            ownedWindows.delete(wid);
+            saveOwned();
+            await chrome.windows.remove(wid);
+            closed.push(wid);
+          }
+        } catch (e) {
+          ownedWindows.delete(wid);
+          saveOwned();
+        }
+      }
+      // Windows nobody remembers making, holding one tab that is not a real page: the shell a
+      // crashed or pre-reload run leaves. Reported always; closed only on `orphans:true`, and
+      // never when it is the window in front (that is Jay's, just opened).
+      const orphans = [];
+      for (const w of await chrome.windows.getAll({ populate: true })) {
+        if (ownedWindows.has(w.id)) continue;
+        const tabs = w.tabs || [];
+        if (tabs.length !== 1) continue;
+        const u = tabs[0].url || '';
+        if (/^(https?|file):/i.test(u)) continue;
+        orphans.push({ windowId: w.id, tabId: tabs[0].id, url: u, focused: !!w.focused });
+      }
+      if (cmd.orphans === true) {
+        for (const o of orphans) {
+          if (o.focused) continue;
+          try {
+            ownedTabs.delete(o.tabId);
+            saveOwned();
+            await chrome.windows.remove(o.windowId);
+            closed.push(o.windowId);
+          } catch (e) {}
+        }
+      }
+      const wins = await chrome.windows.getAll({});
+      return { closed: closed, ownedWindows: [...ownedWindows], windows: wins.length,
+               orphans: orphans };
     }
 
     // Every window, with what is in it and whether it is ours. Read-only.
