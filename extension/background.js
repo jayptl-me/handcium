@@ -39,7 +39,14 @@ function bridgeToken() {
     .catch(() => '');
 }
 
+// Which tabs hold a debugger right now (2 Dec 2026). It used to be one id, and `attach()` detached
+// the previous tab before taking the next, so two sessions took turns and a command for one tab
+// silently dropped the other's attachment. Chromium does not require that: its debugger registry
+// matches a client on tab AND extension id (debugger_api.cc FindClientHost), so one extension may
+// hold many tabs. `attachedTabId` is now only "the tab this command is for".
+const attached = new Map();  // tabId -> true
 let attachedTabId = null;
+let lastTabId = null;        // the most recently attached, for a command that names no tab
 let lastDialog = null;
 let lastDrag = null;         // drag data captured from Input.dragIntercepted
 // Tabs this extension opened. Driving a tab Jay opened himself is a different
@@ -76,11 +83,7 @@ async function send(method, params = {}) {
 }
 
 async function attach(tabId) {
-  if (attachedTabId === tabId) return { tabId, already: true };
-  if (attachedTabId != null) {
-    try { await chrome.debugger.detach({ tabId: attachedTabId }); } catch (e) {}
-    attachedTabId = null;
-  }
+  if (attached.has(tabId)) { lastTabId = tabId; attachedTabId = tabId; return { tabId, already: true }; }
   // A tab created a moment ago has no URL yet: chrome.tabs.create resolves
   // before the navigation commits, so asking too early reads url '' and looks
   // like an unattachable page (proved 2026-11-26, claim failed on it).
@@ -104,7 +107,9 @@ async function attach(tabId) {
     }
     throw e;
   }
+  attached.set(tabId, true);
   attachedTabId = tabId;
+  lastTabId = tabId;
   await send('Runtime.enable');
   await send('Network.enable', { maxTotalBufferSize: 100000000, maxResourceBufferSize: 20000000 });
   await send('Page.enable');
@@ -113,17 +118,25 @@ async function attach(tabId) {
   return { tabId, url: tab.url, title: tab.title };
 }
 
+async function detachTab(tabId) {
+  if (!attached.has(tabId)) return { tabId, detached: false };
+  try { await chrome.debugger.detach({ tabId }); } catch (e) {}
+  attached.delete(tabId);
+  if (lastTabId === tabId) lastTabId = attached.keys().next().value ?? null;
+  if (attachedTabId === tabId) attachedTabId = lastTabId;
+  return { tabId, detached: true };
+}
+
 async function detach() {
-  if (attachedTabId != null) {
-    try { await chrome.debugger.detach({ tabId: attachedTabId }); } catch (e) {}
-    attachedTabId = null;
-  }
-  return { detached: true };
+  const ids = [...attached.keys()];
+  for (const id of ids) await detachTab(id);
+  attachedTabId = null;
+  return { detached: true, tabs: ids };
 }
 
 // ---------- event capture ----------
 chrome.debugger.onEvent.addListener((source, method, params) => {
-  if (source.tabId !== attachedTabId) return;
+  if (!attached.has(source.tabId)) return;
   try {
     if (method === 'Network.requestWillBeSent') {
       const r = net.get(params.requestId) || { requestId: params.requestId };
@@ -239,10 +252,11 @@ function push(entry) {
 }
 
 chrome.debugger.onDetach.addListener((source, reason) => {
-  if (source.tabId === attachedTabId) {
-    attachedTabId = null;
-    post('/report', { stage: 'detached', reason });
-  }
+  if (!attached.has(source.tabId)) return;
+  attached.delete(source.tabId);
+  if (lastTabId === source.tabId) lastTabId = attached.keys().next().value ?? null;
+  if (attachedTabId === source.tabId) attachedTabId = lastTabId;
+  post('/report', { stage: 'detached', reason });
 });
 
 chrome.tabs.onRemoved.addListener(async (tabId) => {
@@ -514,7 +528,7 @@ async function perform(how, target, cmd) {
 // Commands that own their own tab handling; everything else that names a tabId
 // is attached first (see run()).
 const TAB_AGNOSTIC = new Set([
-  'status', 'list_tabs', 'claim', 'release', 'attach', 'detach',
+  'status', 'list_tabs', 'claim', 'release', 'attach', 'detach', 'new_window',
   'close_tab', 'activate_tab', 'reload_extension', 'dom_read', 'dom_open_chat',
   'dom_click', 'dom_fill', 'dom_search', 'dom_type', 'dom_send', 'tab_go',
 ]);
@@ -537,12 +551,16 @@ async function run(cmd) {
   // "No tab with given id 489952354". A caller that names a tabId is now attached
   // to that tab here, on whichever instance answered, and the command just works.
   // Commands that pass no tabId behave exactly as before.
-  if (cmd.tabId != null && !TAB_AGNOSTIC.has(cmd.type) && attachedTabId !== cmd.tabId) {
+  if (cmd.tabId != null && !TAB_AGNOSTIC.has(cmd.type) && !attached.has(cmd.tabId)) {
     await attach(cmd.tabId);
   }
+  // A command that names a tab is that tab's command; one that does not uses the most recent.
+  if (cmd.tabId != null) attachedTabId = cmd.tabId;
+  else if (lastTabId != null) attachedTabId = lastTabId;
   switch (cmd.type) {
     case 'status':
-      return { build: BUILD, attachedTabId, network: net.size, console: consoleLog.length };
+      return { build: BUILD, attachedTabId, attached: [...attached.keys()],
+               network: net.size, console: consoleLog.length };
 
     case 'list_tabs': {
       const tabs = await chrome.tabs.query({});
@@ -558,6 +576,21 @@ async function run(cmd) {
       ownedTabs.add(tab.id); saveOwned();
       const r = await attach(tab.id);
       return { ...r, tabId: tab.id, ours: true };
+    }
+
+    // A window of our own, for the parallel-tab measurement (2 Dec 2026). Dia freezes every tab
+    // that is not in front of its own window, so the number of windows is the number of chats
+    // that can really run at once. Created unfocused by default: Jay's screen is his.
+    case 'new_window': {
+      const win = await chrome.windows.create({
+        url: cmd.url || 'about:blank',
+        focused: cmd.focus === true,
+        width: cmd.width || 900,
+        height: cmd.height || 600,
+      });
+      const tab = (win.tabs && win.tabs[0]) || null;
+      if (tab) { ownedTabs.add(tab.id); saveOwned(); }
+      return { windowId: win.id, tabId: tab ? tab.id : null, url: (tab && tab.url) || cmd.url };
     }
 
     // Close every tab we opened (never one of his) and detach.
@@ -604,7 +637,7 @@ async function run(cmd) {
       }
       await chrome.tabs.remove(cmd.tabId);
       ownedTabs.delete(cmd.tabId); saveOwned();
-      if (attachedTabId === cmd.tabId) attachedTabId = null;
+      await detachTab(cmd.tabId);
       return { closed: cmd.tabId };
     }
 
@@ -671,7 +704,7 @@ async function run(cmd) {
       return { dialog: lastDialog };
 
     case 'detach':
-      return detach();
+      return cmd.tabId != null ? detachTab(cmd.tabId) : detach();
 
     case 'eval':
       // Await promises by default: `fetch(...).then(...)` otherwise serialises as
