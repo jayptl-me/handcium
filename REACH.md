@@ -1,0 +1,87 @@
+# How this reaches another agent, and a future one
+
+Short version: **the thing is one local service plus one browser extension, and every agent gets its
+own server in front of it.** Nothing is copied per agent, nothing is configured per agent beyond one
+entry in the harness's MCP list — and any number of agents can drive it at the same time, each in
+its own tab.
+
+## What the pieces are
+
+| piece | where | who starts it |
+|---|---|---|
+| The bridge | `tools/bridge.py serve`, launch agent `me.jayptl.dia-bridge`, `127.0.0.1:9777`, token in `.bridge-token` | macOS, at login, and it stays up |
+| The extension | `extension/` loaded unpacked in **the Dia Jay is already signed into** | Jay, once |
+| A server per agent | `mcp_server.py` over stdio | the agent's harness, when the session opens |
+| The chat harness | `dia-agent/` (its own `mcp.py`, `turn.py`) | the probes, and the web-brain loop |
+
+The bridge is shared and the extension is shared. **Only the server is per session**, which is why
+ten sessions can be open and none of them can take another's tab.
+
+## Way 1 — any harness that speaks MCP (this is how a new agent reaches it)
+
+One entry, absolute paths, no arguments, no environment:
+
+```json
+{
+  "mcp": {
+    "servers": {
+      "dia": {
+        "type": "local",
+        "command": [
+          "/Users/jay/Development/Projects/PersonalProjects/dia-mcp/.venv/bin/python",
+          "/Users/jay/Development/Projects/PersonalProjects/dia-mcp/mcp_server.py"
+        ]
+      }
+    }
+  }
+}
+```
+
+- **OpenCode / T3**: already registered in `~/.config/opencode/opencode.jsonc` under `mcp.servers.dia`,
+  so every T3 session gets the `dia` tools with nothing to do.
+- **Codex**: `[mcp_servers.dia]` with the same `command`. **Claude**: the same block under
+  `mcpServers` in its own settings. Neither has it today; registering one is Jay's call, not an
+  agent's.
+- A harness that only knows **one** server can still reach it: the same file, one server, many tabs.
+
+## Way 2 — code, no MCP
+
+The bridge is a plain local HTTP service. `POST /request` with `x-bridge-token` and
+`{"cmd": {...}, "timeout": n}`; the response is `{"ok": true, "result": ...}`. The token is
+`.bridge-token` in this folder — read it, never print it. Commands are the `case` labels in
+`extension/background.js` (`list_tabs`, `claim`, `create_tab`, `eval`, `cdp`, `dom_read`, `tab_go`,
+`ensure_window`, `tidy_windows`, …).
+
+**Name your tab on every command that is about a tab.** Dia runs more than one service worker and
+the bridge gives each command to whichever worker polls first; a command with no `tabId` is driven
+by that worker's last attachment. That was a real cross-session read on 3 Dec 2026 and it is why
+`mcp_server.py` now adds the tab itself. Rule of thumb: **open your own tab, never "page 1"**.
+
+## Way 3 — the chat harness in this org
+
+`dia-agent/turn.py`: `Conversation.open()` gets the one agent window and claims a tab,
+`turn.send(...)` types and waits for the page's own witness, `close()` deletes the tab and tidies
+the window. Sites live in `sites.py`.
+
+## What a future agent must know before its first call
+
+1. **Health first**: `curl -s http://127.0.0.1:9777/health` → `{"ok":true,...}`. `last_poll_seconds_ago`
+   over ~30 means the extension's worker is parked; `status` wakes it.
+2. **One window per harness, reused** (`ensure_window` + `claim`). `new_window` refuses a second one
+   unless `force:true`. 34 empty windows on Jay's Mac came from one window per chat.
+3. **`Another debugger is already attached` is us**, not a foreign extension: the debugger attaches
+   per tab for the whole extension while the attachment map is per worker. `attach()` adopts it.
+4. **Chats you create, you delete** — a chat left behind is residue on Jay's own account.
+5. **A click is not a send.** Report ok only on a page witness (composer cleared, URL moved, stop
+   control up).
+6. **The Mac does not compute.** The bridge is a local socket; probes that render, build or grade go
+   to mini-arm.
+
+## How the next agent finds this without being told
+
+- `AGENTS.md` in this folder (read automatically by agents that work in the repo) — traps and rules.
+- `README.md` — what it is and how to install it.
+- **This file** — the wiring: which piece runs where, and the one config line that connects a harness.
+- `dia-agent/AGENTS.md` — the browser-side rules (window, tab, residues) and the guards to run.
+- The guards themselves, which are the real documentation because they fail when a rule is broken:
+  `dia-agent/probe_mcp_parallel.py` (two sessions, two tabs), `probe_windows.py`, `probe_window_cap.py`.

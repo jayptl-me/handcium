@@ -17,6 +17,10 @@ your agent  →  mcp_server.py  →  bridge.py (127.0.0.1:9777)  →  Dia extens
 
 The browser is never launched or restarted. Dia stays exactly as it is.
 
+**Many agents at once, each in its own tab**, and how a new harness gets connected: see
+[REACH.md](REACH.md) — the wiring, the one config entry, and the six facts an agent needs
+before its first call.
+
 ## Requirements
 
 | | |

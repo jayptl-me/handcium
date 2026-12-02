@@ -1,6 +1,7 @@
 # AGENTS.md
 
 Setup instructions for an AI agent. Read this before touching anything.
+How this reaches another harness, and a future agent: [REACH.md](REACH.md).
 
 Your job: get `dia-mcp` installed and working on this machine, then prove it with a real
 test. The user should end up with an agent that can read and drive their own Dia tabs.
