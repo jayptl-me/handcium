@@ -50,7 +50,11 @@ def main() -> int:
         exists = os.path.exists(path)
         plan.append((path, rel, exists))
 
-    print(f"would write a new 48-character token to {len(TARGETS)} files:")
+    # The tense is the promise: a dry run writes nothing, and an `--apply` that still says
+    # "would write" is the line a careful reader stops at. Both are printed before the work,
+    # so the verb has to be right at that moment, not after it.
+    verb = "writing" if args.apply else "would write"
+    print(f"{verb} a new 48-character token to {len(TARGETS)} files:")
     for _path, rel, exists in plan:
         print(f"  {rel} ({'replaces the current value' if exists else 'missing, would be created'})")
     if not args.apply:

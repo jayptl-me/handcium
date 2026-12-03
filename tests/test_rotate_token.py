@@ -79,6 +79,16 @@ for stream in (dry.stdout, dry.stderr, done.stdout, done.stderr):
     if HEX48.search(stream):
         failures.append("the output printed a 48-character token")
 
+# The verb is the promise. A dry run writes nothing and says so; an `--apply` that still
+# says "would write" is the line a careful reader stops at, and a stranger installing this
+# is exactly that reader.
+if "would write" not in dry.stdout:
+    failures.append("the dry run does not say 'would write'")
+if "would write" in done.stdout:
+    failures.append("the --apply run says 'would write' while it writes")
+if "writing a new 48-character token" not in done.stdout:
+    failures.append("the --apply run never says it is writing")
+
 for line in failures:
     print("  FAIL", line)
 print("VERDICT:", "PASS - both files rotate together, the old one is kept, nothing is printed"
