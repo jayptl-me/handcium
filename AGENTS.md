@@ -21,7 +21,7 @@ test. The user should end up with an agent that can read and drive their own Dia
 - **One window, always.** A browser session opens **one** Dia window, puts every page it
   needs in it as a tab, and closes what it opened. `new_window` is **refused** while we own a
   window; `ensure_window` is the command that reuses the one window. On 3 Dec 2026 a probe
-  that opened a window per chat left **34 empty Dia windows** on Jay's Mac, because Dia puts
+  that opened a window per chat left **34 empty Dia windows** on a test machine, because Dia puts
   a start page in a window whose last tab closes rather than closing it. `close_tab` now
   takes its window with it and `Conversation.close()` calls `tidy_windows`. Read
   `dia-agent/AGENTS.md` before writing anything that opens tabs.
@@ -134,7 +134,7 @@ is on screen.
 
 ## Speed: one call per job (26 Nov 2026)
 
-Measured on Jay's Dia: `status` 3 ms, `eval` 3 ms, `attach` 250-350 ms, `shot` 139 ms.
+Measured on Dia: `status` 3 ms, `eval` 3 ms, `attach` 250-350 ms, `shot` 139 ms.
 The channel is not the cost — a caller's time goes on round trips, so collapse the steps
 of a job into one command.
 
@@ -187,7 +187,7 @@ then sends real mouse input at its box centre.
 | `drag` `{from, to}` | mouse drag between two elements; `html5:true` for `draggable` elements |
 | `mouse` `{x, y, click\|type, clicks}` | raw pointer for canvases and anything with no node to name |
 | `claim` `{url, active}` | open a tab of our own and attach to it in one step |
-| `release` | close the tabs we opened (never one of Jay's), detach, and — given the `windowId` `claim` returned — give that window back when nothing of his is in it |
+| `release` | close the tabs we opened (never one of yours), detach, and — given the `windowId` `claim` returned — give that window back when nothing of yours is in it |
 
 Measured on the fixture: shadow-DOM click 58 ms, hover 175 ms, select 29 ms, check 21 ms,
 HTML5 drag 278 ms (the drop carried `text/plain` intact), a click on a button 900 px below the
@@ -197,7 +197,7 @@ Five traps, all measured:
 
 - **Tabs are owned.** `attach` refuses a tab the extension did not open unless `force:true`,
   and `close_tab` likewise; `list_tabs` marks ours with `ours:true`. This is the fix for the
-  Cmd+Enter accident: an agent should never be one keystroke from the tab Jay is typing in.
+  Cmd+Enter accident: an agent should never be one keystroke from the tab you are typing in.
 - **Every command names its own tab.** Dia runs more than one service worker for this
   extension, and the bridge gives each command to whichever worker polled first, so a command
   with no tab id is driven by that worker's last attachment — not by your page. Measured 3 Dec
@@ -213,7 +213,7 @@ Five traps, all measured:
 - **Windows are owned, and there is one.** A window we create is remembered in session storage
   (`ownedWindows`) and closed with its last tab. `new_window` refuses a second one unless
   `force:true`; use `ensure_window` + `claim` instead. `tidy_windows` clears our empty
-  windows; `close_window` refuses any window holding a tab of Jay's. 34 empty windows on 3 Dec
+  windows; `close_window` refuses any window holding a tab of yours. 34 empty windows on 3 Dec
   2026 are why this is enforced in the tool and not only written down. Guards:
   `dia-agent/probe_windows.py`, `dia-agent/probe_window_cap.py`. Ownership lives in
   `chrome.storage.local` (session storage forgot its own window across a reload, measured
@@ -257,7 +257,7 @@ Five traps, all measured:
 
 ## Proof kit (26 Nov 2026)
 
-Jay's own rule is that every colour ships light and dark and every page works at 600px.
+The rule here is that every colour ships light and dark and every page works at 600px.
 Checking that used to mean resizing a real window by hand; now it is one call each.
 
 | Command | Use |
@@ -330,7 +330,7 @@ instance, can leave `refused_polls` non-zero on `/health` while the diagnosis go
 
 ## When the extension goes quiet, and the bug behind it (26 Nov 2026)
 
-The symptom Jay hit: every command answered `timeout waiting for extension` while Dia was open and
+The symptom seen in practice: every command answered `timeout waiting for extension` while Dia was open and
 healthy. The bridge's own `/health` said `pollers: 1` the whole time, which is the trap — it counted
 a handler *sitting on* a connection, not a poller that was *polling*. The real tell was `polls`
 frozen at the same number across reads.
@@ -363,7 +363,7 @@ Verified after the reload: `/health` showed `pollers: 2` during the old worker's
 settled to `1` on its own, `polls` climbed with no commands sent, `list_tabs` returned 18 tabs with
 none of ours left open. Honest limits: the 40s timeout has **not** been fault-injected (a half-open
 socket cannot be produced on demand on this machine) — it is syntax-checked and reasoned, and it now
-self-heals the class of fault rather than needing Jay to quit the browser. The *trigger* that made
+self-heals the class of fault rather than needing you to quit the browser. The *trigger* that made
 the socket half-open in the first place is unproved; the likely cause is Dia suspending the extension
 worker while the machine was busy, which is not reproducible from here.
 
@@ -444,7 +444,7 @@ checks against the live extension.
 share, follow, send, DM, message, comment, bookmark, save, post, delete and the rest, before a
 snapshot is even taken, so a refusal costs zero page interaction. A second check runs on the
 resolved control's own name, because "click it" cannot be judged from the words while a button
-called "Like button" can. The only way past is `allow_outward` carrying Jay's reason in words,
+called "Like button" can. The only way past is `allow_outward` carrying your reason in words,
 which is then written into the result.
 
 Words that are also ordinary nouns (`text`, `email`, `message`, `save`, `post`, `comment`,
@@ -475,17 +475,17 @@ function that fails the test if it is ever called, and "open my bookmarks" still
 
 ## What X and Instagram actually held (26 Nov 2026)
 
-Both passes were read-only, with Jay's own logged-in session, about 40 actions each.
+Both passes were read-only, with your own logged-in session, about 40 actions each.
 
 **X.** Bookmarks are no longer their own link: `/i/bookmarks` redirects to `/i/history`, where
-"Bookmarks" is the first tab (and already selected). Seven bookmarks, all design work. Jay's
+"Bookmarks" is the first tab (and already selected). Seven bookmarks, all design work. Your
 account is on "Lights out", a site setting, so `prefers-color-scheme` cannot produce a light
 capture — the phone pair came back byte-identical and only two honest captures were kept.
 
 **Instagram.** `<your-profile>/saved/` is full, and the first reading in this session said it was empty.
 That was wrong and is worth keeping as a lesson: **Instagram builds the collection list only when it
 is scrolled into view.** Reading `document.body.innerText` at scroll 0 returns the profile header and
-a "+ New Collection" button and nothing else, which looks exactly like an empty shelf. Jay corrected
+a "+ New Collection" button and nothing else, which looks exactly like an empty shelf. You corrected
 it; the page then showed four saved tiles before the fold and, below them, 24 collections including
 "Here it begins" and "UI/UX". Rule for next time: scroll, wait for the height to stop growing, read.
 Counting `a[href*="/p/"]` is also useless there — tiles are background images, not links.
