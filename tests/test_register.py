@@ -15,11 +15,15 @@ regressions found by running the registrar against a *broken* config and a *clea
 """
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import pathlib
 import sys
 import tempfile
 import unittest
+import urllib.error
+from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "tools"))
 import register as reg  # noqa: E402
@@ -106,6 +110,70 @@ class ValidateRaisesOnePlainError(unittest.TestCase):
         with self.assertRaises(SystemExit) as ctx:
             reg.validate("jsonc", '{ "dia": BROKEN }')
         self.assertIn("nothing was written", str(ctx.exception))
+
+
+class DoctorExitCode(unittest.TestCase):
+    """`--doctor` must redden a `&&` chain only for a real fault (3 Dec 2026, install walk W5).
+
+    Reverting `cmd_doctor` to `return 0` makes the DOWN case fail here with 0 != 1 — which is
+    exactly what the walk measured: `DOWN  no bridge on 127.0.0.1:9777 (URLError)` and exit 0.
+    """
+
+    def _run(self, bridge, token: bool = True) -> tuple[int, str]:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = pathlib.Path(tmp.name)
+        if token:
+            (root / ".bridge-token").write_text("x" * 48 + "\n", encoding="utf-8")
+        out = io.StringIO()
+        with mock.patch.object(reg, "ROOT", root), \
+                mock.patch.object(reg, "verify", return_value=[]), \
+                mock.patch("urllib.request.urlopen", bridge), \
+                contextlib.redirect_stdout(out):
+            rc = reg.cmd_doctor()
+        return rc, out.getvalue()
+
+    def _health(self, **fields) -> mock.Mock:
+        body = json.dumps({"ok": True, "polls": 1, "last_poll_seconds_ago": 1, **fields}).encode()
+        return mock.Mock(return_value=io.BytesIO(body))
+
+    def test_bridge_down_is_a_fault(self) -> None:
+        rc, out = self._run(mock.Mock(side_effect=urllib.error.URLError("refused")))
+        self.assertIn("DOWN", out)
+        self.assertEqual(rc, 1, "DOWN must not exit 0")
+
+    def test_extension_not_polling_yet_is_not_a_fault(self) -> None:
+        rc, out = self._run(self._health(pollers=0, last_poll_seconds_ago=None))
+        self.assertIn("WAIT", out)
+        self.assertEqual(rc, 0, "the human has not clicked yet - that is not a broken install")
+
+    def test_polling_is_ok(self) -> None:
+        rc, out = self._run(self._health(pollers=1))
+        self.assertIn("OK  the extension is polling", out)
+        self.assertEqual(rc, 0)
+
+    def test_missing_token_is_a_fault(self) -> None:
+        rc, out = self._run(self._health(pollers=1), token=False)
+        self.assertIn("MISSING", out)
+        self.assertEqual(rc, 1)
+
+
+class WriteRefusalPointsTheWay(unittest.TestCase):
+    """`--write opencode` on a machine with no config must say where it looked and what to do."""
+
+    def test_refusal_names_the_path_and_the_next_step(self) -> None:
+        looked = reg.HARNESSES["opencode"][0][0]
+        out = io.StringIO()
+        with mock.patch.object(reg, "verify", return_value=[]), \
+                mock.patch.object(reg, "find", return_value=None), \
+                contextlib.redirect_stdout(out):
+            rc = reg.cmd_write(["opencode"], dry=False, force=False)
+        text = out.getvalue()
+        self.assertEqual(rc, 1)
+        self.assertIn(str(looked), text, "the message names the exact file it looked for")
+        self.assertIn(".config/opencode", text)
+        self.assertIn("Run opencode once", text, "and one line a stranger can act on")
+        self.assertNotIn("is opencode installed", text)
 
 
 if __name__ == "__main__":

@@ -34,7 +34,25 @@ before its first call.
 
 Five steps, about two minutes. Steps 1-4 are commands; step 5 needs your hands.
 
-### 1. Get the code and its own Python
+### The short path
+
+```bash
+git clone https://github.com/damnitjoshua/dia-mcp.git
+cd dia-mcp
+
+python3 -m venv .venv
+.venv/bin/python tools/setup.py      # Windows: .venv\Scripts\python tools\setup.py
+```
+
+`tools/setup.py` does steps 1-4 for you — the venv, `requirements.txt`, the bridge token through
+`tools/rotate-token.py --apply`, and the `dia` entry in every harness it finds here — then stops and
+prints the one click left to you (step 5). It is idempotent and never prints a secret.
+
+The one `python3` above is your system Python creating the venv; every command after it runs the
+venv's own python, which is the interpreter your harness configs must name. Steps 1-4 below are the
+same work by hand, one piece at a time, if you want to see or control each part.
+
+### 1. Get the code and its own Python (by hand)
 
 ```bash
 git clone https://github.com/damnitjoshua/dia-mcp.git
@@ -117,7 +135,7 @@ Any other MCP client, add this and replace the path:
 {
   "mcpServers": {
     "dia-mcp": {
-      "command": "python3",
+      "command": "/absolute/path/to/.venv/bin/python",
       "args": ["/absolute/path/to/mcp_server.py"]
     }
   }
@@ -132,7 +150,7 @@ open right now.
 Or test the bridge directly:
 
 ```bash
-python3 tools/selftest.py
+.venv/bin/python tools/selftest.py
 ```
 
 It prints one line per check and ends with `18/18 checks passed`.
@@ -142,10 +160,10 @@ It prints one line per check and ends with `18/18 checks passed`.
 Four ways to prove it works, cheapest first. None of them need Chrome.
 
 ```bash
-python3 tests/test_server.py          # 15 tests, no extra dependencies
-python3 tests/test_server.py --live   # the same, plus two calls into the running browser
-python3 tools/parity_test.py          # 20 checks across the chrome-devtools-mcp surface
-python3 tools/selftest.py             # 18 checks of the bridge itself
+.venv/bin/python tests/test_server.py          # 15 tests, no extra dependencies
+.venv/bin/python tests/test_server.py --live   # the same, plus two calls into the running browser
+.venv/bin/python tools/parity_test.py          # 20 checks across the chrome-devtools-mcp surface
+.venv/bin/python tools/selftest.py             # 18 checks of the bridge itself
 ```
 
 `tests/test_server.py` follows the testing pattern FastMCP documents: a `fastmcp.Client`
@@ -157,15 +175,15 @@ The MCP Inspector is the reference client and worth one pass before a release:
 
 ```bash
 # what a client sees
-npx @modelcontextprotocol/inspector --cli python3 mcp_server.py \
+npx @modelcontextprotocol/inspector --cli .venv/bin/python mcp_server.py \
   --method tools/list --format json | jq '.result.tools | length'
 
 # one real call
-npx @modelcontextprotocol/inspector --cli python3 mcp_server.py \
+npx @modelcontextprotocol/inspector --cli .venv/bin/python mcp_server.py \
   --method tools/call --tool-name list_pages --format json | jq -r '.result.content[0].text'
 
 # or click around in the browser UI
-npx @modelcontextprotocol/inspector python3 mcp_server.py
+npx @modelcontextprotocol/inspector .venv/bin/python mcp_server.py
 ```
 
 The server runs with FastMCP's banner off, so those JSON pipelines stay clean. Note that a

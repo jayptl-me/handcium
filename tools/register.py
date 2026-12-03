@@ -212,7 +212,13 @@ def validate(fmt: str, text: str) -> None:
 def plan(key: str) -> tuple[pathlib.Path, str, str]:
     path = find(key)
     if path is None:
-        raise SystemExit(f"{key}: no config file here - is {key} installed? (--list for its path)")
+        # find() only accepts a file that already exists, so the real question is "has this
+        # harness written its config yet?" - not "is it installed?". Say where we looked and
+        # what creates it; the writer must never invent a config for a harness that is not here.
+        looked = " or ".join(str(p) for p in HARNESSES[key][0])
+        raise SystemExit(
+            f"no config file at {looked}. Run {key} once so it writes its own config, "
+            f"then retry this command.")
     _paths, fmt, parent, build, _proved, _note = HARNESSES[key]
     old = path.read_text(encoding="utf-8")
     new = (splice_json(old, parent, "dia", build())
@@ -347,15 +353,26 @@ def cmd_check() -> int:
 
 
 def cmd_doctor() -> int:
+    """Print the install's state and return non-zero when it is really broken.
+
+    OK and the honest non-faults (`WAIT the extension is not polling`, `[--] not checked`) are
+    success: an extension the human has not loaded yet is not a broken install. A real fault -
+    PROBLEM, MISSING, DOWN, or a FAIL diagnosis - must reach a caller that pipes it into `&&`
+    or a CI step (3 Dec 2026: DOWN printed with exit 0).
+    """
+    faults: list[str] = []
     print("interpreter")
-    print(f"  {'OK' if not verify() else 'PROBLEM'}  {PY}")
-    for b in verify():
+    problems = verify()
+    print(f"  {'OK' if not problems else 'PROBLEM'}  {PY}")
+    for b in problems:
         print(f"    - {b}")
+    faults.extend(problems)
     print("bridge")
     token = ROOT / ".bridge-token"
     tok_state = "present" if token.is_file() else "MISSING"
     print(f"  {tok_state}  token file .bridge-token")
     if not token.is_file():
+        faults.append(f"the bridge token is missing: {token}")
         print(f"        create it first: {PY} {ROOT / 'tools/rotate-token.py'} --apply")
     try:
         import urllib.request
@@ -367,6 +384,7 @@ def cmd_doctor() -> int:
         if stale:
             # Not "closed": the extension is knocking and being turned away. Say which.
             print(f"  FAIL  {stale}")
+            faults.append(stale)
         elif health.get("pollers") == 0 or (isinstance(ago, (int, float)) and ago > 30):
             when = f"last poll {ago:.0f}s ago" if isinstance(ago, (int, float)) else "no poll since it started"
             print(f"  WAIT  the extension is not polling ({when}).")
@@ -374,6 +392,7 @@ def cmd_doctor() -> int:
         else:
             print("  OK  the extension is polling")
     except Exception as exc:  # noqa: BLE001
+        faults.append("the bridge is not running")
         print(f"  DOWN  no bridge on 127.0.0.1:9777 ({exc.__class__.__name__})")
         print(f"        start it: {PY} {ROOT / 'tools/bridge.py'} serve")
     print("extension")
@@ -383,7 +402,7 @@ def cmd_doctor() -> int:
         where = find(key)
         if where is not None:
             print(f"  {'OK ' if already(where) else 'NONE'}  {key}")
-    return 0
+    return 1 if faults else 0
 
 
 def cmd_write(keys: list[str], dry: bool, force: bool) -> int:

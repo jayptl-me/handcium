@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import sys
 import time
 import urllib.request
@@ -16,11 +17,35 @@ import urllib.request
 BASE = "http://127.0.0.1:9777"
 
 
+def token_path() -> str:
+    """Where bridge.py reads the token: $DIA_BRIDGE_TOKEN_PATH, else .bridge-token at the root."""
+    return os.environ.get("DIA_BRIDGE_TOKEN_PATH") or os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), os.pardir, ".bridge-token")
+
+
+def load_token() -> str:
+    """The bridge's local secret, or "" when there is none. The value is never printed."""
+    try:
+        with open(token_path(), encoding="utf-8") as fh:
+            return fh.read().strip()
+    except OSError:
+        return ""
+
+
+def missing_token_line() -> str:
+    return (f"no bridge token at {token_path()} - create both copies with: "
+            "python3 tools/rotate-token.py --apply")
+
+
 def call(cmd: dict, timeout: float = 40) -> dict:
+    token = load_token()
+    if not token:
+        # The bridge fails closed without a token, so a request would only come back 403.
+        raise SystemExit(missing_token_line())
     req = urllib.request.Request(
         BASE + "/request",
         data=json.dumps({"cmd": cmd, "timeout": timeout}).encode(),
-        headers={"content-type": "application/json"},
+        headers={"content-type": "application/json", "x-bridge-token": token},
     )
     with urllib.request.urlopen(req, timeout=timeout + 10) as r:
         return json.loads(r.read() or b"{}")
@@ -36,6 +61,9 @@ def ok(name: str, res: dict, detail: str = "") -> bool:
 
 
 def main() -> int:
+    if not load_token():
+        print(missing_token_line())
+        return 1
     results = []
 
     res = call({"type": "attach"}, timeout=20)
