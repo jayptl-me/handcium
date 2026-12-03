@@ -49,6 +49,10 @@ python3 -m venv .venv
 .venv/bin/python tools/setup.py      # Windows: .venv\Scripts\python tools\setup.py
 ```
 
+That `ls` proves one thing only: your clone is new enough to have the file in it. It says nothing
+about whether the bridge is safe to trust — that check needs the bridge running, and it is
+[below](#it-refuses-a-request-that-carries-no-token).
+
 `tools/setup.py` does steps 1-4 for you — the venv, `requirements.txt`, the bridge token through
 `tools/rotate-token.py --apply`, and the `dia` entry in every harness it finds here — then stops and
 prints the one click left to you (step 5). It is idempotent and never prints a secret.
@@ -148,6 +152,65 @@ Any other MCP client, add this and replace the path:
 ```
 
 ## Check that it works
+
+Two checks. The first is about safety, and it comes before you trust the bridge with anything.
+
+### It refuses a request that carries no token
+
+The bridge is a server on loopback, so the question that matters is not whether it starts but
+whether it says no to something that has no token — and whether a web page could reach it. One
+paste answers both. It needs nothing but `curl`.
+
+```bash
+# --- bridge safety check: one paste, needs only curl ------------------------
+# 403 = safe: it refused a request that carried no token.
+# Any 2xx = it answered whoever could reach loopback: an older copy. Stop there.
+BRIDGE_PORT=${BRIDGE_PORT:-9777}
+BRIDGE_URL="http://127.0.0.1:$BRIDGE_PORT"
+
+UNSAFE="THIS BRIDGE IS UNSAFE: it answered without a token. You are running an older copy. Do not load the extension against it."
+
+code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 \
+  -X POST "$BRIDGE_URL/request" \
+  -H 'content-type: application/json' \
+  -d '{"cmd":{"type":"status"},"timeout":1}')
+
+case "$code" in
+  000) echo "bridge check could not run: nothing answered on $BRIDGE_URL - start the bridge first."
+       exit 1 ;;
+  2*)  echo "$UNSAFE"
+       exit 1 ;;
+esac
+
+# A cross-origin preflight must not be answered either. Headers and status come
+# back in one read, so nothing but curl is needed.
+preflight=$(curl -s -o /dev/null -D - -w '<<%{http_code}>>' --max-time 5 \
+  -X OPTIONS "$BRIDGE_URL/request" \
+  -H 'Origin: https://evil.example' \
+  -H 'Access-Control-Request-Method: POST')
+
+case "$preflight" in
+  *'<<2'*|*[Aa]ccess-[Cc]ontrol-[Aa]llow-[Oo]rigin*) echo "$UNSAFE"
+       exit 1 ;;
+esac
+
+echo "bridge check passed - it refused a request with no token"
+```
+
+The line you want is `bridge check passed - it refused a request with no token`. There are two
+other possible lines, and both mean stop:
+
+| What it printed | What it means | What to do |
+|---|---|---|
+| `THIS BRIDGE IS UNSAFE: ...` | it answered a request that carried no token, so an older copy is running | update the checkout, restart `tools/bridge.py serve`, run this again. Do not load the extension against it. |
+| `bridge check could not run: ...` | nothing answered on that port | start it: `.venv/bin/python tools/bridge.py serve` |
+
+On a bridge started before 20 Nov 2026 — the published copy with no token and
+`access-control-allow-origin: *` — the first request comes back `200` and this check stops you
+before the extension ever talks to it. If you run the bridge on another port, put
+`BRIDGE_PORT=9799` in front of the paste.
+
+### It can drive your browser
 
 Ask your agent: "call list_pages and tell me the page ids". You should see the tabs that are
 open right now.
