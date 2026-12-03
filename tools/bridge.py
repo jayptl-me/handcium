@@ -34,6 +34,9 @@ import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # bridge_command.py is at the repo root
+from bridge_command import reload_refusal  # noqa: E402
+
 HOST, PORT = "127.0.0.1", 9777
 BASE = f"http://{HOST}:{PORT}"
 QUEUE_WAIT_S = 25
@@ -325,6 +328,9 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, {"ok": True})
         if self.path.startswith("/request"):
             cmd = payload.get("cmd") or {}
+            refusal = reload_refusal(str(cmd.get("type") or ""), len(INFLIGHT), cmd.get("force") is True)
+            if refusal:
+                return self._json(409, {"ok": False, "error": refusal})
             timeout = float(payload.get("timeout") or CALL_WAIT_S)
             cid = enqueue(cmd)
             res = wait_result(cid, timeout)

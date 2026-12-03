@@ -29,3 +29,20 @@ def build_command(name: str, args: dict | None, allowed: set[str] | frozenset[st
             f"{claimed!r}. The type comes from the tool name, so nothing ran."
         )
     return {"type": name, **arguments}, None
+
+
+def reload_refusal(kind: str, inflight: int, force: bool = False) -> str | None:
+    """Why this request must not be queued, or None.
+
+    A reload asked for while the browser is still running a command can land mid-command: the
+    worker tears down, the caller's reply never comes, and the extension comes back silent (seen
+    3 Dec 2026 after an `eval` on a frozen tab). The caller waits for `inflight: 0` on /health,
+    or says `force: true` on purpose. This is a refusal, not a delay: the command would only sit
+    in the queue behind the very work that is blocking it.
+    """
+    if kind != "reload_extension" or inflight <= 0 or force:
+        return None
+    return (
+        f"the browser is still running {inflight} command(s), so a reload now can leave it silent. "
+        "Wait until /health shows inflight 0 and retry, or pass force:true if you mean to interrupt it."
+    )
