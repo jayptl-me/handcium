@@ -85,10 +85,25 @@ only where the block goes — and whether the shape has been written down for th
 | **Antigravity** | `~/.gemini/config/mcp_config.json` (docs: shared by App, IDE and CLI; file was **empty**), plus the app-written `~/.gemini/antigravity/mcp_config.json` | `mcpServers` → `command`, `args`, `cwd`, `timeoutSeconds` | **registered 3 Dec in both** — the docs name the central file, the older app copy was written on 18 Nov, so both carry it |
 | Claude Desktop | `~/Library/Application Support/Claude/claude_desktop_config.json` | holds only `preferences` today | nothing |
 
-**The idea worth having: one registrar, not twelve hand edits.** A four-line script
-`tools/register.py --list` printing the exact block for each harness above, and `--write <harness>`
-doing the edit behind a yes, means a future agent never invents a shape and never writes a path that
-is not the live one. Until that exists, the rule is: **copy the block from this file, point it at
+**The registrar exists (3 Dec): `tools/register.py`.** One command instead of a hand edit per harness:
+
+```bash
+.venv/bin/python tools/register.py --list            # every shape, and which file it lands in
+.venv/bin/python tools/register.py --check           # what is registered here, and what is missing
+.venv/bin/python tools/register.py --doctor          # interpreter, bridge, extension, harnesses
+.venv/bin/python tools/register.py --write codex     # backup, parse-check, atomic replace
+.venv/bin/python tools/register.py --write zed --force-unproved   # shapes marked unproved
+```
+
+It refuses to write a file that would no longer parse, keeps a backup beside it, and **refuses an
+interpreter that cannot `import fastmcp`** — the mistake the old README caused by naming a bare
+`pip install`. `--check` reproduced the five hand registrations below on the first run.
+
+`codex mcp list` prints `Unsupported` in the **Auth** column for every stdio server on this Mac,
+OpenAI's own bundled `codex_app` and `node_repl` included, and `OAuth`/`Bearer token` for the two
+remote ones. It is that column's word for "a local process has no auth", not a fault in our entry.
+
+Still the rule for anything the registrar does not know: **copy the block from this file, point it at
 `PersonalProjects/dia-mcp/mcp_server.py`, and never at a copy.**
 
 ## What a future agent must know before its first call
