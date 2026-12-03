@@ -46,3 +46,34 @@ def reload_refusal(kind: str, inflight: int, force: bool = False) -> str | None:
         f"the browser is still running {inflight} command(s), so a reload now can leave it silent. "
         "Wait until /health shows inflight 0 and retry, or pass force:true if you mean to interrupt it."
     )
+
+def poll_diagnosis(health: dict | None) -> str | None:
+    """One sentence when the extension is talking to us with a token we refuse.
+
+    Every other angle shows this state as "Dia is closed": no pollers, nothing queued, no
+    reply. Only the bridge can see the difference, because the refused polls arrive and are
+    turned away (3 Dec 2026, a token rotated on one side). Fires only while the extension is
+    NOT polling: a refusal a moment before a Reload is history, not the current state.
+    """
+    if not isinstance(health, dict):
+        return None
+    refused = int(health.get("refused_polls") or 0)
+    if refused <= 0:
+        return None
+    ago = health.get("last_refused_seconds_ago")
+    if not isinstance(ago, (int, float)) or ago > 120:
+        return None
+    # The refusal must be the LAST thing that happened. A good poll after it means the token is
+    # right now (the Reload worked) and the refusals are history - the bridge compares the raw
+    # timestamps and publishes the answer, because rounded ages tie at 0.0 right after a Reload.
+    if not health.get("refused_since_poll"):
+        return None
+    last = health.get("last_poll_seconds_ago")
+    if int(health.get("pollers") or 0) > 0 and (not isinstance(last, (int, float)) or last <= 30):
+        return None
+    return (
+        "the extension is polling with a token the bridge refuses"
+        f" ({refused} poll(s), last {ago:.0f}s ago), so its extension/bridge-token.txt is out of"
+        " date. Run tools/rotate-token.py --apply (it writes both sides), then Reload the"
+        " extension in chrome://extensions."
+    )

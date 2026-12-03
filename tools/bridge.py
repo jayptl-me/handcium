@@ -52,6 +52,11 @@ events: list[dict] = []
 # Liveness of the extension's long-poll, so /health can tell "asleep" from "broken".
 LAST_POLL = {"at": 0.0, "count": 0, "open": 0}
 
+# A poller refused for a bad token is the one failure that looks exactly like "Dia is closed":
+# pollers 0, no poll since start. It is counted so /health can name it instead of leaving a
+# person to guess (3 Dec 2026: a token rotated on one side only).
+REFUSED = {"count": 0, "at": 0.0}
+
 # Who is holding what. A half-open connection (browser end gone, no FIN) looks
 # exactly like a live poller from here: it is open, it is silent, and anything
 # written into it disappears. Seen live on 2026-11-26 — commands were handed over,
@@ -233,6 +238,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path.startswith("/health"):
             age = (time.time() - LAST_POLL["at"]) if LAST_POLL["at"] else None
+            r_age = (time.time() - REFUSED["at"]) if REFUSED["at"] else None
             return self._json(200, {
                 "ok": True,
                 "queued": len(queue),
@@ -240,6 +246,11 @@ class Handler(BaseHTTPRequestHandler):
                 "polls": LAST_POLL["count"],
                 "last_poll_seconds_ago": round(age, 1) if age is not None else None,
                 "inflight": len(INFLIGHT),
+                "refused_polls": REFUSED["count"],
+                "last_refused_seconds_ago": round(r_age, 1) if r_age is not None else None,
+                # Compared on raw timestamps here: the rounded ages above are equal to the
+                # tenth right after a Reload, and "which came last" must not be a guess.
+                "refused_since_poll": bool(REFUSED["at"] and REFUSED["at"] > (LAST_POLL["at"] or 0.0)),
             })
         if self.path.startswith("/events"):
             if not self._authed():
@@ -247,6 +258,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, {"events": events[-50:]})
         if self.path.startswith("/cmd"):
             if not self._authed():
+                # The extension reaching us with a token we refuse is not silence we should
+                # hide: it is the stale-token state, and /health now says so.
+                REFUSED["count"] += 1
+                REFUSED["at"] = time.time()
                 return self._forbidden()
             # Long-poll: hand the extension one command, or 204 after QUEUE_WAIT_S.
             LAST_POLL["at"] = time.time()

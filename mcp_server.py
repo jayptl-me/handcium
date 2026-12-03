@@ -24,6 +24,11 @@ from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
 from fastmcp.utilities.types import Image
 
+# A harness starts this file by absolute path from any directory, so the repo root is not always
+# on sys.path; bridge_command.py (the pure rules, stdlib only) sits beside it.
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from bridge_command import poll_diagnosis  # noqa: E402
+
 BRIDGE = os.environ.get("DIA_BRIDGE_URL", "http://127.0.0.1:9777")
 CALL_TIMEOUT = float(os.environ.get("DIA_CALL_TIMEOUT", "60"))
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -106,13 +111,18 @@ def _bridge(cmd: dict[str, Any], timeout: float | None = None) -> dict[str, Any]
         )
 
 
-def _poller_age() -> float | None:
-    """Seconds since the extension last polled the bridge, or None if unknown."""
+def _health() -> dict:
+    """The bridge's own account of itself, or {} when it cannot be asked."""
     try:
         with urllib.request.urlopen(BRIDGE + "/health", timeout=2) as r:
-            return json.loads(r.read() or b"{}").get("last_poll_seconds_ago")
+            return json.loads(r.read() or b"{}")
     except Exception:
-        return None
+        return {}
+
+
+def _poller_age() -> float | None:
+    """Seconds since the extension last polled the bridge, or None if unknown."""
+    return _health().get("last_poll_seconds_ago")
 
 
 def _wake_dia() -> bool:
@@ -188,6 +198,10 @@ def _call(cmd: dict[str, Any], timeout: float | None = None) -> Any:
                 if res.get("started")
                 else "It never started."
             )
+            stale = poll_diagnosis(_health())
+            if stale:
+                # "Timed out" and "turned away" look identical from here unless we ask.
+                raise ToolError(f"Dia's extension did not answer. {stale}")
             raise ToolError(
                 f"Dia's extension did not answer in time. {state} Its worker may be parked: "
                 "call status to wake it (the 1-minute alarm also does), then call again. If it "

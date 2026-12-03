@@ -36,6 +36,8 @@ import sys
 import time
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))  # bridge_command.py sits at the repo root, beside mcp_server.py
+from bridge_command import poll_diagnosis  # noqa: E402
 SERVER = ROOT / "mcp_server.py"
 HOME = pathlib.Path.home()
 
@@ -361,7 +363,11 @@ def cmd_doctor() -> int:
             health = json.loads(r.read().decode())
         print(f"  OK  listening, {health.get('polls', '?')} polls so far")
         ago = health.get("last_poll_seconds_ago")
-        if health.get("pollers") == 0 or (isinstance(ago, (int, float)) and ago > 30):
+        stale = poll_diagnosis(health)
+        if stale:
+            # Not "closed": the extension is knocking and being turned away. Say which.
+            print(f"  FAIL  {stale}")
+        elif health.get("pollers") == 0 or (isinstance(ago, (int, float)) and ago > 30):
             when = f"last poll {ago:.0f}s ago" if isinstance(ago, (int, float)) else "no poll since it started"
             print(f"  WAIT  the extension is not polling ({when}).")
             print("        Dia must be open with the extension loaded; a parked worker wakes on use.")
