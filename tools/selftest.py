@@ -4,6 +4,11 @@
 Read-only where possible: it attaches to an existing tab, injects its own throwaway
 test widget into that page to exercise click/fill, then removes it. It never navigates
 the user's tab away and never touches their content.
+
+With no bridge, or a bridge whose extension is not loaded, every check still prints one line
+and the run ends with a tally: the checks that cannot run say `cannot run without Dia` rather
+than failing, so "not installed yet" never reads as "broken". The exit code is still non-zero,
+and a run that really passes still ends with `18/18 checks passed`.
 """
 from __future__ import annotations
 
@@ -16,6 +21,41 @@ import urllib.error
 import urllib.request
 
 BASE = "http://127.0.0.1:9777"
+
+# One name per check, in the order they run, so a run that stops early can still account for
+# every line and print a tally a person can compare against `18/18 checks passed`.
+CHECKS = [
+    "attach to live tab",
+    "focus tab (Page.bringToFront)",
+    "tab is visible after focus",
+    "timers run (not frozen)",
+    "eval / read page state",
+    "snapshot (accessibility elements)",
+    "inject throwaway widget",
+    "fill input via native setter",
+    "click element",
+    "click+fill roundtrip",
+    "clean up injected widget",
+    "fetch completes on focused tab",
+    "network capture",
+    "read response body (own tab)",
+    "emit console message",
+    "console capture",
+    "screenshot",
+    "detach (banner cleared)",
+]
+
+
+class CannotRun(SystemExit):
+    """The bridge or Dia cannot answer this check. `line` is the one line a person reads.
+
+    A SystemExit, so every caller that already catches that - and the tests that pin the four
+    plain lines below - sees exactly what it saw before, with no traceback on the screen.
+    """
+
+    def __init__(self, line: str, reason: str) -> None:
+        super().__init__(line)
+        self.reason = reason
 
 
 def token_path() -> str:
@@ -59,7 +99,7 @@ def call(cmd: dict, timeout: float = 40) -> dict:
     token = load_token()
     if not token:
         # The bridge fails closed without a token, so a request would only come back 403.
-        raise SystemExit(missing_token_line())
+        raise CannotRun(missing_token_line(), "without a bridge token")
     req = urllib.request.Request(
         BASE + "/request",
         data=json.dumps({"cmd": cmd, "timeout": timeout}).encode(),
@@ -71,10 +111,12 @@ def call(cmd: dict, timeout: float = 40) -> dict:
     except urllib.error.HTTPError as exc:
         # HTTPError before URLError: it is a subclass, and a 403 is a different problem,
         # with a different fix, from a bridge that is not there.
-        line = refused_token_line() if exc.code == 403 else http_status_line(exc.code)
-        raise SystemExit(line) from None
+        if exc.code == 403:
+            raise CannotRun(refused_token_line(), "with a token the bridge refuses") from None
+        raise CannotRun(http_status_line(exc.code), "while the bridge answers HTTP "
+                        f"{exc.code}") from None
     except urllib.error.URLError:
-        raise SystemExit(unreachable_line()) from None
+        raise CannotRun(unreachable_line(), "without the bridge") from None
 
 
 def ok(name: str, res: dict, detail: str = "") -> bool:
@@ -86,18 +128,44 @@ def ok(name: str, res: dict, detail: str = "") -> bool:
     return good
 
 
-def main() -> int:
-    if not load_token():
-        print(missing_token_line())
-        return 1
-    results = []
+def no_extension(res: dict) -> bool:
+    """A bridge that is up with nothing polling it: Dia's extension is not loaded, so it all waits."""
+    err = str(res.get("error") or "").lower()
+    return "timeout waiting for extension" in err or "no tabs" in err or "no page" in err
 
+
+def extension_line(res: dict) -> str:
+    return ("no Dia extension is answering (" + str(res.get("error") or "no error given")[:120] +
+            ") - load it in Dia at chrome://extensions, Developer mode, Load unpacked, choose the "
+            "extension folder, then run this again")
+
+
+def skip_line(name: str, reason: str) -> None:
+    print(f"[SKIP] {name}  cannot run {reason}")
+
+
+def tally(results: list[bool]) -> int:
+    """One line a person can read: `18/18 checks passed`, or `N of M` and what could not run."""
+    passed = sum(1 for r in results if r)
+    total = len(CHECKS)
+    if len(results) == total and passed == total:
+        print(f"\n{passed}/{len(results)} checks passed")
+        return 0
+    unrun = total - len(results)
+    print(f"\n{passed} of {total} checks passed" + (f" ({unrun} could not run)" if unrun else ""))
+    return 1
+
+
+def _checks(results: list[bool]) -> None:
     res = call({"type": "attach"}, timeout=20)
     attached = res.get("ok")
     home_tab = (res.get("result") or {}).get("tabId")
+    if not attached and no_extension(res):
+        raise CannotRun(extension_line(res), "without Dia")
     results.append(ok("attach to live tab", res, json.dumps(res.get("result"))[:110]))
     if not attached:
-        return 1
+        raise CannotRun(str(res.get("error") or "attach failed")[:200],
+                        "without an attached tab")
 
     # Dia freezes background tabs; nothing async runs until the tab is fronted.
     res = call({"type": "cdp", "method": "Page.bringToFront", "params": {}})
@@ -204,9 +272,24 @@ def main() -> int:
     res = call({"type": "detach"})
     results.append(ok("detach (banner cleared)", res))
 
-    passed = sum(1 for r in results if r)
-    print(f"\n{passed}/{len(results)} checks passed")
-    return 0 if passed == len(results) else 1
+
+def main() -> int:
+    if not load_token():
+        line = missing_token_line()
+        for name in CHECKS:
+            skip_line(name, "without a bridge token")
+        tally([])
+        print(line)
+        return 1
+    results: list[bool] = []
+    try:
+        _checks(results)
+    except CannotRun as stop:
+        for name in CHECKS[len(results):]:
+            skip_line(name, stop.reason)
+        tally(results)
+        raise
+    return tally(results)
 
 
 if __name__ == "__main__":

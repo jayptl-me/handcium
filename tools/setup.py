@@ -3,6 +3,7 @@
 
     python3 tools/setup.py              # do every scriptable step, then print what a human must do
     python3 tools/setup.py --check      # say what it would do, change nothing
+    python3 tools/setup.py --replace    # repoint a dia entry that names another checkout
 
 What it does, in order, skipping each step that is already done:
 
@@ -19,11 +20,19 @@ browser, because that is a click inside the app.
 It is idempotent: run it twice and the second run does nothing. It never prints a secret, never
 overwrites an existing `.venv`, and never replaces a harness file that would stop parsing.
 
+A harness file is written only when writing it cannot lose anything: an empty object, or an
+object with no `mcpServers` (or no `mcp.servers`), is filled in with a backup beside it. A file
+that is not JSON, whose top level is not an object, or whose server key holds something other
+than an object, is refused and left byte-identical - that refusal is what the exit code 1 means.
+A `dia` entry that already exists but names a different checkout is reported and left alone;
+`--replace` is the one command that repoints it.
+
 Stdlib only. Nothing here runs at server start.
 """
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import pathlib
 import re
@@ -33,6 +42,7 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 TOOLS = ROOT / "tools"
 EXT = ROOT / "extension"
+SERVER = ROOT / "mcp_server.py"
 VENV = ROOT / ".venv"
 PY = VENV / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
 TOTAL = 4
@@ -112,43 +122,312 @@ def make_token(dry: bool) -> bool:
     return True
 
 
-def register(dry: bool) -> tuple[int, list[str], int]:
-    """Write the dia entry into every harness found here. Returns (written, names, refused)."""
+def _strip_comments(text: str) -> str:
+    """Read JSONC as its own readers do: drop both comment forms and a comma before `}` or `]`."""
+    text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
+    text = re.sub(r"(?m)^\s*//.*$", "", text)
+    return re.sub(r",(\s*[}\]])", r"\1", text)
+
+
+def _parse(text: str, fmt: str) -> object:
+    if fmt == "json":
+        return json.loads(text)
+    if fmt == "jsonc":
+        return json.loads(_strip_comments(text))
+    import tomllib  # Python 3.11+, which main() already requires  # noqa: PLC0415
+
+    return tomllib.loads(text)
+
+
+def _unmergeable(path: pathlib.Path, fmt: str, parent: tuple[str, ...]) -> str | None:
+    """Why this file cannot be merged into, or None when it can.
+
+    The question is only ever "could this write lose something": a file that is not readable
+    JSON, a top level that is not an object, or a key the entry would have to be merged into
+    that holds a value of another type. An empty object, or an object without that key, costs
+    nothing and is written - refusing there turned a successful install into exit 1.
+    """
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        return f"cannot read it ({exc})"
+    try:
+        data = _parse(text, fmt)
+    except (ValueError, TypeError) as exc:
+        return f"it is not readable {fmt.upper()} ({exc})"
+    if not isinstance(data, dict):
+        return f"its top level is a {type(data).__name__}, not an object"
+    node: object = data
+    for key in parent:
+        if not isinstance(node, dict) or key not in node:
+            return None
+        node = node[key]
+        if not isinstance(node, dict):
+            return (f'"{key}" holds a {type(node).__name__}, not an object, so there is nothing '
+                    "safe to merge into")
+    return None
+
+
+def _find_dia(obj: object) -> dict | None:
+    """Our entry, structurally: a `dia` object that carries a command (or a type)."""
+    if isinstance(obj, dict):
+        if obj.get("name") == "dia" and isinstance(obj.get("command"), (str, list)):
+            return obj
+        dia = obj.get("dia")
+        if isinstance(dia, dict) and ("command" in dia or "type" in dia):
+            return dia
+        for value in obj.values():
+            found = _find_dia(value)
+            if found is not None:
+                return found
+    elif isinstance(obj, list):
+        for value in obj:
+            found = _find_dia(value)
+            if found is not None:
+                return found
+    return None
+
+
+def _dia_entry(path: pathlib.Path, fmt: str) -> dict | None:
+    """The `dia` entry already in this file, as data, or None when there is none to read."""
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+        data = _parse(text, fmt)
+    except (OSError, ValueError, TypeError):
+        return None
+    return _find_dia(data)
+
+
+def _paths_in(entry: dict) -> list[str]:
+    """Every path the entry names: the command (a string or a list) and the args."""
+    out: list[str] = []
+    cmd = entry.get("command")
+    if isinstance(cmd, str):
+        out.append(cmd)
+    elif isinstance(cmd, list):
+        out.extend(c for c in cmd if isinstance(c, str))
+    args = entry.get("args")
+    if isinstance(args, list):
+        out.extend(a for a in args if isinstance(a, str))
+    return out
+
+
+def _points_here(entry: dict) -> bool:
+    paths = _paths_in(entry)
+    return str(PY) in paths and str(SERVER) in paths
+
+
+def _other_path(entry: dict) -> str:
+    """What to name in `already, but it points at ...`: the server path this entry names."""
+    for path in _paths_in(entry):
+        if os.path.basename(path) == "mcp_server.py":
+            return path
+    cmd = entry.get("command")
+    if isinstance(cmd, str):
+        return cmd
+    return " ".join(_paths_in(entry)) or "another path"
+
+
+def _insert(text: str, idx: int, body: str, indent: str) -> str:
+    """Insert `body` just after the `{` at `idx - 1`, with no comma when that object is empty.
+
+    `register.splice_json` always writes `"dia": {...},`; inside an empty `{}` that leaves
+    `{...,}`, which JSONC accepts and JSON refuses, so the parse check turned a config with
+    nothing in it to lose into a refusal.
+    """
+    if text[idx:].lstrip().startswith("}"):
+        return text[:idx] + f"\n{indent}{body}" + text[idx:]
+    return text[:idx] + f"\n{indent}{body}," + text[idx:]
+
+
+def _splice_json(text: str, parent: tuple[str, ...], key: str, block: dict) -> str:
+    """`register.splice_json`, plus the empty object and the missing inner key it gave up on."""
+    body = json.dumps(block, separators=(",", ":"))
+    if not parent:
+        return _insert(text, text.index("{") + 1, f'"{key}": {body}', "  ")
+    anchor = re.search(r'"%s"\s*:\s*\{' % re.escape(parent[-1]), text)
+    if anchor:
+        return _insert(text, anchor.end(), f'"{key}": {body}', "    ")
+    node: dict = {key: block}
+    for k in reversed(parent[1:]):
+        node = {k: node}
+    inner = json.dumps(node, separators=(",", ":"))[1:-1]
+    root = re.search(r'"%s"\s*:\s*\{' % re.escape(parent[0]), text)
+    if root:                       # the outer key is there, the rest of the chain is not
+        return _insert(text, root.end(), inner, "    ")
+    node = {key: block}
+    for k in reversed(parent):
+        node = {k: node}
+    return _insert(text, text.index("{") + 1, json.dumps(node, separators=(",", ":"))[1:-1], "  ")
+
+
+def _json_span(text: str) -> tuple[int, int] | None:
+    """The `dia` object's offsets: the `{` after `"dia":` and its matching brace."""
+    match = re.search(r'"dia"\s*:\s*\{', text)
+    if not match:
+        return None
+    start = match.end() - 1
+    depth = 0
+    in_string = False
+    escaped = False
+    for i in range(start, len(text)):
+        char = text[i]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+            continue
+        if char == '"':
+            in_string = True
+        elif char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if depth == 0:
+                return start, i + 1
+    return None
+
+
+def _toml_span(text: str) -> tuple[int, int] | None:
+    """The `[mcp_servers.dia]` table's offsets: its header line to the next table."""
+    match = re.search(r"(?m)^\s*\[mcp_servers\.dia\]\s*$", text)
+    if not match:
+        return None
+    following = re.search(r"(?m)^\s*\[", text[match.end():])
+    end = match.end() + following.start() if following else len(text)
+    return match.start(), end
+
+
+def _repoint(span: str, entry: dict) -> tuple[str, bool]:
+    """Swap the interpreter and server paths inside one entry, and leave every other byte."""
+    changed = False
+    for old in _paths_in(entry):
+        base = os.path.basename(old)
+        if base in ("python", "python.exe", "python3"):
+            new = str(PY)
+        elif base == "mcp_server.py":
+            new = str(SERVER)
+        else:
+            continue
+        if old != new and json.dumps(old) in span:
+            span = span.replace(json.dumps(old), json.dumps(new))
+            changed = True
+    return span, changed
+
+
+def _plan(key: str) -> tuple[pathlib.Path, str, str]:
+    """register.plan, with `_unmergeable` as the only refusal and `_splice_json` doing the edit."""
+    import register as reg  # noqa: PLC0415  (deliberate: only needed here)
+
+    path = reg.find(key)
+    if path is None:
+        raise SystemExit(f"no config file for {key}. Run {key} once so it writes its own config, "
+                         "then retry this command.")
+    _paths, fmt, parent, build, _proved, _note = reg.HARNESSES[key]
+    reason = _unmergeable(path, fmt, parent)
+    if reason:
+        raise SystemExit(f"refusing: {reason}; nothing was written.")
+    old = path.read_text(encoding="utf-8")
+    new = (_splice_json(old, parent, "dia", build())
+           if fmt in ("json", "jsonc")
+           else reg.splice_toml(old, "dia", build(), array=(fmt == "toml-array")))
+    if fmt == "json" and parent:
+        # Migrate, not duplicate: a root-level `"dia"` written by an older register.py is
+        # invisible to the harness, so it goes while the entry the harness reads is written.
+        new, _removed = reg.strip_root_key(new, "dia")
+    if new == old:
+        return path, old, old
+    reg.validate(fmt, new)
+    return path, old, new
+
+
+def _replace(key: str) -> tuple[pathlib.Path, str, str]:
+    """Repoint the `dia` entry already in the file, and touch nothing else in it."""
+    import register as reg  # noqa: PLC0415
+
+    path = reg.find(key)
+    if path is None:
+        raise SystemExit(f"no config file for {key}. Run {key} once so it writes its own config, "
+                         "then retry this command.")
+    _paths, fmt, _parent, _build, _proved, _note = reg.HARNESSES[key]
+    old = path.read_text(encoding="utf-8")
+    span = _toml_span(old) if fmt.startswith("toml") else _json_span(old)
+    if span is None:
+        raise SystemExit("refusing: its dia entry is not in a shape this reader can place, so "
+                         "nothing was written; edit that entry by hand.")
+    start, end = span
+    entry = _dia_entry(path, fmt) or {}
+    body, changed = _repoint(old[start:end], entry)
+    if not changed:
+        raise SystemExit("refusing: no interpreter or mcp_server.py path inside the dia entry could "
+                         "be identified, so nothing was written; edit that entry by hand.")
+    new = old[:start] + body + old[end:]
+    reg.validate(fmt, new)
+    return path, old, new
+
+
+def register(dry: bool, replace: bool) -> tuple[int, list[str], int, int]:
+    """Write the dia entry into every harness found here. Returns (written, names, refused, mismatched).
+
+    A `dia` entry that is already here but names another checkout is counted, not rewritten: a
+    moved folder is the one case where "already" is the dangerous answer, so it takes --replace.
+    """
     sys.path.insert(0, str(TOOLS))
     import register as reg  # noqa: PLC0415  (deliberate: only needed here)
 
     reg.PY = PY
+    reg.SERVER = SERVER
     found = [k for k in reg.HARNESSES if reg.find(k) is not None]
     if not found:
         say(3, "harness       none found on this machine - add one by hand, `register.py --list` shows the shapes")
-        return 0, [], 0
+        return 0, [], 0, 0
     names: list[str] = []
     written = 0
     refused = 0
+    mismatched = 0
     for key in found:
         if key in ("hermes", "devin", "goose") or reg.HARNESSES[key][1] in ("cli", "none", "yaml"):
             continue
         if not reg.HARNESSES[key][4]:     # unproved shape: never written automatically
             continue
         path = reg.find(key)
-        if path is not None and reg.already(path):
+        entry = _dia_entry(path, reg.HARNESSES[key][1]) if path is not None else None
+        if entry is not None and _points_here(entry):
             names.append(f"{key} (already)")
             continue
+        if entry is None and path is not None and reg.already(path):
+            # It holds an entry this reader cannot parse. A second one would duplicate the key,
+            # which is a lost setting in every reader that keeps the last one.
+            refused += 1
+            names.append(f"{key} (refused)")
+            print(f"              {key}: refusing: it already holds a dia entry that cannot be read, "
+                  "and a second one would duplicate it; nothing was written.")
+            continue
+        if entry is not None and not replace:
+            mismatched += 1
+            other = _other_path(entry)
+            names.append(f"{key} (already, but it points at {other})")
+            print(f"              {key}: already registered, but it points at {other}")
+            print("              to point it here instead: python3 tools/setup.py --replace")
+            continue
         if dry:
-            names.append(f"{key} (would write)")
+            names.append(f"{key} (would {'repoint' if entry is not None else 'write'})")
             continue
         try:
-            p, old, new = reg.plan(key)
+            p, old, new = _replace(key) if entry is not None else _plan(key)
             if old != new:
                 reg.write_with_backup(p, new)
                 written += 1
-                names.append(key)
+                names.append(f"{key} (repointed)" if entry is not None else key)
         except (SystemExit, ValueError) as exc:
             refused += 1
             names.append(f"{key} (refused)")
             print(f"              {key}: {exc}")
     say(3, "harness       " + (", ".join(names) if names else "nothing to change"))
-    return written, names, refused
+    return written, names, refused, mismatched
 
 
 def bridge_state(dry: bool) -> None:
@@ -184,6 +463,8 @@ def human_step() -> None:
 def main() -> int:
     ap = argparse.ArgumentParser(prog="setup.py", description="One command to a registered dia server.")
     ap.add_argument("--check", action="store_true", help="say what would happen; change nothing")
+    ap.add_argument("--replace", action="store_true",
+                    help="repoint a dia entry that names another checkout (never done without this)")
     a = ap.parse_args()
 
     if sys.version_info < (3, 11):
@@ -196,11 +477,17 @@ def main() -> int:
         return 1
     if not make_token(a.check):
         return 1
-    written, names, refused = register(a.check)
+    written, names, refused, mismatched = register(a.check, a.replace)
     bridge_state(a.check)
-    human_step()
+    if not refused and not mismatched:
+        human_step()
     if refused:
         print(f"\nRESULT: {written} written, {refused} refused and left untouched (see above)")
+    if mismatched:
+        print(("\n" if not refused else "") +
+              f"RESULT: {written} written, {mismatched} already registered at another path "
+              "- repoint with: python3 tools/setup.py --replace")
+    if refused or mismatched:
         return 1
     print(f"\nRESULT: {'checked only, nothing changed' if a.check else f'ok, {written} harness entry(ies) written'}")
     return 0

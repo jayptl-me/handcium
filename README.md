@@ -36,7 +36,7 @@ before its first call.
 > lag behind it. If `tools/setup.py` is missing from your clone, you have the older copy: stop
 > before loading the extension and check for an update.
 
-Five steps, about two minutes. Steps 1-4 are commands; step 5 needs your hands.
+Six steps, about two minutes. Steps 1-5 are commands; step 6 needs your hands.
 
 ### The short path
 
@@ -45,21 +45,33 @@ git clone https://github.com/damnitjoshua/dia-mcp.git
 cd dia-mcp
 ls tools/setup.py      # must exist; if it does not, your clone is older than this README
 
-python3 -m venv .venv
-.venv/bin/python tools/setup.py      # Windows: .venv\Scripts\python tools\setup.py
+python3 -m venv .venv                    # optional: setup.py makes its own venv without it
+.venv/bin/python tools/setup.py          # Windows: .venv\Scripts\python tools\setup.py
+.venv/bin/python tools/bridge.py serve   # step 3 below; leave it running
 ```
 
 That `ls` proves one thing only: your clone is new enough to have the file in it. It says nothing
 about whether the bridge is safe to trust — that check needs the bridge running, and it is
-[below](#it-refuses-a-request-that-carries-no-token).
+[step 4](#4-it-refuses-a-request-that-carries-no-token).
 
-`tools/setup.py` does steps 1-4 for you — the venv, `requirements.txt`, the bridge token through
+`tools/setup.py` does steps 1, 2 and 5 for you — the venv, `requirements.txt`, the bridge token through
 `tools/rotate-token.py --apply`, and the `dia` entry in every harness it finds here — then stops and
-prints the one click left to you (step 5). It is idempotent and never prints a secret.
+prints the one click left to you (step 6). It is idempotent and never prints a secret.
+
+`tools/setup.py` exits **0** when every config it found is now correct, or already was; it exits **1**
+when something needs your hands: a file it refused to rewrite, a `dia` entry pointing at another
+checkout, or a step that failed.
+
+A refused harness file (`refusing: ... nothing was written`) is left byte-identical because writing it
+could lose something — it is not JSON, or its `mcpServers` is not an object. Nothing was lost and
+nothing was written; fix that one key by hand and run it again. An entry that is already there but
+names another clone prints `already, but it points at ...`; `python3 tools/setup.py --replace` is the
+one command that repoints it.
 
 The one `python3` above is your system Python creating the venv; every command after it runs the
-venv's own python, which is the interpreter your harness configs must name. Steps 1-4 below are the
-same work by hand, one piece at a time, if you want to see or control each part.
+venv's own python, which is the interpreter your harness configs must name. Steps 1, 2, 3 and 5 below
+are the same work by hand, one piece at a time, if you want to see or control each part. Step 4 is a
+check, not a build: it needs the bridge from step 3 running.
 
 ### 1. Get the code and its own Python (by hand)
 
@@ -70,6 +82,9 @@ cd dia-mcp
 python3 -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt    # Windows: .venv\Scripts\python -m pip install -r requirements.txt
 ```
+
+Skip this whole step if you ran `tools/setup.py`: it creates the venv and installs
+`requirements.txt` itself. Do it by hand only when you want the venv before setup runs.
 
 Use `.venv/bin/python` for every command below. A bare `python3 -m pip install fastmcp` puts FastMCP
 in a *different* interpreter than the one your harness configs will name, and on Homebrew Python it
@@ -85,7 +100,7 @@ The bridge and the extension share one local secret, and **neither file is in th
 
 It writes `.bridge-token` (what the bridge reads) and `extension/bridge-token.txt` (what the
 extension reads), both `0600`, and prints neither value. Do this **before** you load the extension in
-step 5 — the extension reads that file from its own package at load time, so a token made afterwards
+step 6 — the extension reads that file from its own package at load time, so a token made afterwards
 needs a reload. Without it the bridge refuses to start (`bridge.py:_load_token` fails closed) and every
 call answers `403`.
 
@@ -98,68 +113,12 @@ call answers `403`.
 Leave it running. This is the local channel between the extension and your agent. If you skip
 it, the MCP server starts it for you on first use.
 
-### 4. Register the MCP server in your harness
-
-```bash
-.venv/bin/python tools/register.py --doctor     # interpreter, bridge, extension, harnesses
-.venv/bin/python tools/register.py --list       # every harness, its file, its shape
-.venv/bin/python tools/register.py --write opencode   # or codex, claude, kilo, antigravity
-```
-
-It backs the file up first, refuses to write anything that does not still parse, and refuses an
-interpreter that cannot `import fastmcp`. Hermes is registered by its own CLI:
-`hermes mcp add dia --command <this .venv python> --args <this repo>/mcp_server.py`.
-
-### 5. Add the extension to Dia
-
-1. Open Dia and go to `chrome://extensions`
-2. Turn on **Developer mode** in the top right corner
-3. Click **Load unpacked**
-4. Choose the `extension` folder inside this repo
-
-One time step. Dia keeps it after a restart. If you made the token *after* loading it, press
-**Reload** on the extension card.
-
-### If your client is not one of the five
-
-`tools/register.py --list` prints every client it knows and the file it needs. If yours is missing,
-add this block by hand and replace both paths with this checkout's absolute paths:
-
-```json
-{ "mcpServers": { "dia": { "command": "/abs/path/.venv/bin/python",
-                           "args": ["/abs/path/mcp_server.py"] } } }
-```
-
-Hermes takes one command instead, and its own CLI asks which tools to expose:
-
-```bash
-hermes mcp add dia --connect-timeout 60 --command "$(pwd)/.venv/bin/python" --args "$(pwd)/mcp_server.py"
-```
-
-Then run `/reload-mcp` in a session, or start a new one.
-
-Any other MCP client, add this and replace the path:
-
-```json
-{
-  "mcpServers": {
-    "dia-mcp": {
-      "command": "/absolute/path/to/.venv/bin/python",
-      "args": ["/absolute/path/to/mcp_server.py"]
-    }
-  }
-}
-```
-
-## Check that it works
-
-Two checks. The first is about safety, and it comes before you trust the bridge with anything.
-
-### It refuses a request that carries no token
+### 4. It refuses a request that carries no token
 
 The bridge is a server on loopback, so the question that matters is not whether it starts but
 whether it says no to something that has no token — and whether a web page could reach it. One
-paste answers both. It needs nothing but `curl`.
+paste answers both, and it is the check that must pass **before** the extension is loaded (step 6).
+It needs nothing but `curl`.
 
 ```bash
 # --- bridge safety check: one paste, needs only curl ------------------------
@@ -210,6 +169,64 @@ On a bridge started before 20 Nov 2026 — the published copy with no token and
 before the extension ever talks to it. If you run the bridge on another port, put
 `BRIDGE_PORT=9799` in front of the paste.
 
+### 5. Register the MCP server in your harness
+
+```bash
+.venv/bin/python tools/register.py --doctor     # interpreter, bridge, extension, harnesses
+.venv/bin/python tools/register.py --list       # every harness, its file, its shape
+.venv/bin/python tools/register.py --write opencode   # or codex, claude, kilo, antigravity
+```
+
+It backs the file up first, refuses to write anything that does not still parse, and refuses an
+interpreter that cannot `import fastmcp`. Hermes is registered by its own CLI:
+`hermes mcp add dia --command <this .venv python> --args <this repo>/mcp_server.py`.
+
+### 6. Add the extension to Dia
+
+1. Open Dia and go to `chrome://extensions`
+2. Turn on **Developer mode** in the top right corner
+3. Click **Load unpacked**
+4. Choose the `extension` folder inside this repo
+
+One time step. Dia keeps it after a restart. If you made the token *after* loading it, press
+**Reload** on the extension card.
+
+### If your client is not one of the five
+
+`tools/register.py --list` prints every client it knows and the file it needs. If yours is missing,
+add this block by hand and replace both paths with this checkout's absolute paths:
+
+```json
+{ "mcpServers": { "dia": { "command": "/abs/path/.venv/bin/python",
+                           "args": ["/abs/path/mcp_server.py"] } } }
+```
+
+Hermes takes one command instead, and its own CLI asks which tools to expose:
+
+```bash
+hermes mcp add dia --connect-timeout 60 --command "$(pwd)/.venv/bin/python" --args "$(pwd)/mcp_server.py"
+```
+
+Then run `/reload-mcp` in a session, or start a new one.
+
+Any other MCP client, add this and replace the path:
+
+```json
+{
+  "mcpServers": {
+    "dia-mcp": {
+      "command": "/absolute/path/to/.venv/bin/python",
+      "args": ["/absolute/path/to/mcp_server.py"]
+    }
+  }
+}
+```
+
+## Check that it works
+
+The safety check is step 4 above, before the extension is loaded: a bridge you have not proved safe
+should never meet the extension. This is the other check — that the bridge can drive your browser.
+
 ### It can drive your browser
 
 Ask your agent: "call list_pages and tell me the page ids". You should see the tabs that are
@@ -223,6 +240,10 @@ Or test the bridge directly:
 
 It prints one line per check and ends with `18/18 checks passed`. Any other count means a check
 above it failed, and the line printed under that check carries the reason.
+
+With no Dia, or a bridge whose extension is not loaded, it still prints one line per check, but the
+ones that cannot run say `cannot run without Dia` and the run ends `0 of 18 checks passed` — the count
+and the word `Dia` are how "not installed yet" is told apart from "broken".
 
 | The selftest says | What it means | What to do |
 |---|---|---|
