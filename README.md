@@ -54,6 +54,16 @@ That `ls` proves one thing only: your clone is new enough to have the file in it
 about whether the bridge is safe to trust — that check needs the bridge running, and it is
 [step 4](#4-it-refuses-a-request-that-carries-no-token).
 
+**Or install it as a package and get a command instead of a path:**
+
+```bash
+.venv/bin/python -m pip install .
+.venv/bin/dia-mcp        # the same server `python mcp_server.py` starts
+```
+
+Either way the harness entry still names an interpreter and a path or command; `tools/register.py`
+writes the path form, which works whether or not you installed the package.
+
 `tools/setup.py` does steps 1, 2 and 5 for you — the venv, `requirements.txt`, the bridge token through
 `tools/rotate-token.py --apply`, and the `dia` entry in every harness it finds here — then stops and
 prints the one click left to you (step 6). It is idempotent and never prints a secret.
