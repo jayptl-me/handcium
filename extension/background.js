@@ -6,7 +6,7 @@
 // "which build is running" on 3 Dec 2026 and a live sweep contradicted the
 // code on disk. The `status` reply's `browser` field is the second,
 // shape-level way to tell them apart; this string is the first.
-const BUILD = '2026-12-03-guard-fixes';
+const BUILD = '2026-12-03-window-lease';
 
 // Dia Live Bridge — command channel.
 // The extension long-polls the local bridge for commands and executes them against a
@@ -31,6 +31,7 @@ import { batchRefusal, isWhatsAppUrl, needsWhatsAppPage } from './whatsapp-guard
 import { domActRefusal, domActBatchRefusal, DOM_ACT_ORIGINS } from './dom-act-guard.js';
 import { commandLimitMs, frozenTabRefusal, runWithLimit } from './run-limits.js';
 import { isEmptyShell, isWebPage, pageKind, isClosableOrphan, tidyDecision } from './page-kind.js';
+import { releaseWindow } from './window-lease.js';
 
 const BRIDGE = 'http://127.0.0.1:9777';
 // Our own pages, so a window holding one of them can be told from a person's window.
@@ -605,8 +606,10 @@ async function run(cmd) {
   else if (lastTabId != null) attachedTabId = lastTabId;
   switch (cmd.type) {
     case 'status':
-      // `browser` is how a Dia-only rule stays Dia-only: Dia's UA carries its name, plain
-      // Chrome's does not (page-kind.js, 3 Dec 2026).
+      // `browser` is diagnostics only. It used to be described as how a Dia-only rule stays
+      // Dia-only; measured 3 Dec 2026, Dia reports a stock Chrome UA (UA-CH brand `Chromium`),
+      // so `browser` can never be 'dia' there and no guard may depend on it. The evidence for
+      // a start-page shell is the URL (page-kind.js; dia-agent/research/2026-12-03/dia-detection.md).
       return { build: BUILD, attachedTabId, attached: [...attached.keys()],
                browser: /\bDia\//i.test(navigator.userAgent || '') ? 'dia' : 'chromium',
                network: net.size, console: consoleLog.length };
@@ -641,7 +644,10 @@ async function run(cmd) {
         saveOwned();
       }
       const r = await attach(tab.id);
-      return { ...r, tabId: tab.id, ours: true };
+      // The window is a lease, not a home (3 Dec 2026, H31): Dia parks a start page in a
+      // window whose last tab closes rather than closing it, so the caller is told which
+      // window it borrowed and can give it back in `release`.
+      return { ...r, tabId: tab.id, windowId: tab.windowId, ours: true };
     }
 
     // The one window our chats live in: reuse the window we already made, or make it once.
@@ -733,9 +739,12 @@ async function run(cmd) {
       }
       // Windows nobody remembers making, holding one tab that is not a real page: the shell a
       // crashed or pre-reload run leaves. Reported always; closed only on `orphans:true`, never
-      // when it is the window in front, and only when the tab is a page THIS extension serves
-      // (`shell.html`). about:blank, a New Tab and Dia's start page are reported and left alone:
-      // in any browser those can be a window a person just opened (page-kind.js, 3 Dec 2026).
+      // when it is the window in front, and only on positive evidence: a page THIS extension
+      // serves (`shell.html`), or a `chrome://start-page/<guid>` shell, which is a Chromium
+      // fork's own URL and one plain Chrome cannot display. about:blank and a New Tab are
+      // reported and left alone: in any browser those can be a window a person just opened.
+      // The URL is the evidence; `browser` below is reported for diagnostics only, because Dia
+      // reports a stock Chrome UA (page-kind.js; dia-agent/research/2026-12-03/dia-detection.md).
       const browser = /\bDia\//i.test(navigator.userAgent || '') ? 'dia' : 'chromium';
       const orphans = [];
       for (const w of await chrome.windows.getAll({ populate: true })) {
@@ -806,7 +815,12 @@ async function run(cmd) {
       return { closed: true, windowId: cmd.windowId };
     }
 
-    // Close every tab we opened (never one of his) and detach.
+    // Close every tab we opened (never one of his) and detach. With `windowId`, also give
+    // back the window `claim` leased (3 Dec 2026, H31): Dia parks a start page in a window
+    // whose last tab closes rather than closing it, and that window is then neither all ours
+    // (the tidy sweep refuses it) nor provably ours (the orphan sweep cannot tell). It is
+    // removed only when every tab left in it is ours, a page this extension serves, or Dia's
+    // parked start page; one tab of his and it is refused, never emptied.
     case 'release': {
       const closed = [];
       for (const id of [...ownedTabs]) {
@@ -816,7 +830,12 @@ async function run(cmd) {
       }
       saveOwned();
       if (attachedTabId != null) await detach();
-      return { closed };
+      if (cmd.windowId == null) return { closed };
+      const lease = await releaseWindow(chrome, cmd.windowId, {
+        ownedTabs, ownedWindows, ourOrigin: OUR_ORIGIN,
+      });
+      saveOwned();
+      return { closed, ...lease };
     }
 
     case 'attach': {

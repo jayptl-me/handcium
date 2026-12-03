@@ -8,9 +8,13 @@
 // when the page in it is provably served by this extension.
 
 const WEB = /^(https?|file|ftp):/i;
-// Dia parks its own start page in a window whose last tab closed. The URL shape is Dia's own
-// (`chrome://start-page/<guid>`); plain Chrome's New Tab is `chrome://newtab`, a different
-// string, and this rule is only consulted when the browser's own user agent says Dia anyway.
+// The shell a window parks when its last tab closes. `chrome://start-page/<guid>` is a
+// Chromium *fork's* own host: `start-page` appears nowhere in Chromium's
+// `chrome/common/webui_url_constants.h` (main and the 120.0.6099.109 tag), so plain Chrome
+// cannot render it, its New Tab being `chrome://newtab/` or `chrome://new-tab-page/`. Arc
+// parks the same URL, which is why `isClosableOrphan`'s comment calls this "a Chromium fork
+// that parks its start page here" and not "Dia uniquely".
+// Source: dia-agent/research/2026-12-03/dia-detection.md.
 const DIA_START = /^chrome:\/\/start-page\//i;
 const BLANK = [
   /^about:blank(?:[?#].*)?$/i,
@@ -31,6 +35,15 @@ export function pageKind(url, ourOrigin) {
   return 'other';
 }
 
+/**
+ * A Chromium fork's own start page, the shell it parks in a window whose last tab closed
+ * (`chrome://start-page/<guid>`). Plain Chromium has no such URL, so this cannot be a
+ * stranger's New Tab; Arc parks the same one, so the rule reads "a fork that does this".
+ */
+export function isDiaStartPage(url) {
+  return DIA_START.test(url || '');
+}
+
 /** True when the tab holds a real page, so its window is never "empty". */
 export function isWebPage(url) {
   return pageKind(url, '') === 'web';
@@ -48,17 +61,24 @@ export function isEmptyShell(url, ourOrigin) {
 
 /**
  * A window nobody remembers may be closed ONLY on positive evidence: its single tab shows a
- * page this extension serves, or - when the user agent says the browser is Dia - Dia's own
- * start page, which is the shell a window parks when its last tab closes (the 34-window pile
- * Jay found). In any other Chromium the answer is false, so a New Tab window is never closed.
+ * page this extension serves, or a `chrome://start-page/<guid>` shell, which is what a window
+ * parks when its last tab closes (the 25-window pile Jay found, 3 Dec 2026).
  *
- * The Dia half is inference, not proof: that URL is also what a newly opened Dia window can
- * show before the owner navigates, and no cheap signal tells the two apart. The harm is capped
- * (an empty window), but do not describe it as proof.
+ * THE URL IS THE EVIDENCE. The user-agent test that used to gate the second half was measured
+ * dead on this build (`dia-agent/research/2026-12-03/dia-detection.md`): Dia reports a stock
+ * Chrome UA - `Chrome/158.0.0.0`, UA-CH brand `Chromium`, vendor `Google Inc.` - so
+ * `browser === 'dia'` could never be true inside Dia, and that half of the rule never fired.
+ * `chrome://start-page/` is not a Chromium URL at all (see `DIA_START` above), so a stranger's
+ * New Tab window cannot hold it and web content cannot forge a chrome:// URL. `browser` stays
+ * in the signature because callers pass it; it can no longer switch this rule off.
+ *
+ * Honest residual: Arc and some other Chromium forks park the same URL, so this rule means "a
+ * Chromium fork that parks its start page here", not "Dia uniquely". Still safe: plain Chrome
+ * cannot show that URL, and a page cannot navigate itself to a `chrome://` one.
  */
 export function isClosableOrphan(url, ourOrigin, browser) {
   if (pageKind(url, ourOrigin) === 'ours') return true;
-  return browser === 'dia' && DIA_START.test(url || '');
+  return isDiaStartPage(url);
 }
 
 /**

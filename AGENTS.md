@@ -187,7 +187,7 @@ then sends real mouse input at its box centre.
 | `drag` `{from, to}` | mouse drag between two elements; `html5:true` for `draggable` elements |
 | `mouse` `{x, y, click\|type, clicks}` | raw pointer for canvases and anything with no node to name |
 | `claim` `{url, active}` | open a tab of our own and attach to it in one step |
-| `release` | close the tabs we opened (never one of Jay's) and detach |
+| `release` | close the tabs we opened (never one of Jay's), detach, and — given the `windowId` `claim` returned — give that window back when nothing of his is in it |
 
 Measured on the fixture: shadow-DOM click 58 ms, hover 175 ms, select 29 ms, check 21 ms,
 HTML5 drag 278 ms (the drop carried `text/plain` intact), a click on a button 900 px below the
@@ -219,12 +219,19 @@ Five traps, all measured:
   `chrome.storage.local` (session storage forgot its own window across a reload, measured
   3 Dec 2026). A new window is born on `extension/shell.html`, not `about:blank`, so a shell
   left by a crash is provably ours. `tidy_windows {orphans:true}` closes such a window only
-  when its tab is a page **this extension serves** (proof), or — **only when the user agent
-  says the browser is Dia** — one of Dia's own `chrome://start-page/<guid>` shells (the
-  34-window pile). The Dia half is **inferred, not proved**: a newly opened Dia window can
-  show the same URL before it is navigated, and only "not the window in front" separates the
-  two (`extension/page-kind.js`, 3 Dec 2026). In a window we did not make, a New Tab or
-  `about:blank` is reported and left alone, because in any Chromium one of those is a window
+  when its tab is a page **this extension serves** (proof), or a `chrome://start-page/<guid>`
+  shell (the 34-window pile). **The URL is the evidence, not the browser name:** `start-page`
+  is not a Chromium URL at all (`chrome/common/webui_url_constants.h` has `newtab` and
+  `new-tab-page`, no `start-page`), so plain Chrome cannot display it and web content cannot
+  forge a `chrome://` one; Dia also reports a stock Chrome user agent, so a
+  "user agent says Dia" test never fires there (measured 3 Dec 2026,
+  `dia-agent/research/2026-12-03/dia-detection.md`; `status`'s `browser` field is diagnostics
+  only and no guard may depend on it). The residual is honest: Arc and some other Chromium
+  forks park the same URL, so the rule means "a fork that parks its start page here", not "Dia
+  uniquely" — still safe for the reason above, and still capped at an empty window. A newly
+  opened window can also show that URL before it is navigated, and "not the window in front"
+  is what separates the two (`extension/page-kind.js`). In a window we did not make, a New Tab
+  or `about:blank` is reported and left alone, because in any Chromium one of those is a window
   a person just opened; a window we remember making, and `claim`'s own blank siblings, can
   still be closed. The sweep re-reads each window immediately before removing it and skips it
   if it gained a tab, focus, or a different URL in the gap.

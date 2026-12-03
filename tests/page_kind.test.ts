@@ -46,13 +46,42 @@ test("an extension page that is not ours is not closable by the sweep", () => {
   expect(isEmptyShell(other, OUR_ORIGIN)).toBe(true);
 });
 
-test("Dia's own start-page shell is closable only when the browser says it is Dia", () => {
+test("a start-page shell is its own evidence, whichever browser field is passed", () => {
   const diaStart = "chrome://start-page/7FA3C0C5-2023-4E0F";
-  expect(isClosableOrphan(diaStart, OUR_ORIGIN, "dia")).toBe(true);      // the 34-window pile
-  expect(isClosableOrphan(diaStart, OUR_ORIGIN, "chromium")).toBe(false); // never in Chrome
-  expect(isClosableOrphan(diaStart, OUR_ORIGIN, undefined)).toBe(false);
-  // Even in Dia, a plain about:blank is not evidence of anything.
-  expect(isClosableOrphan("about:blank", OUR_ORIGIN, "dia")).toBe(false);
+  // This is the case that used to answer false and left the 25 windows behind: the user-agent
+  // test was measured dead on this build (Dia reports a stock Chrome UA), so the URL has to be
+  // the evidence. `browser` stays in the signature and cannot switch the rule off.
+  for (const browser of [undefined, "", "chromium", "dia"]) {
+    expect(isClosableOrphan(diaStart, OUR_ORIGIN, browser)).toBe(true);
+    expect(tidyDecision({ focused: false, tabCount: 1, url: diaStart }, OUR_ORIGIN, browser))
+      .toBe(true);
+  }
+});
+
+test("the window in front, and a window with two tabs, are left alone", () => {
+  const diaStart = "chrome://start-page/7FA3C0C5-2023-4E0F";
+  expect(tidyDecision({ focused: true, tabCount: 1, url: diaStart }, OUR_ORIGIN, "chromium"))
+    .toBe(false);
+  expect(tidyDecision({ focused: false, tabCount: 2, url: diaStart }, OUR_ORIGIN, "chromium"))
+    .toBe(false);
+  expect(tidyDecision({ focused: false, tabCount: 0, url: diaStart }, OUR_ORIGIN, "chromium"))
+    .toBe(false);
+});
+
+test("a New Tab or about:blank is never closable, whichever browser field is passed", () => {
+  for (const url of ["chrome://newtab/", "chrome://new-tab-page/", "chrome://startpage",
+                     "about:blank", "about:blank#dia", "edge://newtab/"]) {
+    for (const browser of [undefined, "chromium", "dia"]) {
+      expect(isClosableOrphan(url, OUR_ORIGIN, browser)).toBe(false);
+      expect(tidyDecision({ focused: false, tabCount: 1, url }, OUR_ORIGIN, browser)).toBe(false);
+    }
+  }
+});
+
+test("our own shell.html is closable in any browser, as it was", () => {
+  for (const browser of [undefined, "chromium", "dia"]) {
+    expect(tidyDecision({ focused: false, tabCount: 1, url: OURS }, OUR_ORIGIN, browser)).toBe(true);
+  }
 });
 
 test("another extension's id that merely starts with ours is not ours", () => {
@@ -85,10 +114,13 @@ test("the multi-tab safety line is a decision a table can bite", () => {
   expect(tidyDecision({ ...ok, focused: true }, OUR_ORIGIN)).toBe(false);
   expect(tidyDecision({ ...ok, url: "https://chatgpt.com/c/1" }, OUR_ORIGIN)).toBe(false);
   expect(tidyDecision({ ...ok, url: "about:blank" }, OUR_ORIGIN)).toBe(false);
-  // The Dia half applies only in Dia, same as the predicate it wraps.
+  // The start-page half is the URL's evidence, not the browser field's: measured 3 Dec 2026,
+  // Dia reports a stock Chrome UA, so a `browser === 'dia'` gate can never fire there
+  // (dia-agent/research/2026-12-03/dia-detection.md).
   const diaStart = "chrome://start-page/7FA3C0C5-2023-4E0F";
   expect(tidyDecision({ ...ok, url: diaStart }, OUR_ORIGIN, "dia")).toBe(true);
-  expect(tidyDecision({ ...ok, url: diaStart }, OUR_ORIGIN, "chromium")).toBe(false);
+  expect(tidyDecision({ ...ok, url: diaStart }, OUR_ORIGIN, "chromium")).toBe(true);
+  expect(tidyDecision({ ...ok, url: diaStart }, OUR_ORIGIN)).toBe(true);
 });
 
 test("the sweep is wired to the predicate, not to a copy of the old regex", () => {
@@ -101,7 +133,8 @@ test("the sweep is wired to the predicate, not to a copy of the old regex", () =
   // A stored tab id that no longer exists is dropped before it is trusted.
   expect(src).toContain("const live = new Set((await chrome.tabs.query({})).map((t) => t.id));");
   expect(src).toContain("if (!live.has(id)) ownedTabs.delete(id);");
-  // The Dia-only clause is fed the browser it detected, not a default.
+  // The decision is fed the browser it detected. That field is diagnostics only now: the
+  // start-page half is read from the URL (page-kind.js), never gated on it.
   expect(src).toContain("isClosableOrphan(u, OUR_ORIGIN, browser)");
   expect(src).toContain("navigator.userAgent || '') ? 'dia' : 'chromium'");
   // Windows are born with our shell page, not about:blank, so a crash leaves evidence.
