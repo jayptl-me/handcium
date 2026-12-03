@@ -613,7 +613,7 @@ async function run(cmd) {
       // `browser` is diagnostics only. It used to be described as how a Dia-only rule stays
       // Dia-only; measured 3 Dec 2026, Dia reports a stock Chrome UA (UA-CH brand `Chromium`),
       // so `browser` can never be 'dia' there and no guard may depend on it. The evidence for
-      // a start-page shell is the URL (page-kind.js; dia-agent/research/2026-12-03/dia-detection.md).
+      // a start-page shell is the URL (page-kind.js; measured 3 Dec 2026).
       return { build: BUILD, attachedTabId, attached: [...attached.keys()],
                browser: /\bDia\//i.test(navigator.userAgent || '') ? 'dia' : 'chromium',
                network: net.size, console: consoleLog.length };
@@ -748,7 +748,7 @@ async function run(cmd) {
       // fork's own URL and one plain Chrome cannot display. about:blank and a New Tab are
       // reported and left alone: in any browser those can be a window a person just opened.
       // The URL is the evidence; `browser` below is reported for diagnostics only, because Dia
-      // reports a stock Chrome UA (page-kind.js; dia-agent/research/2026-12-03/dia-detection.md).
+      // reports a stock Chrome UA (page-kind.js; measured 3 Dec 2026).
       const browser = /\bDia\//i.test(navigator.userAgent || '') ? 'dia' : 'chromium';
       const orphans = [];
       for (const w of await chrome.windows.getAll({ populate: true })) {

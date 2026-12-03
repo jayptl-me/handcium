@@ -66,7 +66,7 @@ for rel in (".bridge-token", os.path.join("extension", "bridge-token.txt")):
 if len(set(values.values())) > 1:
     failures.append("the two copies disagree")
 
-archive = os.path.join(home, ".local", "state", "retired", "dia-agent-20261128")
+archive = os.path.join(home, ".local", "state", "dia-mcp", "retired-tokens")
 kept = [n for n in os.listdir(archive)] if os.path.isdir(archive) else []
 if not kept:
     failures.append("the old value was not archived")

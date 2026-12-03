@@ -116,7 +116,7 @@ test("the multi-tab safety line is a decision a table can bite", () => {
   expect(tidyDecision({ ...ok, url: "about:blank" }, OUR_ORIGIN)).toBe(false);
   // The start-page half is the URL's evidence, not the browser field's: measured 3 Dec 2026,
   // Dia reports a stock Chrome UA, so a `browser === 'dia'` gate can never fire there
-  // (dia-agent/research/2026-12-03/dia-detection.md).
+  // (measured 3 Dec 2026; see the note in page-kind.js).
   const diaStart = "chrome://start-page/7FA3C0C5-2023-4E0F";
   expect(tidyDecision({ ...ok, url: diaStart }, OUR_ORIGIN, "dia")).toBe(true);
   expect(tidyDecision({ ...ok, url: diaStart }, OUR_ORIGIN, "chromium")).toBe(true);

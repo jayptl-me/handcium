@@ -14,7 +14,7 @@ const WEB = /^(https?|file|ftp):/i;
 // cannot render it, its New Tab being `chrome://newtab/` or `chrome://new-tab-page/`. Arc
 // parks the same URL, which is why `isClosableOrphan`'s comment calls this "a Chromium fork
 // that parks its start page here" and not "Dia uniquely".
-// Source: dia-agent/research/2026-12-03/dia-detection.md.
+// Measured 3 Dec 2026: Dia reports a stock Chrome UA, so only the URL can be evidence.
 const DIA_START = /^chrome:\/\/start-page\//i;
 const BLANK = [
   /^about:blank(?:[?#].*)?$/i,
@@ -65,7 +65,7 @@ export function isEmptyShell(url, ourOrigin) {
  * parks when its last tab closes (the 25-window pile Jay found, 3 Dec 2026).
  *
  * THE URL IS THE EVIDENCE. The user-agent test that used to gate the second half was measured
- * dead on this build (`dia-agent/research/2026-12-03/dia-detection.md`): Dia reports a stock
+ * dead on this build (measured 3 Dec 2026): Dia reports a stock
  * Chrome UA - `Chrome/158.0.0.0`, UA-CH brand `Chromium`, vendor `Google Inc.` - so
  * `browser === 'dia'` could never be true inside Dia, and that half of the rule never fired.
  * `chrome://start-page/` is not a Chromium URL at all (see `DIA_START` above), so a stranger's

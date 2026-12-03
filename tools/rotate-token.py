@@ -26,7 +26,9 @@ TARGETS = (
     os.path.join(ROOT, ".bridge-token"),
     os.path.join(ROOT, "extension", "bridge-token.txt"),
 )
-ARCHIVE = os.path.expanduser("~/.local/state/retired/dia-agent-20261128")
+# Where the previous pair is kept after a rotation. Generic on purpose: a stranger's machine gets
+# the same folder, and the stamp inside each filename is what dates the copy.
+ARCHIVE = os.path.expanduser("~/.local/state/dia-mcp/retired-tokens")
 
 
 def write_secret(path: str, value: str) -> None:

@@ -165,7 +165,7 @@ def _wake_dia() -> bool:
 # Everything else is a command *about one tab* and must name it. Without the name the
 # extension used whichever tab it had touched last, and Dia runs more than one service
 # worker, so two MCP servers driving two tabs at once read each other's page — measured
-# by dia-agent/probe_mcp_parallel.py on 3 Dec 2026 (A asked page 13 and got B's tab).
+# on 3 Dec 2026 with two servers at once (A asked page 13 and got B's tab).
 _TAB_AGNOSTIC = {
     "status", "list_tabs", "claim", "release", "attach", "detach", "new_window",
     "list_windows", "close_window", "ensure_window", "tidy_windows", "create_tab",

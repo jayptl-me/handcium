@@ -12,7 +12,7 @@ its own tab.
 | The bridge | `tools/bridge.py serve`, launch agent `me.jayptl.dia-bridge` (the label your install used will differ), `127.0.0.1:9777`, token in `.bridge-token` | macOS, at login, and it stays up |
 | The extension | `extension/` loaded unpacked in **the Dia you are already signed into** | you, once |
 | A server per agent | `mcp_server.py` over stdio | the agent's harness, when the session opens |
-| The chat harness | `dia-agent/` (its own `mcp.py`, `turn.py`) | the probes, and the web-brain loop |
+| The chat harness | a separate, private repo with its own `mcp.py`, `turn.py` | the probes, and the web-brain loop |
 
 The bridge is shared and the extension is shared. **Only the server is per session**, which is why
 ten sessions can be open and none of them can take another's tab.
@@ -59,7 +59,12 @@ by that worker's last attachment. That was a real cross-session read on 3 Dec 20
 
 ## Way 3 — the chat harness in this org
 
-`dia-agent/turn.py`: `Conversation.open()` gets the one agent window and claims a tab,
+This repo drives a tab and stops there. Turning that into a conversation with a web chat — one window,
+claiming a tab, typing, waiting for the page's own witness, cleaning up — lives in a separate private
+repo, which is also where the guards and research notes cited below live; they are named here because
+this repo's rules came from them, not because they ship here.
+
+`turn.py` there: `Conversation.open()` gets the one agent window and claims a tab,
 `turn.send(...)` types and waits for the page's own witness, `close()` deletes the tab and tidies
 the window. Sites live in `sites.py`.
 
@@ -78,7 +83,7 @@ only where the block goes — and whether the shape has been written down for th
 | **Zed** | `~/.config/zed/settings.json` → `context_servers` | `{"command":{"path":…,"args":[…]}}` | not registered |
 | **Muse** | `~/.config/muse/settings.json` → `mcpServers` | entries carry a `mode`; the stdio mode's keys must be read from Muse's own docs before writing | only `arms` (remote) |
 | **Vibe** | `~/.vibe/config.toml` → `[[mcp_servers]]` | table array: `name`, `transport`, then command/args for stdio | only a remote `arms` |
-| **Hermes** | `hermes mcp add dia --connect-timeout 60 --command <python> --args <server>` (writes `~/.hermes/config.yaml`) | its own CLI; it connects, lists the tools and asks which to enable | **registered 3 Dec** — connected and found **35/35 tools**; a running session needs `/reload-mcp` or a new session |
+| **Hermes** | `hermes mcp add dia --connect-timeout 60 --command <python> --args <server>` (writes its own config file) | its own CLI; it connects, lists the tools and asks which to enable | **registered 3 Dec** — connected and found **35/35 tools**; a running session needs `/reload-mcp` or a new session |
 | **Sixth** | `~/.config/sixth/mcp_config.json` → `mcpServers` | `command`/`args` | only `pixellab` |
 | **Devin** | `~/.config/devin/mcp_config.json` | remote-oriented (`arms`, `yarda`) — whether a local command runs from Devin's side is unproved | no `dia` |
 | **Goose** | `~/.config/goose` — no config file yet | extensions | nothing |
@@ -125,9 +130,9 @@ Still the rule for anything the registrar does not know: **copy the block from t
 - `AGENTS.md` in this folder (read automatically by agents that work in the repo) — traps and rules.
 - `README.md` — what it is and how to install it.
 - **This file** — the wiring: which piece runs where, and the one config line that connects a harness.
-- `dia-agent/AGENTS.md` — the browser-side rules (window, tab, residues) and the guards to run.
+- The private repo's `AGENTS.md` — the browser-side rules (window, tab, residues) and the guards to run.
 - The guards themselves, which are the real documentation because they fail when a rule is broken:
-  `dia-agent/probe_mcp_parallel.py` (two sessions, two tabs), `probe_windows.py`, `probe_window_cap.py`.
+  three probes there: two sessions on two tabs, a window loop, and the sweep's cap.
 
 ## What was written on 3 Dec 2026 (the exact entries)
 

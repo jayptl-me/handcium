@@ -130,7 +130,7 @@ class WhatShips(unittest.TestCase):
     def test_a_known_bad_line_would_be_caught(self):
         """The negative control: the needles do bite, on text built here rather than on disk."""
         machine = "measured on " + "mini" + "-arm last night"
-        home = "python in /Users/" + "jay/.hermes/venv"
+        home = "python in /Users/" + "sam/.venv/bin/python"
         product = "a lane on " + "nudgi" + "fi"
         self.assertTrue(NEEDLES[0][1].search(machine))
         self.assertTrue(NEEDLES[1][1].search(home))

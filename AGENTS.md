@@ -12,8 +12,8 @@ test. The user should end up with an agent that can read and drive their own Dia
   restart is never required and destroys the user's session.
 - Do not read, copy, or upload the user's browsing data. Only touch pages the user asks
   about.
-- Ask before editing any agent config file (`~/.hermes/config.yaml`, Claude Desktop config,
-  and similar). Show the exact block first.
+- Ask before editing the agent's own config (Hermes, Claude Desktop, and similar). Show the exact
+  block first and let the user paste it.
 - One step needs the user's hands: loading the unpacked extension in Dia. Never pretend it
   is done; ask them to do it and wait.
 - Point the extension at the folder in place. Unpacked extensions store absolute paths, so a
@@ -23,8 +23,8 @@ test. The user should end up with an agent that can read and drive their own Dia
   window; `ensure_window` is the command that reuses the one window. On 3 Dec 2026 a probe
   that opened a window per chat left **34 empty Dia windows** on a test machine, because Dia puts
   a start page in a window whose last tab closes rather than closing it. `close_tab` now
-  takes its window with it and `Conversation.close()` calls `tidy_windows`. Read
-  `dia-agent/AGENTS.md` before writing anything that opens tabs.
+  takes its window with it and `Conversation.close()` calls `tidy_windows`. Read the window rules
+  in this file and in `REACH.md` before writing anything that opens tabs.
 
 ## Preflight
 
@@ -201,8 +201,7 @@ Five traps, all measured:
 - **Every command names its own tab.** Dia runs more than one service worker for this
   extension, and the bridge gives each command to whichever worker polled first, so a command
   with no tab id is driven by that worker's last attachment — not by your page. Measured 3 Dec
-  2026 (`dia-agent/probe_mcp_parallel.py`): two MCP servers, lane A asked page 13 and read lane
-  B's page. `mcp_server.py` now adds the tab itself (`_tabbed()`, mirroring this extension's
+  2026 with two MCP servers running at once: lane A asked page 13 and read lane B's page. `mcp_server.py` now adds the tab itself (`_tabbed()`, mirroring this extension's
   `TAB_AGNOSTIC`); anything speaking to the bridge directly must do the same. The habit is:
   open your own tab with `new_page`, never assume "page 1" is yours.
 - **"Another debugger is already attached" is us, not another extension.** `chrome.debugger`
@@ -215,7 +214,7 @@ Five traps, all measured:
   `force:true`; use `ensure_window` + `claim` instead. `tidy_windows` clears our empty
   windows; `close_window` refuses any window holding a tab of yours. 34 empty windows on 3 Dec
   2026 are why this is enforced in the tool and not only written down. Guards:
-  `dia-agent/probe_windows.py`, `dia-agent/probe_window_cap.py`. Ownership lives in
+  by two probes that are not shipped here. Ownership lives in
   `chrome.storage.local` (session storage forgot its own window across a reload, measured
   3 Dec 2026). A new window is born on `extension/shell.html`, not `about:blank`, so a shell
   left by a crash is provably ours. `tidy_windows {orphans:true}` closes such a window only
@@ -224,8 +223,9 @@ Five traps, all measured:
   is not a Chromium URL at all (`chrome/common/webui_url_constants.h` has `newtab` and
   `new-tab-page`, no `start-page`), so plain Chrome cannot display it and web content cannot
   forge a `chrome://` one; Dia also reports a stock Chrome user agent, so a
-  "user agent says Dia" test never fires there (measured 3 Dec 2026,
-  `dia-agent/research/2026-12-03/dia-detection.md`; `status`'s `browser` field is diagnostics
+  "user agent says Dia" test never fires there (measured 3 Dec 2026; the note is not shipped
+  here, and the measurement is repeatable in one line: `navigator.userAgent` inside Dia says
+  `Chrome/...`); `status`'s `browser` field is diagnostics
   only and no guard may depend on it). The residual is honest: Arc and some other Chromium
   forks park the same URL, so the rule means "a fork that parks its start page here", not "Dia
   uniquely" — still safe for the reason above, and still capped at an empty window. A newly
@@ -377,7 +377,7 @@ then a deterministic scorer, then a model, then honest failure. Roughly four in 
 never reach a model, which is what keeps the speed work intact.
 
 ```python
-run("fill the email box with jay@example.com", action="fill", value="jay@example.com")
+run("fill the email box with you@example.com", action="fill", value="you@example.com")
 observe(None, {"title": "h1", "price": {"selector": "[data-price]", "attr": "data-price"}})
 ```
 
