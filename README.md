@@ -32,7 +32,7 @@ before its first call.
 
 ## Setup
 
-Four steps, about two minutes. Steps 1 and 3 are commands; step 2 and step 4 need your hands.
+Five steps, about two minutes. Steps 1-4 are commands; step 5 needs your hands.
 
 ### 1. Get the code and its own Python
 
@@ -48,7 +48,21 @@ Use `.venv/bin/python` for every command below. A bare `python3 -m pip install f
 in a *different* interpreter than the one your harness configs will name, and on Homebrew Python it
 is refused outright — so the venv is not a preference, it is the path that works.
 
-### 2. Start the bridge
+### 2. Create the bridge token — once
+
+The bridge and the extension share one local secret, and **neither file is in the repo**:
+
+```bash
+.venv/bin/python tools/rotate-token.py --apply
+```
+
+It writes `.bridge-token` (what the bridge reads) and `extension/bridge-token.txt` (what the
+extension reads), both `0600`, and prints neither value. Do this **before** you load the extension in
+step 5 — the extension reads that file from its own package at load time, so a token made afterwards
+needs a reload. Without it the bridge refuses to start (`bridge.py:_load_token` fails closed) and every
+call answers `403`.
+
+### 3. Start the bridge
 
 ```bash
 .venv/bin/python tools/bridge.py serve
@@ -57,7 +71,7 @@ is refused outright — so the venv is not a preference, it is the path that wor
 Leave it running. This is the local channel between the extension and your agent. If you skip
 it, the MCP server starts it for you on first use.
 
-### 3. Register the MCP server in your harness
+### 4. Register the MCP server in your harness
 
 ```bash
 .venv/bin/python tools/register.py --doctor     # interpreter, bridge, extension, harnesses
@@ -69,23 +83,30 @@ It backs the file up first, refuses to write anything that does not still parse,
 interpreter that cannot `import fastmcp`. Hermes is registered by its own CLI:
 `hermes mcp add dia --command <this .venv python> --args <this repo>/mcp_server.py`.
 
-### 4. Add the extension to Dia
+### 5. Add the extension to Dia
 
 1. Open Dia and go to `chrome://extensions`
 2. Turn on **Developer mode** in the top right corner
 3. Click **Load unpacked**
 4. Choose the `extension` folder inside this repo
 
-One time step. Dia keeps it after a restart.
+One time step. Dia keeps it after a restart. If you made the token *after* loading it, press
+**Reload** on the extension card.
 
-### 3. Connect your agent
+### If your client is not one of the five
 
-Hermes:
+`tools/register.py --list` prints every client it knows and the file it needs. If yours is missing,
+add this block by hand and replace both paths with this checkout's absolute paths:
+
+```json
+{ "mcpServers": { "dia": { "command": "/abs/path/.venv/bin/python",
+                           "args": ["/abs/path/mcp_server.py"] } } }
+```
+
+Hermes takes one command instead, and its own CLI asks which tools to expose:
 
 ```bash
-hermes mcp add dia-mcp \
-  --command "$(which python3)" \
-  --args "$(pwd)/mcp_server.py"
+hermes mcp add dia --connect-timeout 60 --command "$(pwd)/.venv/bin/python" --args "$(pwd)/mcp_server.py"
 ```
 
 Then run `/reload-mcp` in a session, or start a new one.

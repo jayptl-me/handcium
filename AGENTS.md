@@ -50,6 +50,16 @@ The bridge uses only the standard library; only `mcp_server.py` needs FastMCP. U
 `.venv/bin/python` everywhere below — a bare `python3 -m pip install fastmcp` lands in a different
 interpreter than the harness configs name, and Homebrew Python refuses it.
 
+## Step 0b: create the bridge token (once, before the extension is loaded)
+
+```bash
+.venv/bin/python tools/rotate-token.py --apply    # writes both files, 0600, prints no value
+```
+
+Neither `.bridge-token` nor `extension/bridge-token.txt` is in the repo, and the bridge **fails
+closed** without the first (`bridge.py:_load_token`). Make the token before loading the extension in
+step 2; a token made after needs a **Reload** on the extension card.
+
 ## Step 1: start the bridge
 
 ```bash
