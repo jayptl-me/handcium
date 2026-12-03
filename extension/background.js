@@ -596,7 +596,10 @@ async function run(cmd) {
   else if (lastTabId != null) attachedTabId = lastTabId;
   switch (cmd.type) {
     case 'status':
+      // `browser` is how a Dia-only rule stays Dia-only: Dia's UA carries its name, plain
+      // Chrome's does not (page-kind.js, 3 Dec 2026).
       return { build: BUILD, attachedTabId, attached: [...attached.keys()],
+               browser: /\bDia\//i.test(navigator.userAgent || '') ? 'dia' : 'chromium',
                network: net.size, console: consoleLog.length };
 
     case 'list_tabs': {
@@ -724,6 +727,7 @@ async function run(cmd) {
       // when it is the window in front, and only when the tab is a page THIS extension serves
       // (`shell.html`). about:blank, a New Tab and Dia's start page are reported and left alone:
       // in any browser those can be a window a person just opened (page-kind.js, 3 Dec 2026).
+      const browser = /\bDia\//i.test(navigator.userAgent || '') ? 'dia' : 'chromium';
       const orphans = [];
       for (const w of await chrome.windows.getAll({ populate: true })) {
         if (ownedWindows.has(w.id)) continue;
@@ -732,7 +736,7 @@ async function run(cmd) {
         const u = tabs[0].url || '';
         if (isWebPage(u)) continue;
         orphans.push({ windowId: w.id, tabId: tabs[0].id, url: u, focused: !!w.focused,
-                       kind: pageKind(u, OUR_ORIGIN), closable: isClosableOrphan(u, OUR_ORIGIN) });
+                       kind: pageKind(u, OUR_ORIGIN), closable: isClosableOrphan(u, OUR_ORIGIN, browser) });
       }
       if (cmd.orphans === true) {
         for (const o of orphans) {

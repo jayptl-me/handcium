@@ -219,9 +219,13 @@ Five traps, all measured:
   `chrome.storage.local` (session storage forgot its own window across a reload, measured
   3 Dec 2026). A new window is born on `extension/shell.html`, not `about:blank`, so a shell
   left by a crash is provably ours. `tidy_windows {orphans:true}` closes such a window only
-  when its tab is a page **this extension serves**; a New Tab, `about:blank` or Dia's start
-  page is reported and left alone, because in any other Chromium one of those is a window a
-  person just opened (`extension/page-kind.js`, 3 Dec 2026).
+  when its tab is a page **this extension serves**, or — **only when the user agent says the
+  browser is Dia** — one of Dia's own `chrome://start-page/<guid>` shells (the 34-window pile).
+  A New Tab or `about:blank` is reported and left alone, because in any other Chromium one of
+  those is a window a person just opened (`extension/page-kind.js`, 3 Dec 2026).
+  **Never send `reload_extension` while a command is inflight** (an eval on a frozen tab is the
+  usual one): the reload can land mid-command and the worker comes back silent. Check
+  `/health` shows `inflight: 0` and a poll in the last few seconds first.
 - **A freshly created tab has no URL yet.** `chrome.tabs.create` resolves before the
   navigation commits, so attaching immediately failed with "cannot attach to unknown"; `attach`
   now waits up to 3 s for the URL to appear.

@@ -8,6 +8,10 @@
 // when the page in it is provably served by this extension.
 
 const WEB = /^(https?|file|ftp):/i;
+// Dia parks its own start page in a window whose last tab closed. The URL shape is Dia's own
+// (`chrome://start-page/<guid>`); plain Chrome's New Tab is `chrome://newtab`, a different
+// string, and this rule is only consulted when the browser's own user agent says Dia anyway.
+const DIA_START = /^chrome:\/\/start-page\//i;
 const BLANK = [
   /^about:blank(?:[?#].*)?$/i,
   /^(?:chrome|edge|brave|opera|vivaldi):\/\/(?:newtab|startpage)/i,
@@ -44,9 +48,11 @@ export function isEmptyShell(url, ourOrigin) {
 
 /**
  * A window nobody remembers may be closed ONLY on positive evidence: its single tab shows a
- * page this extension serves. about:blank, a New Tab and Dia's start page are all reported
- * and never closed - each of them can be a window a person just opened.
+ * page this extension serves, or - when the user agent says the browser is Dia - Dia's own
+ * start page, which is the shell a window parks when its last tab closes (the 34-window pile
+ * Jay found). In any other Chromium the answer is false, so a New Tab window is never closed.
  */
-export function isClosableOrphan(url, ourOrigin) {
-  return pageKind(url, ourOrigin) === 'ours';
+export function isClosableOrphan(url, ourOrigin, browser) {
+  if (pageKind(url, ourOrigin) === 'ours') return true;
+  return browser === 'dia' && DIA_START.test(url || '');
 }

@@ -39,13 +39,20 @@ test("a New Tab or about:blank is reported, never closed - a person may have jus
   }
 });
 
-test("Dia's own start page is not ours: it can be a leftover of ours OR a window Jay opened", () => {
-  // The old rule closed this. It is still "empty" inside a window we remember making, but a
-  // window we do NOT remember is only reported.
-  const diaStart = "chrome-extension://dia-own-extension-id/claude";
-  expect(pageKind(diaStart, OUR_ORIGIN)).toBe("other");
-  expect(isClosableOrphan(diaStart, OUR_ORIGIN)).toBe(false);
-  expect(isEmptyShell(diaStart, OUR_ORIGIN)).toBe(true);
+test("an extension page that is not ours is not closable by the sweep", () => {
+  const other = "chrome-extension://dia-own-extension-id/claude";
+  expect(pageKind(other, OUR_ORIGIN)).toBe("other");
+  expect(isClosableOrphan(other, OUR_ORIGIN, "dia")).toBe(false);
+  expect(isEmptyShell(other, OUR_ORIGIN)).toBe(true);
+});
+
+test("Dia's own start-page shell is closable only when the browser says it is Dia", () => {
+  const diaStart = "chrome://start-page/7FA3C0C5-2023-4E0F";
+  expect(isClosableOrphan(diaStart, OUR_ORIGIN, "dia")).toBe(true);      // the 34-window pile
+  expect(isClosableOrphan(diaStart, OUR_ORIGIN, "chromium")).toBe(false); // never in Chrome
+  expect(isClosableOrphan(diaStart, OUR_ORIGIN, undefined)).toBe(false);
+  // Even in Dia, a plain about:blank is not evidence of anything.
+  expect(isClosableOrphan("about:blank", OUR_ORIGIN, "dia")).toBe(false);
 });
 
 test("another extension's id that merely starts with ours is not ours", () => {
@@ -72,6 +79,9 @@ test("the sweep is wired to the predicate, not to a copy of the old regex", () =
   expect(src).toContain("from './page-kind.js'");
   // The orphan close must require the predicate's answer.
   expect(src).toMatch(/if \(o\.focused \|\| !o\.closable\) continue;/);
+  // The Dia-only clause is fed the browser it detected, not a default.
+  expect(src).toContain("isClosableOrphan(u, OUR_ORIGIN, browser)");
+  expect(src).toContain("navigator.userAgent || '') ? 'dia' : 'chromium'");
   // Windows are born with our shell page, not about:blank, so a crash leaves evidence.
   expect(src).toContain("const SHELL_URL = chrome.runtime.getURL('shell.html');");
   expect(src.match(/url: cmd\.url \|\| SHELL_URL,/g)?.length).toBe(3);
