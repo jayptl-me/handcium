@@ -506,6 +506,8 @@ Instagram instead.
 
 | Symptom | Cause | Fix |
 |---|---|---|
+| `the bridge refused the token - it and the extension disagree about the one they hold. Write both sides with: python3 tools/rotate-token.py --apply, then Reload the extension in chrome://extensions; a bridge started before the token changed needs a restart` | you and the extension hold different tokens | `.venv/bin/python tools/rotate-token.py --apply`, then **Reload** the extension card; a bridge started before the token changed needs a restart |
+| `nothing is listening on 127.0.0.1:9777 - start the bridge with: .venv/bin/python tools/bridge.py serve` | the bridge is not running | `.venv/bin/python tools/bridge.py serve` |
 | `timeout waiting for extension` | extension not loaded, or repo moved after loading | reload the extension from the current path |
 | `Another debugger is already attached` | DevTools open on that tab | close DevTools or attach elsewhere |
 | `not attached to a tab` | worker slept, or tab closed | `dia_attach` again |

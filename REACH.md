@@ -9,8 +9,8 @@ its own tab.
 
 | piece | where | who starts it |
 |---|---|---|
-| The bridge | `tools/bridge.py serve`, launch agent `me.jayptl.dia-bridge` (the author's; your label will differ), `127.0.0.1:9777`, token in `.bridge-token` | macOS, at login, and it stays up |
-| The extension | `extension/` loaded unpacked in **the Dia Jay is already signed into** | Jay, once |
+| The bridge | `tools/bridge.py serve`, launch agent `me.jayptl.dia-bridge` (the label your install used will differ), `127.0.0.1:9777`, token in `.bridge-token` | macOS, at login, and it stays up |
+| The extension | `extension/` loaded unpacked in **the Dia you are already signed into** | you, once |
 | A server per agent | `mcp_server.py` over stdio | the agent's harness, when the session opens |
 | The chat harness | `dia-agent/` (its own `mcp.py`, `turn.py`) | the probes, and the web-brain loop |
 
@@ -40,7 +40,7 @@ One entry, absolute paths, no arguments, no environment:
 - **OpenCode / T3**: already registered in `~/.config/opencode/opencode.jsonc` under `mcp.servers.dia`,
   so every T3 session gets the `dia` tools with nothing to do.
 - **Codex**: `[mcp_servers.dia]` with the same `command`. **Claude**: the same block under
-  `mcpServers` in its own settings. Neither has it today; registering one is Jay's call, not an
+  `mcpServers` in its own settings. Neither has it today; registering one is your call, not an
   agent's.
 - A harness that only knows **one** server can still reach it: the same file, one server, many tabs.
 
@@ -111,10 +111,10 @@ Still the rule for anything the registrar does not know: **copy the block from t
 1. **Health first**: `curl -s http://127.0.0.1:9777/health` → `{"ok":true,...}`. `last_poll_seconds_ago`
    over ~30 means the extension's worker is parked; `status` wakes it.
 2. **One window per harness, reused** (`ensure_window` + `claim`). `new_window` refuses a second one
-   unless `force:true`. 34 empty windows on Jay's Mac came from one window per chat.
+   unless `force:true`. 34 empty windows on your own machine came from one window per chat.
 3. **`Another debugger is already attached` is us**, not a foreign extension: the debugger attaches
    per tab for the whole extension while the attachment map is per worker. `attach()` adopts it.
-4. **Chats you create, you delete** — a chat left behind is residue on Jay's own account.
+4. **Chats you create, you delete** — a chat left behind is residue on your own account.
 5. **A click is not a send.** Report ok only on a page witness (composer cleared, URL moved, stop
    control up).
 6. **The Mac does not compute.** The bridge is a local socket; probes that render, build or grade go
