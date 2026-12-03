@@ -3,9 +3,13 @@ name = "dia-mcp"
 version = "0.1.0"
 description = "Drive a live browser tab from an agent: a local bridge, a Chromium extension and an MCP server."
 requires-python = ">=3.11"
-dependencies = ["fastmcp>=4.1"]
+dependencies = ["fastmcp>=4.1,<5"]
 readme = "README.md"
 license = {text = "MIT"}
+
+# One command after `pip install .`: the same run as `python mcp_server.py`, named like a tool.
+[project.scripts]
+dia-mcp = "mcp_server:main"
 
 # The public name still waits on the owner; the licence does not - the repo ships an MIT LICENSE.
 [build-system]

@@ -1216,7 +1216,14 @@ def dia_cdp(method: str, params: dict[str, Any] | None = None) -> dict[str, Any]
     return _cdp(method, params or {})
 
 
-if __name__ == "__main__":
-    # No banner: FastMCP prints it to stdout, which pollutes JSON-RPC for CLI clients
-    # such as `mcp-inspector --cli ... | jq`.
+def main() -> None:
+    """The one way in, whether by `python mcp_server.py` or the `dia-mcp` script pip installs.
+
+    No banner: FastMCP prints it to stdout, which pollutes JSON-RPC for CLI clients such as
+    `mcp-inspector --cli ... | jq`.
+    """
     mcp.run(show_banner=False)
+
+
+if __name__ == "__main__":
+    main()
