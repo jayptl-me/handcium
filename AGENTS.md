@@ -208,8 +208,8 @@ Five traps, all measured:
 - **"Another debugger is already attached" is us, not another extension.** `chrome.debugger`
   attaches per tab for the whole extension; the `attached` map is per worker. The second worker
   to touch a tab gets that message, and until 3 Dec 2026 `attach()` threw it as the
-  other-extension refusal, so a live lane gave up on a tab it could have driven (NudgiFi,
-  2 Dec 08:01Z). It now adopts that case and drives.
+  other-extension refusal, so a live lane on another site gave up on a tab it could have
+  driven (2 Dec 08:01Z). It now adopts that case and drives.
 - **Windows are owned, and there is one.** A window we create is remembered in session storage
   (`ownedWindows`) and closed with its last tab. `new_window` refuses a second one unless
   `force:true`; use `ensure_window` + `claim` instead. `tidy_windows` clears our empty

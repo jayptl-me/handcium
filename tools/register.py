@@ -95,9 +95,9 @@ def _block_zed() -> dict:
 
 
 # The path Claude Code actually reads. 2.1.335 reads `mcpServers.dia` in the user-scope config
-# (~/.claude.json), so a `"dia"` at the root's own level is invisible to it: measured on mini-arm,
-# 3 Dec 2026, "No MCP servers configured" with the root key sitting right there - and `--check`
-# said "dia present" because it found the key the writer had just made. Named here so the table
+# (~/.claude.json), so a `"dia"` at the root's own level is invisible to it: measured on a
+# Linux build box, 3 Dec 2026, "No MCP servers configured" with the root key sitting right there -
+# and `--check` said "dia present" because it found the key the writer had just made. Named here so the table
 # below reads as where each harness looks, not as another empty tuple.
 CLAUDE_USER_PARENT: tuple[str, ...] = ("mcpServers",)
 

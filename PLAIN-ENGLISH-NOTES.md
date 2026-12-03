@@ -14,7 +14,7 @@ raises `PlainEnglishError("no model configured: ...")` naming the variables, and
 turns that into rung "none" instead of crashing. The key is held privately, never in `repr`,
 never in an error message.
 
-Tests ran on the compute box (`instabox`, folder removed afterwards), not on the Mac:
+Tests ran on a Linux build box (folder removed afterwards), never on the machine being used:
 
 ```
 Ran 47 tests in 0.401s

@@ -180,7 +180,8 @@ class ClaudeWritesWhereClaudeReads(unittest.TestCase):
     """The defect: `tools/register.py` gave `claude` an empty parent chain, so it wrote `"dia"` at
     the root of ~/.claude.json. Claude Code 2.1.335 reads `mcpServers.dia` and reported "No MCP
     servers configured" while `--check` said "dia present" - it found the key it had just made
-    (measured on mini-arm, 3 Dec 2026, dia-agent/research/2026-12-03/harness-calls.md).
+    (measured on a Linux build box, 3 Dec 2026: three harnesses invoked a tool, one connected
+    without an account to call with).
     """
 
     def setUp(self) -> None:

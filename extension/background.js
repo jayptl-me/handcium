@@ -141,8 +141,8 @@ async function attach(tabId) {
     // Dia runs more than one service worker for this extension, and `chrome.debugger`
     // attaches per tab for the whole extension, not per worker. So the second worker to
     // touch this tab is told "Another debugger is already attached" — by US. That used to
-    // be thrown as "another extension's frame is in this tab", and a live lane (NudgiFi,
-    // 2 Dec 2026 08:01) gave up on a tab it could have driven. Adopt it instead: this
+    // be thrown as "another extension's frame is in this tab", and a live lane on another
+    // site (2 Dec 2026 08:01) gave up on a tab it could have driven. Adopt it instead: this
     // worker's own `attached` map still has to learn the tab, because the map is per worker.
     if (/Another debugger is already attached/i.test(m)) {
       attached.set(tabId, true);
