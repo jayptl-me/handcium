@@ -269,6 +269,11 @@ def cmd_doctor() -> int:
     for b in verify():
         print(f"    - {b}")
     print("bridge")
+    token = ROOT / ".bridge-token"
+    tok_state = "present" if token.is_file() else "MISSING"
+    print(f"  {tok_state}  token file .bridge-token")
+    if not token.is_file():
+        print(f"        create it first: {PY} {ROOT / 'tools/rotate-token.py'} --apply")
     try:
         import urllib.request
         with urllib.request.urlopen("http://127.0.0.1:9777/health", timeout=4) as r:
@@ -276,7 +281,8 @@ def cmd_doctor() -> int:
         print(f"  OK  listening, {health.get('polls', '?')} polls so far")
         ago = health.get("last_poll_seconds_ago")
         if health.get("pollers") == 0 or (isinstance(ago, (int, float)) and ago > 30):
-            print(f"  WAIT  the extension is not polling (last poll {ago}s ago).")
+            when = f"last poll {ago:.0f}s ago" if isinstance(ago, (int, float)) else "no poll since it started"
+            print(f"  WAIT  the extension is not polling ({when}).")
             print("        Dia must be open with the extension loaded; a parked worker wakes on use.")
         else:
             print("  OK  the extension is polling")
