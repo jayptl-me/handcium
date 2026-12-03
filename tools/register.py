@@ -145,7 +145,19 @@ def splice_json(text: str, parent: tuple[str, ...], key: str, block: dict) -> st
         return text[:idx] + f'\n  "{key}": {body},' + text[idx:]
     anchor = re.search(r'"%s"\s*:\s*\{' % re.escape(parent[-1]), text)
     if not anchor:
-        raise SystemExit(f'refusing: there is no "{parent[-1]}" object in the file to extend')
+        # The chain is not there yet. Create it at the root as one line, so nothing else in the file
+        # is touched - but only when the first key is absent, or we would write a duplicate key.
+        if re.search(r'"%s"\s*:' % re.escape(parent[0]), text):
+            chain = "".join(f'"{k}": {{ ' for k in parent) + " }" * len(parent)
+            raise SystemExit(
+                f'refusing: the file has a "{parent[0]}" entry but no "{parent[-1]}" inside it. '
+                f'Add this and run again:  {chain}')
+        node: dict = {key: block}
+        for k in reversed(parent):
+            node = {k: node}
+        idx = text.index("{") + 1
+        body = json.dumps(node, separators=(",", ":"))
+        return text[:idx] + f'\n  {body[1:-1]},' + text[idx:]
     body = json.dumps(block, separators=(",", ":"))
     return text[:anchor.end()] + f'\n    "{key}": {body},' + text[anchor.end():]
 
@@ -163,11 +175,19 @@ def splice_toml(text: str, key: str, block: dict, array: bool = False) -> str:
 
 def validate(fmt: str, text: str) -> None:
     if fmt == "json":
-        json.loads(text)
+        try:
+            json.loads(text)
+        except ValueError as exc:
+            raise SystemExit(f"refusing: the file would not parse after the edit ({exc}); "
+                             "nothing was written.") from None
     elif fmt == "jsonc":
         stripped = re.sub(r"(?m)^\s*//.*$", "", text)
         stripped = re.sub(r"/\*.*?\*/", "", stripped, flags=re.S)
-        json.loads(re.sub(r",(\s*[}\]])", r"\1", stripped))
+        try:
+            json.loads(re.sub(r",(\s*[}\]])", r"\1", stripped))
+        except ValueError as exc:
+            raise SystemExit(f"refusing: the file would not parse after the edit ({exc}); "
+                             "nothing was written.") from None
     elif fmt in ("toml", "toml-array"):
         try:
             import tomllib  # Python 3.11+
@@ -178,7 +198,11 @@ def validate(fmt: str, text: str) -> None:
                 raise SystemExit(
                     "refusing: this python has no TOML reader, so the result cannot be checked. "
                     "Run it with the project venv (.venv/bin/python, 3.11+).")
-        tomllib.loads(text)
+        try:
+            tomllib.loads(text)
+        except Exception as exc:  # noqa: BLE001 - any TOML error means: do not write
+            raise SystemExit(f"refusing: the file would not parse after the edit ({exc}); "
+                             "nothing was written.") from None
     else:
         raise SystemExit(f"refusing: cannot verify a {fmt} file")
 
@@ -224,13 +248,70 @@ def verify() -> list[str]:
     return problems
 
 
+_NOTED_NO_TOML = False
+
+
+def _note_no_toml() -> None:
+    """A 3.9 python can still read a TOML entry, but only as text. Say it once, never silently."""
+    global _NOTED_NO_TOML
+    if not _NOTED_NO_TOML:
+        _NOTED_NO_TOML = True
+        sys.stderr.write(
+            "note: this python has no TOML reader, so TOML harnesses are checked as text only. "
+            "For a full check run it with the project venv: .venv/bin/python tools/register.py --check\n")
+
+
+def _has_dia_json(obj: object) -> bool:
+    """Our entry, structurally: a `dia` mapping that carries a `command`."""
+    if not isinstance(obj, dict):
+        return False
+    dia = obj.get("dia")
+    if isinstance(dia, dict) and "command" in dia:
+        return True
+    for v in obj.values():                       # under mcp -> servers -> dia, etc.
+        if isinstance(v, dict) and _has_dia_json(v):
+            return True
+    return False
+
+
 def already(path: pathlib.Path) -> bool:
+    """True only when the dia entry is really there and the file still parses.
+
+    The first version of this searched for the text `"dia":` anywhere, so a config whose value was
+    `"dia": BROKEN` reported "already present" and setup.py walked away from a file it should have
+    refused. A guard that answers "done" for an unreadable file is worse than no guard.
+    """
     try:
         text = path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return False
-    return bool(re.search(r'"dia"\s*:', text)) or bool(re.search(r"\[mcp_servers\.dia\]", text)) \
-        or bool(re.search(r'name\s*=\s*"dia"', text))
+    try:
+        if text.lstrip().startswith("{"):
+            stripped = re.sub(r"(?m)^\s*//.*$", "", text)
+            stripped = re.sub(r"/\*.*?\*/", "", stripped, flags=re.S)
+            return _has_dia_json(json.loads(re.sub(r",(\s*[}\]])", r"\1", stripped)))
+        if re.search(r"(?m)^\[\[?mcp_servers", text):
+            try:
+                import tomllib  # Python 3.11+
+            except ModuleNotFoundError:
+                try:
+                    import tomli as tomllib  # type: ignore[no-redef]
+                except ModuleNotFoundError:
+                    # No TOML reader (a 3.9 python): read the block as text and say so once.
+                    _note_no_toml()
+                    block = re.search(r"(?ms)^\[\[?mcp_servers[.\]]*dia[^\n]*\n(.*?)(?=^\[|\Z)", text)
+                    return bool(block and re.search(r"(?m)^\s*command\s*=", block.group(1)))
+            data = tomllib.loads(text)
+            servers = data.get("mcp_servers", {})
+            if isinstance(servers, dict) and isinstance(servers.get("dia"), dict):
+                return "command" in servers["dia"]
+            if isinstance(servers, list):
+                return any(isinstance(s, dict) and s.get("name") == "dia" and "command" in s
+                           for s in servers)
+            return False
+    except Exception:  # noqa: BLE001  - a file that cannot be read is not "already done"
+        return False
+    return bool(re.search(r'"dia"\s*:', text)) or bool(re.search(r'name\s*=\s*"dia"', text))
 
 
 def cmd_list() -> int:
