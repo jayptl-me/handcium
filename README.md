@@ -25,33 +25,51 @@ before its first call.
 
 | | |
 |---|---|
-| System | macOS (Dia is macOS only) |
+| System | macOS or Windows (Dia ships for both) |
 | Browser | Dia 1.56 or newer, already open |
-| Python | 3.10 or newer, plus `fastmcp` |
-| Agent | any MCP client: Hermes, Claude Desktop, Cursor, VS Code, Codex |
+| Python | 3.11 or newer, plus `fastmcp` |
+| Agent | any MCP client: OpenCode/T3, Codex, Claude Code, Kilo, Antigravity, Hermes, Cursor, Zed, Vibe |
 
 ## Setup
 
-Three steps, about two minutes.
+Four steps, about two minutes. Steps 1 and 3 are commands; step 2 and step 4 need your hands.
 
-### 0. Install FastMCP
+### 1. Get the code and its own Python
 
 ```bash
-python3 -m pip install fastmcp
+git clone https://github.com/damnitjoshua/dia-mcp.git
+cd dia-mcp
+
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt    # Windows: .venv\Scripts\python -m pip install -r requirements.txt
 ```
 
-The bridge itself has no dependencies; only the MCP server needs FastMCP.
+Use `.venv/bin/python` for every command below. A bare `python3 -m pip install fastmcp` puts FastMCP
+in a *different* interpreter than the one your harness configs will name, and on Homebrew Python it
+is refused outright — so the venv is not a preference, it is the path that works.
 
-### 1. Start the bridge
+### 2. Start the bridge
 
 ```bash
-python3 tools/bridge.py serve
+.venv/bin/python tools/bridge.py serve
 ```
 
 Leave it running. This is the local channel between the extension and your agent. If you skip
 it, the MCP server starts it for you on first use.
 
-### 2. Add the extension to Dia
+### 3. Register the MCP server in your harness
+
+```bash
+.venv/bin/python tools/register.py --doctor     # interpreter, bridge, extension, harnesses
+.venv/bin/python tools/register.py --list       # every harness, its file, its shape
+.venv/bin/python tools/register.py --write opencode   # or codex, claude, kilo, antigravity
+```
+
+It backs the file up first, refuses to write anything that does not still parse, and refuses an
+interpreter that cannot `import fastmcp`. Hermes is registered by its own CLI:
+`hermes mcp add dia --command <this .venv python> --args <this repo>/mcp_server.py`.
+
+### 4. Add the extension to Dia
 
 1. Open Dia and go to `chrome://extensions`
 2. Turn on **Developer mode** in the top right corner
@@ -282,7 +300,10 @@ only while the bridge is running. Call `dia_detach`, or stop the bridge, when yo
 Yes. It is a plain stdio MCP server, so any client that speaks MCP can run it.
 
 **Windows or Linux?**
-No. Dia is macOS only.
+Windows yes — Dia shipped for Windows on 6 Oct 2026 (it is Chromium-based, so the extension and
+the bridge are unchanged; use `.venv\Scripts\python` for the commands above). Linux is not
+supported: there is no Dia for Linux, and the extension needs a Chromium browser with
+`chrome.debugger` allowed.
 
 **Why does a call time out on a tab I am not looking at?**
 Dia freezes background tabs, so timers and requests stall there. Every page tool focuses the

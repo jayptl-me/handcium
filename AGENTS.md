@@ -39,18 +39,21 @@ python3 -c "import fastmcp; print(fastmcp.__version__)"   # expect 4.x, else pip
 
 If Dia is missing, stop and tell the user. The extension cannot be loaded anywhere else.
 
-## Step 0: install FastMCP
+## Step 0: create the venv and install FastMCP into it
 
 ```bash
-python3 -m pip install fastmcp            # the server is built with FastMCP
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt   # the server is built with FastMCP
 ```
 
-The bridge uses only the standard library; only `mcp_server.py` needs FastMCP.
+The bridge uses only the standard library; only `mcp_server.py` needs FastMCP. Use
+`.venv/bin/python` everywhere below — a bare `python3 -m pip install fastmcp` lands in a different
+interpreter than the harness configs name, and Homebrew Python refuses it.
 
 ## Step 1: start the bridge
 
 ```bash
-python3 tools/bridge.py serve
+.venv/bin/python tools/bridge.py serve
 ```
 
 Run it in the background and keep it alive. Then verify:
