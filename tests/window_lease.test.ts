@@ -23,9 +23,14 @@ import {
 const OUR_ORIGIN = "chrome-extension://abcdefghijklmnop/";
 const START_PAGE = "chrome://start-page/7FA3C0C5-2023-4E0F";
 
-function fakeBrowser() {
+// `park` says what URL the tab Dia parks in a window reports, read by read. The default is
+// the live end state (a start page); the list form copies the race itself - a tab that has no
+// URL yet on the first read and the start page a moment later.
+function fakeBrowser(opts: { park?: string[] } = {}) {
   const wins = new Map<number, Array<{ id: number; url: string }>>();
   const removed: number[] = [];
+  const plans = new Map<number, string[]>();   // tabId -> what to report, read by read
+  const reads = { windowsGet: 0 };
   const state = { nextWindow: 1, nextTab: 1 };
   const api = {
     windows: {
@@ -35,9 +40,19 @@ function fakeBrowser() {
         return { id, tabs: [] };
       },
       get: async (id: number) => {
+        reads.windowsGet++;
         const tabs = wins.get(id);
         if (!tabs) throw new Error("No window with id: " + id);
-        return { id, tabs: tabs.map((t) => ({ ...t })) };
+        return {
+          id,
+          tabs: tabs.map((t) => {
+            const plan = plans.get(t.id);
+            if (!plan || !plan.length) return { ...t };
+            const url = plan[0];
+            if (plan.length > 1) plan.shift();
+            return { ...t, url };
+          }),
+        };
       },
       remove: async (id: number) => {
         if (!wins.has(id)) throw new Error("No window with id: " + id);
@@ -59,14 +74,18 @@ function fakeBrowser() {
           if (i < 0) continue;
           tabs.splice(i, 1);
           // Dia's own answer to a closed last tab: a start page, a new id, same window.
-          if (tabs.length === 0) tabs.push({ id: state.nextTab++, url: START_PAGE });
+          if (tabs.length === 0) {
+            const parkId = state.nextTab++;
+            if (opts.park) plans.set(parkId, [...opts.park]);
+            tabs.push({ id: parkId, url: opts.park ? opts.park[0] : START_PAGE });
+          }
           return;
         }
         throw new Error("No tab with id: " + id);
       },
     },
   };
-  return { api, wins, removed };
+  return { api, wins, removed, reads };
 }
 
 // What `release` does to our tabs (in background.js, unchanged) followed by the lease step.
@@ -121,6 +140,75 @@ test("a window holding even one tab of Jay's is refused, never emptied", async (
   expect(b.wins.has(win.id)).toBe(true);
   expect(b.wins.get(win.id)!.map((t) => t.id)).toEqual([his.id]);
   expect(String(lease.why)).toContain("not ours");
+});
+
+test("a parked tab that has not got a URL yet is waited for, then the window is given back", async () => {
+  // The live race (3 Dec 2026): `release` closed our tab, Dia parked the start page in that
+  // instant, the first read saw a tab with no URL, the decision refused, and the window was
+  // left on screen holding it. Same reply as the leak: "1 tab(s) that are not ours".
+  const b = fakeBrowser({ park: ["about:blank", START_PAGE] });
+  const ownedTabs = new Set<number>();
+  const ownedWindows = new Set<number>();
+  const win = await b.api.windows.create();
+  ownedWindows.add(win.id);
+  const tab = await b.api.tabs.create({ windowId: win.id, url: OUR_ORIGIN + "shell.html" });
+  ownedTabs.add(tab.id);
+
+  const lease = await release(b, win.id, ownedTabs, ownedWindows);
+
+  // The broken reply, word for word, is {"windowRemoved":false,"keptTabs":[…],
+  // "why":"that window holds 1 tab(s) that are not ours"} — this line fails with it.
+  expect(JSON.stringify(lease)).not.toContain("not ours");
+  expect(lease.windowRemoved).toBe(true);
+  expect(b.removed).toEqual([win.id]);
+  expect(b.wins.size).toBe(0);
+  expect(ownedWindows.size).toBe(0);
+  expect(b.reads.windowsGet).toBeGreaterThan(1);   // it waited and re-read
+});
+
+test("a parked tab already showing a real page is refused on the first read, no waiting", async () => {
+  // The asymmetry that keeps the guard strict: only a tab with no URL yet may be waited for.
+  // A tab with any real URL refuses immediately, so the delay cannot walk a page of Jay's out
+  // of the decision.
+  const b = fakeBrowser({ park: ["https://example.com/"] });
+  const ownedTabs = new Set<number>();
+  const ownedWindows = new Set<number>();
+  const win = await b.api.windows.create();
+  ownedWindows.add(win.id);
+  const tab = await b.api.tabs.create({ windowId: win.id, url: OUR_ORIGIN + "shell.html" });
+  ownedTabs.add(tab.id);
+
+  const lease = await release(b, win.id, ownedTabs, ownedWindows);
+
+  expect(lease.windowRemoved).toBe(false);
+  expect(b.removed).toEqual([]);           // windows.remove was never called
+  expect(b.reads.windowsGet).toBe(1);      // one read: no retry, no delay
+  expect(b.wins.has(win.id)).toBe(true);
+  expect(String(lease.why)).toContain("not ours");
+  // The loan is over anyway: a refused window must stop being claimed, or the orphan sweep
+  // (`tidy_windows`, which skips anything still in ownedWindows) can never see it.
+  expect(ownedWindows.has(win.id)).toBe(false);
+});
+
+test("a parked tab that never gets a URL is refused at the deadline, and still dropped", async () => {
+  const b = fakeBrowser({ park: ["about:blank"] });
+  const ownedTabs = new Set<number>();
+  const ownedWindows = new Set<number>();
+  const win = await b.api.windows.create();
+  ownedWindows.add(win.id);
+  const tab = await b.api.tabs.create({ windowId: win.id, url: OUR_ORIGIN + "shell.html" });
+  ownedTabs.add(tab.id);
+
+  const started = Date.now();
+  const lease = await release(b, win.id, ownedTabs, ownedWindows);
+
+  expect(lease.windowRemoved).toBe(false);
+  expect(b.removed).toEqual([]);
+  expect(b.wins.has(win.id)).toBe(true);
+  expect(String(lease.why)).toContain("not ours");
+  expect(ownedWindows.has(win.id)).toBe(false);
+  expect(Date.now() - started).toBeGreaterThanOrEqual(1400);   // waited out the full deadline
+  expect(b.reads.windowsGet).toBeGreaterThanOrEqual(6);
 });
 
 test("a window that is already gone is reported, not thrown", async () => {

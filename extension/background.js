@@ -6,7 +6,7 @@
 // "which build is running" on 3 Dec 2026 and a live sweep contradicted the
 // code on disk. The `status` reply's `browser` field is the second,
 // shape-level way to tell them apart; this string is the first.
-const BUILD = '2026-12-03-window-claim';
+const BUILD = '2026-12-03-lease-close';
 
 // Dia Live Bridge — command channel.
 // The extension long-polls the local bridge for commands and executes them against a
@@ -824,7 +824,9 @@ async function run(cmd) {
     // whose last tab closes rather than closing it, and that window is then neither all ours
     // (the tidy sweep refuses it) nor provably ours (the orphan sweep cannot tell). It is
     // removed only when every tab left in it is ours, a page this extension serves, or Dia's
-    // parked start page; one tab of his and it is refused, never emptied.
+    // parked start page; one tab of his and it is refused, never emptied. The claim is dropped
+    // either way: a refused window must stop being ours so `tidy_windows`' orphan sweep can
+    // see it, instead of skipping it as still claimed (3 Dec 2026).
     case 'release': {
       const closed = [];
       for (const id of [...ownedTabs]) {

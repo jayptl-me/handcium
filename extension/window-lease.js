@@ -13,6 +13,11 @@
 // wider than for a sweep nobody vouched for, because this is the window the caller was leased
 // and it has just closed its tab: our own tabs, a page this extension serves, and Dia's parked
 // start page are all a shell.
+//
+// Deciding at the right moment is part of the guard (3 Dec 2026, second pass): the parked tab
+// is blank for a moment after our tab closes, so a refusal over a URL-less tab is re-read for
+// ~1.5 s - and a tab with a real URL in it still refuses on the first read. See
+// `releaseWindow`.
 
 import { isDiaStartPage, pageKind } from './page-kind.js';
 
@@ -74,25 +79,90 @@ export async function loadClaimedWindows(chromeApi, storedIds, isOurs) {
   return kept;
 }
 
+// ~1.5 s in 250 ms steps. The live park took one second to report its start page, so 1.5 s
+// clears the observed race with half a second to spare, and stays well inside the 3 s `attach`
+// already waits for a fresh tab's URL and the 40 s poll timeout.
+const RETRY_DEADLINE_MS = 1500;
+const RETRY_STEP_MS = 250;
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** A kept tab with no URL yet, or a bare about:blank: the browser is mid-park. */
+function isUnresolved(url) {
+  const u = url || '';
+  return u === '' || /^about:blank(?:[?#].*)?$/i.test(u);
+}
+
+/** Every kept tab is unresolved. Any one real URL anywhere makes this false: refuse at once. */
+function allUnresolved(tabs, keptTabs) {
+  return keptTabs.every((id) => {
+    const t = (tabs || []).find((x) => x.id === id);
+    return isUnresolved(t && t.url);
+  });
+}
+
 /**
  * Give the leased window back, called from `release` after our tabs are closed. Never throws:
  * a window that is already gone, or one the browser refuses, is reported in the reply rather
  * than failing a release whose tabs did close.
+ *
+ * TWO THINGS, both measured live on 3 Dec 2026, and both needed before this could be trusted.
+ *
+ * 1. The decision must not be made too early. When `release` closes our tab, Dia parks its
+ *    start page in that window in the same instant, and for a moment that parked tab is blank
+ *    or has no URL at all. The first build read it in that instant, the guard correctly refused
+ *    ("that window holds 1 tab(s) that are not ours") and one second later the same tab was
+ *    `chrome://start-page/<guid>`: the loan was never given back. So a refusal is re-checked,
+ *    but ONLY while every kept tab's URL is unresolved (empty or `about:blank`). That
+ *    asymmetry is the whole safety argument: a kept tab with any real URL - `https://...`,
+ *    `chrome://newtab`, any other extension's page - refuses on the FIRST read, with no wait
+ *    and no retry, so the delay can never be used to walk a page of Jay's out of the decision.
+ *    A blank tab that never resolves is refused at the deadline, exactly as before.
+ *
+ * 2. The loan ends when `release` is called, whatever happens to the window. A refused window
+ *    is still given up: the claim is dropped before any decision, so a window left holding
+ *    only a parked start-page tab is no longer in `ownedWindows`, and the orphan sweep in
+ *    `tidy_windows` (which skips windows still claimed) can see and clear it. Keeping a claim
+ *    on a window we refused to close is how the 25-shell leak hid from the sweep, one layer
+ *    down.
+ *
+ * The guard itself (`releaseDecision`) is not touched, and no wait may change its answer into
+ * a yes: each re-read asks it again, and only its own `remove: true` closes the window.
  */
 export async function releaseWindow(chromeApi, windowId, { ownedTabs, ownedWindows, ourOrigin }) {
+  // The loan ends here, on every path, before anything can return (see note 2 above).
+  ownedWindows.delete(windowId);
+
   let win;
   try {
     win = await chromeApi.windows.get(windowId, { populate: true });
   } catch (e) {
     return { windowRemoved: false, why: 'that window is already gone' };
   }
-  const tabs = (win && win.tabs) || [];
-  const decision = releaseDecision(tabs, (id) => ownedTabs.has(id), ourOrigin);
+  let tabs = (win && win.tabs) || [];
+  let decision = releaseDecision(tabs, (id) => ownedTabs.has(id), ourOrigin);
+
+  if (!decision.remove && allUnresolved(tabs, decision.keptTabs)) {
+    const started = Date.now();
+    while (Date.now() - started < RETRY_DEADLINE_MS) {
+      await sleep(RETRY_STEP_MS);
+      try {
+        win = await chromeApi.windows.get(windowId, { populate: true });
+      } catch (e) {
+        return { windowRemoved: false, why: 'that window is already gone' };
+      }
+      tabs = (win && win.tabs) || [];
+      decision = releaseDecision(tabs, (id) => ownedTabs.has(id), ourOrigin);
+      if (decision.remove) break;
+      // A URL landed and it is not a start page: refuse now, do not keep waiting.
+      if (!allUnresolved(tabs, decision.keptTabs)) break;
+    }
+  }
+
   if (!decision.remove) {
     return { windowRemoved: false, keptTabs: decision.keptTabs, why: decision.why };
   }
   for (const t of tabs) ownedTabs.delete(t.id);
-  ownedWindows.delete(windowId);
   try {
     await chromeApi.windows.remove(windowId);
   } catch (e) {
