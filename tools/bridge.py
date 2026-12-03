@@ -131,7 +131,9 @@ def _load_token() -> str:
     except OSError:
         tok = ""
     if not tok:
-        raise SystemExit(f"bridge token missing or empty: {TOKEN_PATH} (create with: openssl rand -hex 24, chmod 600)")
+        raise SystemExit(
+            f"bridge token missing or empty: {TOKEN_PATH} "
+            "(create both copies with: python3 tools/rotate-token.py --apply)")
     return tok
 
 

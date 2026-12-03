@@ -2,15 +2,15 @@
 name = "dia-mcp"
 version = "0.1.0"
 description = "Drive a live browser tab from an agent: a local bridge, a Chromium extension and an MCP server."
-requires-python = ">=3.9"
+requires-python = ">=3.11"
 dependencies = ["fastmcp>=4.1"]
 readme = "README.md"
+license = {text = "MIT"}
 
-# The public name and the licence are not chosen yet (they wait on the owner), so neither is
-# stated here rather than guessed wrong.
+# The public name still waits on the owner; the licence does not - the repo ships an MIT LICENSE.
 [build-system]
 requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
-py-modules = ["mcp_server"]
+py-modules = ["mcp_server", "bridge_command"]

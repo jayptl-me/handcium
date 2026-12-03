@@ -26,14 +26,17 @@ from __future__ import annotations
 import argparse
 import os
 import pathlib
+import re
 import subprocess
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 TOOLS = ROOT / "tools"
+EXT = ROOT / "extension"
 VENV = ROOT / ".venv"
 PY = VENV / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
 TOTAL = 4
+HEX48 = re.compile(r"[0-9a-f]{48}")
 
 
 def say(n: int, text: str) -> None:
@@ -73,17 +76,37 @@ def make_venv(dry: bool) -> bool:
     return True
 
 
+def token_state() -> str:
+    """`ok` only when both files hold the same 48-hex value that `rotate-token.py` writes.
+
+    The bridge reads `.bridge-token`, the extension reads `extension/bridge-token.txt`, and a
+    missing one reads as blank: a stub or a half pair is a permanent 403, not a token.
+    """
+    repo, ext = ROOT / ".bridge-token", EXT / "bridge-token.txt"
+    values = []
+    for path in (repo, ext):
+        try:
+            values.append(path.read_text(encoding="utf-8").strip())
+        except OSError:
+            values.append("")
+    if values[0] == values[1] and HEX48.fullmatch(values[0]):
+        return "ok"
+    return "missing" if not any(values) else "bad"
+
+
 def make_token(dry: bool) -> bool:
-    token = ROOT / ".bridge-token"
-    if token.is_file():
-        say(2, "token         already there (.bridge-token)")
+    state = token_state()
+    if state == "ok":
+        say(2, "token         already there (both files, the same 48-hex value)")
         return True
+    why = "no token yet" if state == "missing" else "a stub or a mismatched pair"
     if dry:
-        say(2, "token         would create .bridge-token and extension/bridge-token.txt")
+        say(2, f"token         {why}: would create both copies "
+               "(.bridge-token and extension/bridge-token.txt)")
         return True
-    say(2, "token         creating both copies (value never printed)")
+    say(2, f"token         {why}: writing both copies (value never printed)")
     rc = run([str(PY), str(TOOLS / "rotate-token.py"), "--apply"])
-    if rc != 0 or not token.is_file():
+    if rc != 0 or token_state() != "ok":
         print("              FAILED to create the token")
         return False
     return True
@@ -153,7 +176,7 @@ def human_step() -> None:
     print()
     print(f"  1. Open your browser's extensions page (chrome://extensions), turn on Developer mode,")
     print(f"     click Load unpacked, and choose:  {ext}")
-    print("  2. Say `dia_doctor` (or `python3 tools/register.py --doctor`) in a new agent session.")
+    print("  2. Say `dia_status` (or `python3 tools/register.py --doctor`) in a new agent session.")
     print()
     print("If you made the token just now and the extension was already loaded, press Reload on its card.")
 
