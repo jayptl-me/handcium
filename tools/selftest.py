@@ -12,6 +12,7 @@ import json
 import os
 import sys
 import time
+import urllib.error
 import urllib.request
 
 BASE = "http://127.0.0.1:9777"
@@ -37,6 +38,23 @@ def missing_token_line() -> str:
             "python3 tools/rotate-token.py --apply")
 
 
+def refused_token_line() -> str:
+    """A token is present and the bridge turned it away. Name the fix, never the value."""
+    return ("the bridge refused the token - it and the extension disagree about the one they hold. "
+            "Write both sides with: python3 tools/rotate-token.py --apply, then Reload the "
+            "extension in chrome://extensions; a bridge started before the token changed needs a "
+            "restart")
+
+
+def unreachable_line() -> str:
+    return ("nothing is listening on 127.0.0.1:9777 - start the bridge with: "
+            ".venv/bin/python tools/bridge.py serve")
+
+
+def http_status_line(code: int) -> str:
+    return f"the bridge answered HTTP {code} - see its log for the cause"
+
+
 def call(cmd: dict, timeout: float = 40) -> dict:
     token = load_token()
     if not token:
@@ -47,8 +65,16 @@ def call(cmd: dict, timeout: float = 40) -> dict:
         data=json.dumps({"cmd": cmd, "timeout": timeout}).encode(),
         headers={"content-type": "application/json", "x-bridge-token": token},
     )
-    with urllib.request.urlopen(req, timeout=timeout + 10) as r:
-        return json.loads(r.read() or b"{}")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout + 10) as r:
+            return json.loads(r.read() or b"{}")
+    except urllib.error.HTTPError as exc:
+        # HTTPError before URLError: it is a subclass, and a 403 is a different problem,
+        # with a different fix, from a bridge that is not there.
+        line = refused_token_line() if exc.code == 403 else http_status_line(exc.code)
+        raise SystemExit(line) from None
+    except urllib.error.URLError:
+        raise SystemExit(unreachable_line()) from None
 
 
 def ok(name: str, res: dict, detail: str = "") -> bool:
