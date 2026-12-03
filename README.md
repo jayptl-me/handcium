@@ -32,6 +32,10 @@ before its first call.
 
 ## Setup
 
+> This README describes the code on the project's development branch. The published `main` may
+> lag behind it. If `tools/setup.py` is missing from your clone, you have the older copy: stop
+> before loading the extension and check for an update.
+
 Five steps, about two minutes. Steps 1-4 are commands; step 5 needs your hands.
 
 ### The short path
@@ -39,6 +43,7 @@ Five steps, about two minutes. Steps 1-4 are commands; step 5 needs your hands.
 ```bash
 git clone https://github.com/damnitjoshua/dia-mcp.git
 cd dia-mcp
+ls tools/setup.py      # must exist; if it does not, your clone is older than this README
 
 python3 -m venv .venv
 .venv/bin/python tools/setup.py      # Windows: .venv\Scripts\python tools\setup.py
@@ -153,7 +158,13 @@ Or test the bridge directly:
 .venv/bin/python tools/selftest.py
 ```
 
-It prints one line per check and ends with `18/18 checks passed`.
+It prints one line per check and ends with `18/18 checks passed`. Any other count means a check
+above it failed, and the line printed under that check carries the reason.
+
+| The selftest says | What it means | What to do |
+|---|---|---|
+| `the bridge refused the token - it and the extension disagree about the one they hold. Write both sides with: python3 tools/rotate-token.py --apply, then Reload the extension in chrome://extensions; a bridge started before the token changed needs a restart` | you and the extension hold different tokens | run it with the venv's python, `.venv/bin/python tools/rotate-token.py --apply`, then **Reload** the extension card; a bridge started before the token changed needs a restart |
+| `nothing is listening on 127.0.0.1:9777 - start the bridge with: .venv/bin/python tools/bridge.py serve` | the bridge is not running | run the command it names; the MCP server starts the bridge for you on first use |
 
 ## Testing
 
