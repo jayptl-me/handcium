@@ -30,6 +30,7 @@ import socket
 import sys
 import threading
 import time
+import urllib.error
 import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -70,6 +71,9 @@ REFUSED = {"count": 0, "at": 0.0}
 # reported failure.
 POLLER_CONNS: set = set()
 POLLERS_LOCK = threading.Lock()
+# cid -> (time handed out, connection). /health publishes the oldest age, so a caller can tell
+# a live command from a corpse that no one will ever answer.
+INFLIGHT: dict = {}
 # cid -> (time handed out, command): commands given to a confirming poller, not yet acked.
 UNACKED: dict = {}
 # cids the extension confirmed it started, so a caller knows a retry could repeat it.
@@ -80,7 +84,6 @@ LEASE = [0]
 # When each result arrived, so results nobody waits for any more can be dropped.
 RESULT_AT: dict = {}
 RESULT_TTL_S = 120.0
-INFLIGHT: dict = {}
 
 
 def _drop_pollers(conns) -> int:
@@ -106,7 +109,7 @@ def drop_stalled(cid: str | None = None) -> int:
         with POLLERS_LOCK:
             dead = INFLIGHT.pop(cid, None)
         if dead is not None:
-            conns.append(dead)
+            conns.append(dead[0])
     with POLLERS_LOCK:
         conns.extend(POLLER_CONNS)
         POLLER_CONNS.clear()
@@ -114,7 +117,11 @@ def drop_stalled(cid: str | None = None) -> int:
 
 # Local shared secret (hardening 2026-11-20): every command/result path requires
 # the x-bridge-token header. Fail closed at startup when the file is missing.
-TOKEN_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, ".bridge-token")
+# DIA_BRIDGE_TOKEN_PATH lets a test (and a caller who keeps the secret elsewhere) point at
+# a token without writing one into the repo root; unset, it is the documented location.
+TOKEN_PATH = os.environ.get("DIA_BRIDGE_TOKEN_PATH") or os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), os.pardir, ".bridge-token"
+)
 
 
 def _load_token() -> str:
@@ -163,7 +170,7 @@ def _requeue_unacked(cid: str) -> bool:
         UNACKED.pop(cid, None)
         dead = INFLIGHT.pop(cid, None)
     if dead is not None:
-        _drop_pollers([dead])
+        _drop_pollers([dead[0]])
     queue.insert(0, entry[1])
     cond.notify_all()
     return True
@@ -239,13 +246,17 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.startswith("/health"):
             age = (time.time() - LAST_POLL["at"]) if LAST_POLL["at"] else None
             r_age = (time.time() - REFUSED["at"]) if REFUSED["at"] else None
+            with POLLERS_LOCK:
+                inflight = len(INFLIGHT)
+                oldest = min((t for _c, t in INFLIGHT.values()), default=None)
             return self._json(200, {
                 "ok": True,
                 "queued": len(queue),
                 "pollers": LAST_POLL["open"],
                 "polls": LAST_POLL["count"],
                 "last_poll_seconds_ago": round(age, 1) if age is not None else None,
-                "inflight": len(INFLIGHT),
+                "inflight": inflight,
+                "inflight_oldest_seconds": round(time.time() - oldest, 1) if oldest is not None else None,
                 "refused_polls": REFUSED["count"],
                 "last_refused_seconds_ago": round(r_age, 1) if r_age is not None else None,
                 # Compared on raw timestamps here: the rounded ages above are equal to the
@@ -259,9 +270,12 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.startswith("/cmd"):
             if not self._authed():
                 # The extension reaching us with a token we refuse is not silence we should
-                # hide: it is the stale-token state, and /health now says so.
-                REFUSED["count"] += 1
-                REFUSED["at"] = time.time()
+                # hide: it is the stale-token state, and /health says so. Only a request that
+                # carried a header counts: a bare GET /cmd is not the extension, and any local
+                # process (or a page fetching loopback) must not be able to fake the state.
+                if self.headers.get("x-bridge-token"):
+                    REFUSED["count"] += 1
+                    REFUSED["at"] = time.time()
                 return self._forbidden()
             # Long-poll: hand the extension one command, or 204 after QUEUE_WAIT_S.
             LAST_POLL["at"] = time.time()
@@ -292,7 +306,7 @@ class Handler(BaseHTTPRequestHandler):
                     # Still under cond: a deadline withdrawal must never find the command
                     # in neither the queue nor UNACKED.
                     with POLLERS_LOCK:
-                        INFLIGHT[cmd.get("id")] = self.connection
+                        INFLIGHT[cmd.get("id")] = (self.connection, time.time())
                         if acks:
                             LEASE[0] += 1
                             cmd = {**cmd, "lease": LEASE[0]}
@@ -342,8 +356,10 @@ class Handler(BaseHTTPRequestHandler):
             print(f"[event] {json.dumps(payload)[:200]}", flush=True)
             return self._json(200, {"ok": True})
         if self.path.startswith("/request"):
-            cmd = payload.get("cmd") or {}
-            refusal = reload_refusal(str(cmd.get("type") or ""), len(INFLIGHT), cmd.get("force") is True)
+            cmd = payload.get("cmd") if isinstance(payload.get("cmd"), dict) else {}
+            with POLLERS_LOCK:
+                inflight = len(INFLIGHT)
+            refusal = reload_refusal(cmd, inflight, cmd.get("force") is True)
             if refusal:
                 return self._json(409, {"ok": False, "error": refusal})
             timeout = float(payload.get("timeout") or CALL_WAIT_S)
@@ -392,8 +408,22 @@ def _post(path: str, payload: dict, timeout: float = CALL_WAIT_S + 10) -> dict:
         data=json.dumps(payload).encode(),
         headers={"content-type": "application/json", "x-bridge-token": TOKEN},
     )
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return json.loads(r.read() or b"{}")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read() or b"{}")
+    except urllib.error.HTTPError as exc:
+        # A refusal (409/403) carries the bridge's own sentence in its body. Throwing the
+        # body away turns "wait until inflight 0" into a traceback, so read it and return
+        # the refusal as the answer the CLI prints.
+        try:
+            body = json.loads(exc.read() or b"{}")
+        except Exception:
+            body = {}
+        if not isinstance(body, dict):
+            body = {}
+        body.setdefault("ok", False)
+        body.setdefault("error", f"bridge refused the request (HTTP {exc.code})")
+        return body
 
 
 def _call(cmd: dict, timeout: float = CALL_WAIT_S) -> dict:

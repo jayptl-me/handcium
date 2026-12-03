@@ -1,7 +1,12 @@
 // BUILD is stamped into every status reply so a test can tell a freshly
 // reloaded worker from the old one still answering. Bump it on every change
-// that a test depends on.
-const BUILD = '2026-12-03-orphan-scope';
+// that a test depends on — and on every behaviour change, even one no test
+// depends on: `2026-12-03-orphan-scope` sat unchanged across four commits
+// (5d7ad42 → a33ef54) whose behaviour differed, so the string could not answer
+// "which build is running" on 3 Dec 2026 and a live sweep contradicted the
+// code on disk. The `status` reply's `browser` field is the second,
+// shape-level way to tell them apart; this string is the first.
+const BUILD = '2026-12-03-guard-fixes';
 
 // Dia Live Bridge — command channel.
 // The extension long-polls the local bridge for commands and executes them against a
@@ -25,7 +30,7 @@ const BUILD = '2026-12-03-orphan-scope';
 import { batchRefusal, isWhatsAppUrl, needsWhatsAppPage } from './whatsapp-guard.js';
 import { domActRefusal, domActBatchRefusal, DOM_ACT_ORIGINS } from './dom-act-guard.js';
 import { commandLimitMs, frozenTabRefusal, runWithLimit } from './run-limits.js';
-import { isEmptyShell, isWebPage, pageKind, isClosableOrphan } from './page-kind.js';
+import { isEmptyShell, isWebPage, pageKind, isClosableOrphan, tidyDecision } from './page-kind.js';
 
 const BRIDGE = 'http://127.0.0.1:9777';
 // Our own pages, so a window holding one of them can be told from a person's window.
@@ -76,7 +81,11 @@ const ownedReady = chrome.storage.local.get(['ownedTabs', 'ownedWindows'])
       const win = await chrome.windows.get(id).catch(() => null);
       if (win) ownedWindows.add(id);
     }
-    saveOwned();   // a window that closed while we were asleep is dropped from the list
+    // Tab ids are reused across a browser restart, so a stored id that no longer exists must
+    // be dropped too, or one of Jay's tabs can later wear it and count as ours.
+    const live = new Set((await chrome.tabs.query({})).map((t) => t.id));
+    for (const id of [...ownedTabs]) if (!live.has(id)) ownedTabs.delete(id);
+    saveOwned();   // a window or tab that closed while we were asleep is dropped from the list
   })
   .catch(() => {});
 function saveOwned() {
@@ -742,6 +751,12 @@ async function run(cmd) {
         for (const o of orphans) {
           if (o.focused || !o.closable) continue;
           try {
+            // Re-read immediately before removing: the sweep's list can be seconds old, and a
+            // tab opened or a focus change in that gap must not cost Jay a window.
+            const again = await chrome.windows.get(o.windowId, { populate: true });
+            const now = again.tabs || [];
+            if ((now[0] && (now[0].url || '')) !== o.url) continue;
+            if (!tidyDecision({ focused: !!again.focused, tabCount: now.length, url: o.url }, OUR_ORIGIN, browser)) continue;
             ownedTabs.delete(o.tabId);
             saveOwned();
             await chrome.windows.remove(o.windowId);

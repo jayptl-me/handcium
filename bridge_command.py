@@ -31,20 +31,44 @@ def build_command(name: str, args: dict | None, allowed: set[str] | frozenset[st
     return {"type": name, **arguments}, None
 
 
-def reload_refusal(kind: str, inflight: int, force: bool = False) -> str | None:
+# The type that reloads the extension. A set, so a future alias has one place to be added,
+# and a comparison never depends on one exact string literal at the call site.
+RELOAD_TYPES = frozenset({"reload_extension"})
+
+
+def carries_reload(cmd, depth: int = 0) -> bool:
+    """True when this command is a reload, or a batch carrying one at any depth.
+
+    `batch` runs whatever steps it is given, so a reload hidden in `cmds` reaches the worker
+    exactly like a bare one. Depth is bounded because a caller can nest batches.
+    """
+    if not isinstance(cmd, dict) or depth > 4:
+        return False
+    kind = str(cmd.get("type") or "")
+    if kind in RELOAD_TYPES:
+        return True
+    if kind == "batch" and isinstance(cmd.get("cmds"), list):
+        return any(carries_reload(step, depth + 1) for step in cmd["cmds"])
+    return False
+
+
+def reload_refusal(cmd, inflight: int, force: bool = False) -> str | None:
     """Why this request must not be queued, or None.
 
     A reload asked for while the browser is still running a command can land mid-command: the
     worker tears down, the caller's reply never comes, and the extension comes back silent (seen
     3 Dec 2026 after an `eval` on a frozen tab). The caller waits for `inflight: 0` on /health,
     or says `force: true` on purpose. This is a refusal, not a delay: the command would only sit
-    in the queue behind the very work that is blocking it.
+    in the queue behind the very work that is blocking it. A `batch` carrying a reload step is
+    treated as a reload for the same reason (3 Dec 2026 review).
     """
-    if kind != "reload_extension" or inflight <= 0 or force:
+    if not carries_reload(cmd) or inflight <= 0 or force:
         return None
     return (
         f"the browser is still running {inflight} command(s), so a reload now can leave it silent. "
-        "Wait until /health shows inflight 0 and retry, or pass force:true if you mean to interrupt it."
+        "Wait until /health shows inflight 0 and retry, or pass force:true if you mean to interrupt it. "
+        "If /health also shows inflight_oldest_seconds above 0 for a minute, that command is dead: "
+        "pass force:true."
     )
 
 def poll_diagnosis(health: dict | None) -> str | None:
@@ -73,7 +97,7 @@ def poll_diagnosis(health: dict | None) -> str | None:
         return None
     return (
         "the extension is polling with a token the bridge refuses"
-        f" ({refused} poll(s), last {ago:.0f}s ago), so its extension/bridge-token.txt is out of"
-        " date. Run tools/rotate-token.py --apply (it writes both sides), then Reload the"
-        " extension in chrome://extensions."
+        f" ({refused} poll(s), last {ago:.0f}s ago), so either its extension/bridge-token.txt is"
+        " out of date, or Dia is not running. If Dia is open, run tools/rotate-token.py --apply"
+        " (it writes both sides), then Reload the extension in chrome://extensions."
     )

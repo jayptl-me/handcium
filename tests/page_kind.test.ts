@@ -9,7 +9,7 @@
 import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import {
-  isClosableOrphan, isEmptyShell, isWebPage, pageKind,
+  isClosableOrphan, isEmptyShell, isWebPage, pageKind, tidyDecision,
 } from "../extension/page-kind.js";
 
 const OURS = "chrome-extension://abcdefghijklmnop/shell.html";
@@ -74,11 +74,33 @@ test("the negative control: the old rule WOULD have closed a New Tab window", ()
   expect(isClosableOrphan("about:blank", OUR_ORIGIN)).toBe(false);
 });
 
+test("the multi-tab safety line is a decision a table can bite", () => {
+  // Removing `if (tabCount !== 1) return false;` from page-kind.js must fail this test: a
+  // window with our shell as tab 1 and any number of Jay's http tabs would otherwise close.
+  const ok = { focused: false, tabCount: 1, url: OURS };
+  expect(tidyDecision(ok, OUR_ORIGIN)).toBe(true);
+  expect(tidyDecision({ ...ok, tabCount: 2 }, OUR_ORIGIN)).toBe(false);
+  expect(tidyDecision({ ...ok, tabCount: 0 }, OUR_ORIGIN)).toBe(false);
+  expect(tidyDecision({ ...ok, tabCount: 9 }, OUR_ORIGIN)).toBe(false);
+  expect(tidyDecision({ ...ok, focused: true }, OUR_ORIGIN)).toBe(false);
+  expect(tidyDecision({ ...ok, url: "https://chatgpt.com/c/1" }, OUR_ORIGIN)).toBe(false);
+  expect(tidyDecision({ ...ok, url: "about:blank" }, OUR_ORIGIN)).toBe(false);
+  // The Dia half applies only in Dia, same as the predicate it wraps.
+  const diaStart = "chrome://start-page/7FA3C0C5-2023-4E0F";
+  expect(tidyDecision({ ...ok, url: diaStart }, OUR_ORIGIN, "dia")).toBe(true);
+  expect(tidyDecision({ ...ok, url: diaStart }, OUR_ORIGIN, "chromium")).toBe(false);
+});
+
 test("the sweep is wired to the predicate, not to a copy of the old regex", () => {
   const src = readFileSync(new URL("../extension/background.js", import.meta.url), "utf8");
   expect(src).toContain("from './page-kind.js'");
-  // The orphan close must require the predicate's answer.
-  expect(src).toMatch(/if \(o\.focused \|\| !o\.closable\) continue;/);
+  // The orphan close re-reads the live window and asks the pure decision, not a stale list.
+  expect(src).toContain("tidyDecision({ focused: !!again.focused, tabCount: now.length, url: o.url }, OUR_ORIGIN, browser)");
+  // A tab opened, a focus change or a URL change during the sweep skips the window.
+  expect(src).toContain("if ((now[0] && (now[0].url || '')) !== o.url) continue;");
+  // A stored tab id that no longer exists is dropped before it is trusted.
+  expect(src).toContain("const live = new Set((await chrome.tabs.query({})).map((t) => t.id));");
+  expect(src).toContain("if (!live.has(id)) ownedTabs.delete(id);");
   // The Dia-only clause is fed the browser it detected, not a default.
   expect(src).toContain("isClosableOrphan(u, OUR_ORIGIN, browser)");
   expect(src).toContain("navigator.userAgent || '') ? 'dia' : 'chromium'");

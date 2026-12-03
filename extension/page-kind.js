@@ -51,8 +51,24 @@ export function isEmptyShell(url, ourOrigin) {
  * page this extension serves, or - when the user agent says the browser is Dia - Dia's own
  * start page, which is the shell a window parks when its last tab closes (the 34-window pile
  * Jay found). In any other Chromium the answer is false, so a New Tab window is never closed.
+ *
+ * The Dia half is inference, not proof: that URL is also what a newly opened Dia window can
+ * show before the owner navigates, and no cheap signal tells the two apart. The harm is capped
+ * (an empty window), but do not describe it as proof.
  */
 export function isClosableOrphan(url, ourOrigin, browser) {
   if (pageKind(url, ourOrigin) === 'ours') return true;
   return browser === 'dia' && DIA_START.test(url || '');
+}
+
+/**
+ * May the orphan sweep close this window? The whole decision, so a test can ask it without a
+ * browser: unfocused, exactly one tab, and that tab is a page we may close (see
+ * `isClosableOrphan`). The caller re-reads all three from the live window immediately before
+ * removing it; a window that gained a tab or focus since the sweep started is skipped.
+ */
+export function tidyDecision({ focused, tabCount, url }, ourOrigin, browser) {
+  if (focused) return false;
+  if (tabCount !== 1) return false;
+  return isClosableOrphan(url, ourOrigin, browser);
 }

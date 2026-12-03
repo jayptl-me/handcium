@@ -21,6 +21,7 @@ import json
 import os
 import socket
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -31,14 +32,22 @@ BRIDGE = os.path.join(os.path.dirname(HERE), "tools", "bridge.py")
 
 
 def load_bridge():
-    # bridge.py refuses to import without a token file; make one for the test.
-    token_path = os.path.join(os.path.dirname(os.path.dirname(BRIDGE)), ".bridge-token")
-    if not os.path.exists(token_path) or not open(token_path).read().strip():
-        with open(token_path, "w") as f:
-            f.write("test-token\n")
-    spec = importlib.util.spec_from_file_location("bridge_under_test", BRIDGE)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+    # bridge.py refuses to import without a token file; make one in a temp dir, never in the
+    # repo root, so a clean clone does not grow a guessable credential (3 Dec review).
+    token_path = os.path.join(tempfile.mkdtemp(), ".bridge-token")
+    with open(token_path, "w") as f:
+        f.write("test-token\n")
+    old = os.environ.get("DIA_BRIDGE_TOKEN_PATH")
+    os.environ["DIA_BRIDGE_TOKEN_PATH"] = token_path
+    try:
+        spec = importlib.util.spec_from_file_location("bridge_under_test", BRIDGE)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+    finally:
+        if old is None:
+            os.environ.pop("DIA_BRIDGE_TOKEN_PATH", None)
+        else:
+            os.environ["DIA_BRIDGE_TOKEN_PATH"] = old
     return mod
 
 

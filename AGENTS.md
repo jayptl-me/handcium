@@ -219,13 +219,21 @@ Five traps, all measured:
   `chrome.storage.local` (session storage forgot its own window across a reload, measured
   3 Dec 2026). A new window is born on `extension/shell.html`, not `about:blank`, so a shell
   left by a crash is provably ours. `tidy_windows {orphans:true}` closes such a window only
-  when its tab is a page **this extension serves**, or — **only when the user agent says the
-  browser is Dia** — one of Dia's own `chrome://start-page/<guid>` shells (the 34-window pile).
-  A New Tab or `about:blank` is reported and left alone, because in any other Chromium one of
-  those is a window a person just opened (`extension/page-kind.js`, 3 Dec 2026).
+  when its tab is a page **this extension serves** (proof), or — **only when the user agent
+  says the browser is Dia** — one of Dia's own `chrome://start-page/<guid>` shells (the
+  34-window pile). The Dia half is **inferred, not proved**: a newly opened Dia window can
+  show the same URL before it is navigated, and only "not the window in front" separates the
+  two (`extension/page-kind.js`, 3 Dec 2026). In a window we did not make, a New Tab or
+  `about:blank` is reported and left alone, because in any Chromium one of those is a window
+  a person just opened; a window we remember making, and `claim`'s own blank siblings, can
+  still be closed. The sweep re-reads each window immediately before removing it and skips it
+  if it gained a tab, focus, or a different URL in the gap.
   **Never send `reload_extension` while a command is inflight** (an eval on a frozen tab is the
   usual one): the reload can land mid-command and the worker comes back silent. Check
-  `/health` shows `inflight: 0` and a poll in the last few seconds first.
+  `/health` shows `inflight: 0` and a poll in the last few seconds first. A `batch` carrying a
+  reload step is refused the same way, by the bridge and by the extension. `/health` also
+  publishes `inflight_oldest_seconds`: a value stuck above 0 for a minute means the command is
+  dead, so `force:true` is the deliberate override.
 - **A freshly created tab has no URL yet.** `chrome.tabs.create` resolves before the
   navigation commits, so attaching immediately failed with "cannot attach to unknown"; `attach`
   now waits up to 3 s for the URL to appear.
@@ -306,6 +314,12 @@ one thrown exception with `at <anonymous>:1:96`.
 
 `network` `{headers:true}` adds request and response headers per request, off by default
 because they are large and often carry a bearer token.
+
+The stale-token diagnosis has two limits worth knowing. It counts only a `/cmd` poll that
+carried an `x-bridge-token` header, because a bare `GET /cmd` is not the extension (any local
+process can send one). And it fires only while a refusal is the last thing that happened and
+is less than **120 s** old: a suspended worker that stopped retrying, or a second unattended
+instance, can leave `refused_polls` non-zero on `/health` while the diagnosis goes quiet.
 
 ## When the extension goes quiet, and the bug behind it (26 Nov 2026)
 

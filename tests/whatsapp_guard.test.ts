@@ -38,3 +38,20 @@ test("a batch may compose but never send", () => {
   expect(batchRefusal([])).toBe(null);
   expect(batchRefusal(undefined)).toBe(null);
 });
+
+test("a batch may not carry a reload either - it tears the worker down mid-batch", () => {
+  const one = batchRefusal([{ type: "reload_extension" }]);
+  expect(typeof one).toBe("string");
+  expect(one).toContain("reload_extension");
+  expect(one).toContain("inflight 0");
+  const later = batchRefusal([{ type: "status" }, { type: "reload_extension" }]);
+  expect(typeof later).toBe("string");
+  expect(later).toContain("step 1");
+  // `batch` runs whatever steps it is given, including a nested batch.
+  const nested = batchRefusal([{ type: "batch", cmds: [{ type: "reload_extension" }] }]);
+  expect(typeof nested).toBe("string");
+  expect(nested).toContain("reload_extension");
+  // Ordinary steps still run, and the match is exact: the extension's switch is exact too.
+  expect(batchRefusal([{ type: "click" }, { type: "eval" }])).toBe(null);
+  expect(batchRefusal([{ type: "Reload_Extension" }])).toBe(null);
+});

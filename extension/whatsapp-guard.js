@@ -24,9 +24,24 @@ export function needsWhatsAppPage(type) {
 /** Types that are a real send: never allowed as a step inside a batch. */
 export const SEND_TYPES = new Set(['dom_send']);
 
+/** Types that reload the extension: never allowed as a step inside a batch either. */
+export const RELOAD_TYPES = new Set(['reload_extension']);
+
+/** True when this step is a reload, or a batch carrying one at any depth. */
+function carriesReload(step, depth = 0) {
+  if (!step || typeof step !== 'object' || depth > 4) return false;
+  const kind = String(step.type || '');
+  if (RELOAD_TYPES.has(kind)) return true;
+  if (kind === 'batch' && Array.isArray(step.cmds)) {
+    return step.cmds.some((c) => carriesReload(c, depth + 1));
+  }
+  return false;
+}
+
 /**
  * Why this batch may not run, or null when it may. A send carries its own confirm, and a
- * confirm inside a batch is a confirm nobody was shown.
+ * confirm inside a batch is a confirm nobody was shown. A reload tears the worker down
+ * mid-batch, so it waits for `/health` to show inflight 0 like a bare one (3 Dec 2026).
  */
 export function batchRefusal(cmds) {
   const list = Array.isArray(cmds) ? cmds : [];
@@ -36,6 +51,11 @@ export function batchRefusal(cmds) {
       return `batch step ${i} is a ${step.type}: a send is never a step in a batch, because a ` +
         `confirm inside a batch is a confirm nobody saw. Call ${step.type} on its own, after ` +
         `the person you are talking for has said yes.`;
+    }
+    if (carriesReload(step)) {
+      return `batch step ${i} is a reload_extension: a reload is never a step in a batch, ` +
+        `because it tears the worker down mid-batch. Call it on its own once /health shows ` +
+        `inflight 0.`;
     }
   }
   return null;

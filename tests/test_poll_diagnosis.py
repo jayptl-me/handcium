@@ -18,6 +18,7 @@ import importlib.util
 import json
 import os
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -47,6 +48,7 @@ check("a refusal with no poll after it is named", note is not None, True)
 check("the sentence counts them", "3 poll(s)" in (note or ""), True)
 check("the sentence names the fix", "rotate-token.py --apply" in (note or ""), True)
 check("the sentence names the Reload", "Reload the extension" in (note or ""), True)
+check("the sentence names the other possibility", "or Dia is not running" in (note or ""), True)
 
 # A good poll happened AFTER the refusal: the Reload worked, the refusals are history.
 check("a good poll after the refusal is not a fault",
@@ -66,13 +68,22 @@ check("an empty health is not a fault", poll_diagnosis({}), None)
 
 # ---- the real thing ---------------------------------------------------------------------
 def load_bridge():
-    token_path = os.path.join(ROOT, ".bridge-token")
-    if not os.path.exists(token_path) or not open(token_path).read().strip():
-        with open(token_path, "w") as f:
-            f.write("test-token\n")
-    spec = importlib.util.spec_from_file_location("bridge_pd_under_test", BRIDGE)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+    # A temp token, never the repo root: a clean clone must not grow a guessable credential
+    # file just because the suite ran (3 Dec review, finding 10).
+    token_path = os.path.join(tempfile.mkdtemp(), ".bridge-token")
+    with open(token_path, "w") as f:
+        f.write("test-token\n")
+    old = os.environ.get("DIA_BRIDGE_TOKEN_PATH")
+    os.environ["DIA_BRIDGE_TOKEN_PATH"] = token_path
+    try:
+        spec = importlib.util.spec_from_file_location("bridge_pd_under_test", BRIDGE)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+    finally:
+        if old is None:
+            os.environ.pop("DIA_BRIDGE_TOKEN_PATH", None)
+        else:
+            os.environ["DIA_BRIDGE_TOKEN_PATH"] = old
     return mod
 
 
@@ -97,6 +108,17 @@ threading.Thread(target=server.serve_forever, daemon=True).start()
 time.sleep(0.1)
 
 try:
+    check("the test bridge reads its token from a temp path",
+          os.path.abspath(b.TOKEN_PATH) != os.path.join(ROOT, ".bridge-token"), True)
+
+    # Anyone on loopback can send a bare GET /cmd (no custom header, no preflight). That is
+    # not the extension and must not be able to fabricate the stale-token state.
+    code, _ = get(port, "/cmd")
+    check("a bare GET is refused on /cmd", code, 403)
+    status, health = get(port, "/health")
+    check("a bare GET does not move the counter", health.get("refused_polls"), 0)
+    check("a bare GET cannot fake the diagnosis", poll_diagnosis(health), None)
+
     code, _ = get(port, "/cmd", token="wrong-token")
     check("a wrong token is refused on /cmd", code, 403)
 

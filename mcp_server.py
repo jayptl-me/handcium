@@ -17,6 +17,7 @@ import os
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 from typing import Any, Literal
 
@@ -104,6 +105,16 @@ def _bridge(cmd: dict[str, Any], timeout: float | None = None) -> dict[str, Any]
     try:
         with urllib.request.urlopen(req, timeout=(timeout or CALL_TIMEOUT) + 10) as r:
             return json.loads(r.read() or b"{}")
+    except urllib.error.HTTPError as e:
+        # A refusal (409/403) is the bridge answering, not a missing one. Its body is the
+        # sentence that says what to do ("wait until inflight 0", "pass force:true"); losing
+        # it reports "bridge unreachable" at the one moment the repair matters (3 Dec review).
+        try:
+            body = json.loads(e.read() or b"{}")
+        except Exception:
+            body = {}
+        said = str((body or {}).get("error") or "").strip() if isinstance(body, dict) else ""
+        raise ToolError(said or f"bridge refused the command (HTTP {e.code}).") from None
     except Exception as e:
         raise ToolError(
             f"bridge unreachable ({type(e).__name__}: {e}). Check that Dia is running with "
