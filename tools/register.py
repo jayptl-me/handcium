@@ -94,6 +94,13 @@ def _block_zed() -> dict:
     return {"command": {"path": str(PY), "args": [str(SERVER)]}}
 
 
+# The path Claude Code actually reads. 2.1.335 reads `mcpServers.dia` in the user-scope config
+# (~/.claude.json), so a `"dia"` at the root's own level is invisible to it: measured on mini-arm,
+# 3 Dec 2026, "No MCP servers configured" with the root key sitting right there - and `--check`
+# said "dia present" because it found the key the writer had just made. Named here so the table
+# below reads as where each harness looks, not as another empty tuple.
+CLAUDE_USER_PARENT: tuple[str, ...] = ("mcpServers",)
+
 # name -> (paths tried in order, format, parent key chain, block builder, proved, note)
 HARNESSES: dict[str, tuple] = {
     "opencode": ([HOME / ".config/opencode/opencode.jsonc"], "jsonc", ("mcp", "servers"),
@@ -102,7 +109,7 @@ HARNESSES: dict[str, tuple] = {
              _block_opencode, True, ""),
     "codex": ([HOME / ".codex/config.toml"], "toml", ("mcp_servers",),
               _block_codex, True, ""),
-    "claude": ([HOME / ".claude.json"], "json", (),
+    "claude": ([HOME / ".claude.json"], "json", CLAUDE_USER_PARENT,
                _block_stdio, True, "Claude Code; the file is large and one line - spliced, never re-serialised"),
     "antigravity": ([HOME / ".gemini/config/mcp_config.json",
                      HOME / ".gemini/antigravity/mcp_config.json"], "json", ("mcpServers",),
@@ -162,6 +169,102 @@ def splice_json(text: str, parent: tuple[str, ...], key: str, block: dict) -> st
         return text[:idx] + f'\n  {body[1:-1]},' + text[idx:]
     body = json.dumps(block, separators=(",", ":"))
     return text[:anchor.end()] + f'\n    "{key}": {body},' + text[anchor.end():]
+
+
+def _json_string_end(text: str, i: int) -> int:
+    """Index just past the closing quote of a JSON string starting at `i`."""
+    i += 1
+    while i < len(text):
+        if text[i] == "\\":
+            i += 2
+            continue
+        if text[i] == '"':
+            return i + 1
+        i += 1
+    raise SystemExit("refusing: an unterminated string in the config; nothing was written.")
+
+
+def _json_value_end(text: str, start: int) -> int:
+    """Index just past the JSON value that begins at `start`, whatever its shape."""
+    if text[start] in "{[":
+        depth = 0
+        i = start
+        while i < len(text):
+            ch = text[i]
+            if ch == '"':
+                i = _json_string_end(text, i)
+                continue
+            if ch in "{[":
+                depth += 1
+            elif ch in "}]":
+                depth -= 1
+                if depth == 0:
+                    return i + 1
+            i += 1
+        raise SystemExit("refusing: an unbalanced object in the config; nothing was written.")
+    if text[start] == '"':
+        return _json_string_end(text, start)
+    i = start
+    while i < len(text) and text[i] not in ",}]":
+        i += 1
+    while i > start and text[i - 1] in " \t\r\n":
+        i -= 1
+    return i
+
+
+def root_key_span(text: str, key: str) -> tuple[int, int] | None:
+    """The span of `key` **at the root object's own level**, or None.
+
+    A scan, not a text search: `"dia":` inside a nested object or a comment is not the root
+    entry, and a check that cannot tell them apart is how a config at the wrong path passed.
+    """
+    depth = 0
+    i = 0
+    while i < len(text):
+        c = text[i]
+        if c == '"':
+            end = _json_string_end(text, i)
+            if depth == 1:
+                j = end
+                while j < len(text) and text[j] in " \t\r\n":
+                    j += 1
+                if j < len(text) and text[j] == ":" and json.loads(text[i:end]) == key:
+                    v = j + 1
+                    while v < len(text) and text[v] in " \t\r\n":
+                        v += 1
+                    return i, _json_value_end(text, v)
+            i = end
+            continue
+        if c in "{[":
+            depth += 1
+        elif c in "}]":
+            depth -= 1
+        i += 1
+    return None
+
+
+def strip_root_key(text: str, key: str) -> tuple[str, bool]:
+    """Remove one root-level key textually; every other byte stays as it was.
+
+    An older register.py wrote `"dia"` here for Claude Code. Leaving it would mean two entries,
+    one of them dead, so the write migrates: the stray key goes, and the file is otherwise copied
+    byte for byte (the same reason splice_json never re-serialises).
+    """
+    span = root_key_span(text, key)
+    if span is None:
+        return text, False
+    start, end = span
+    j = end
+    while j < len(text) and text[j] in " \t\r\n":
+        j += 1
+    if j < len(text) and text[j] == ",":
+        return text[:start] + text[j + 1:], True
+    k = start - 1
+    while k >= 0 and text[k] in " \t\r\n":
+        k -= 1
+    if k >= 0 and text[k] == ",":
+        return text[:k] + text[end:], True
+    return text[:start] + text[end:], True
 
 
 def splice_toml(text: str, key: str, block: dict, array: bool = False) -> str:
@@ -224,6 +327,10 @@ def plan(key: str) -> tuple[pathlib.Path, str, str]:
     new = (splice_json(old, parent, "dia", build())
            if fmt in ("json", "jsonc")
            else splice_toml(old, "dia", build(), array=(fmt == "toml-array")))
+    if fmt == "json" and parent:
+        # Migrate, not duplicate: a root-level "dia" written by an older register.py is invisible
+        # to the harness, so it is removed while the correct entry is written.
+        new, _removed = strip_root_key(new, "dia")
     if new == old:
         return path, old, old
     validate(fmt, new)
@@ -282,12 +389,33 @@ def _has_dia_json(obj: object) -> bool:
     return False
 
 
-def already(path: pathlib.Path) -> bool:
+def _has_dia_at(obj: object, parent: tuple[str, ...]) -> bool:
+    """Our entry at exactly the path the harness reads, not anywhere else in the file.
+
+    This is the guard the defect needed: a root-level `"dia"` parses fine and `_has_dia_json`
+    finds it, so the check confirmed the mistake. Claude Code reads `mcpServers.dia`.
+    """
+    node = obj
+    for k in parent:
+        if not isinstance(node, dict):
+            return False
+        node = node.get(k)
+    if not isinstance(node, dict):
+        return False
+    dia = node.get("dia")
+    return isinstance(dia, dict) and "command" in dia
+
+
+def already(path: pathlib.Path, parent: tuple[str, ...] | None = None) -> bool:
     """True only when the dia entry is really there and the file still parses.
 
     The first version of this searched for the text `"dia":` anywhere, so a config whose value was
     `"dia": BROKEN` reported "already present" and setup.py walked away from a file it should have
     refused. A guard that answers "done" for an unreadable file is worse than no guard.
+
+    `parent` is the chain the harness actually reads. Pass it (as `--check`, `--doctor` and the
+    writer do) and the answer is exact - so a root-level `"dia"` no longer counts. Leave it out
+    and the old any-depth search runs, which is what a caller without a harness key gets.
     """
     try:
         text = path.read_text(encoding="utf-8", errors="replace")
@@ -297,7 +425,8 @@ def already(path: pathlib.Path) -> bool:
         if text.lstrip().startswith("{"):
             stripped = re.sub(r"(?m)^\s*//.*$", "", text)
             stripped = re.sub(r"/\*.*?\*/", "", stripped, flags=re.S)
-            return _has_dia_json(json.loads(re.sub(r",(\s*[}\]])", r"\1", stripped)))
+            obj = json.loads(re.sub(r",(\s*[}\]])", r"\1", stripped))
+            return _has_dia_at(obj, parent) if parent is not None else _has_dia_json(obj)
         if re.search(r"(?m)^\[\[?mcp_servers", text):
             try:
                 import tomllib  # Python 3.11+
@@ -340,7 +469,7 @@ def cmd_check() -> int:
     for b in bad:
         print(f"REFUSED {b}")
     rc = 1 if bad else 0
-    for key, (_p, fmt, _parent, _build, proved, _note) in HARNESSES.items():
+    for key, (_p, fmt, parent, _build, proved, _note) in HARNESSES.items():
         where = find(key)
         if where is None:
             if fmt in ("cli", "none", "yaml"):
@@ -348,7 +477,7 @@ def cmd_check() -> int:
             else:
                 print(f"{key:15} not installed")
             continue
-        print(f"{key:15} {'dia present' if already(where) else 'NO dia entry'}")
+        print(f"{key:15} {'dia present' if already(where, parent) else 'NO dia entry'}")
     return rc
 
 
@@ -398,10 +527,10 @@ def cmd_doctor() -> int:
     print("extension")
     print("  [--] not checked from here: it is a click in Dia (chrome://extensions, Developer mode, Load unpacked)")
     print("harnesses")
-    for key, (_p, fmt, _parent, _build, _proved, _note) in HARNESSES.items():
+    for key, (_p, fmt, parent, _build, _proved, _note) in HARNESSES.items():
         where = find(key)
         if where is not None:
-            print(f"  {'OK ' if already(where) else 'NONE'}  {key}")
+            print(f"  {'OK ' if already(where, parent) else 'NONE'}  {key}")
     return 1 if faults else 0
 
 
@@ -418,6 +547,7 @@ def cmd_write(keys: list[str], dry: bool, force: bool) -> int:
             rc = 2
             continue
         fmt = HARNESSES[key][1]
+        parent = HARNESSES[key][2]
         proved = HARNESSES[key][4]
         note = HARNESSES[key][5]
         if fmt == "cli":
@@ -432,7 +562,7 @@ def cmd_write(keys: list[str], dry: bool, force: bool) -> int:
             rc = 1
             continue
         path = find(key)
-        if path is not None and already(path):
+        if path is not None and already(path, parent):
             print(f"{key}: already registered in {path}")
             continue
         try:
@@ -444,14 +574,22 @@ def cmd_write(keys: list[str], dry: bool, force: bool) -> int:
         if old == new:
             print(f"{key}: already registered in {path}")
             continue
+        # A root-level "dia" left by an older register.py: the write migrates it away.
+        migrated = fmt == "json" and bool(parent) and root_key_span(old, "dia") is not None
         if dry:
             print(f"{key}: would write {path}")
+            if migrated:
+                print(f'{key}: would also remove a stray root-level "dia" - '
+                      f'this harness reads it under {".".join(parent)}')
             for line in difflib.unified_diff(old.splitlines(), new.splitlines(),
                                              "before", "after", lineterm="", n=1):
                 print("  " + mask(line))
             continue
         bak = write_with_backup(path, new)
         print(f"{key}: registered in {path} (backup {bak.name})")
+        if migrated:
+            print(f'{key}: removed a stray root-level "dia" - '
+                  f'this harness reads it under {".".join(parent)}')
     return rc
 
 

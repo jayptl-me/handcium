@@ -176,5 +176,101 @@ class WriteRefusalPointsTheWay(unittest.TestCase):
         self.assertNotIn("is opencode installed", text)
 
 
+class ClaudeWritesWhereClaudeReads(unittest.TestCase):
+    """The defect: `tools/register.py` gave `claude` an empty parent chain, so it wrote `"dia"` at
+    the root of ~/.claude.json. Claude Code 2.1.335 reads `mcpServers.dia` and reported "No MCP
+    servers configured" while `--check` said "dia present" - it found the key it had just made
+    (measured on mini-arm, 3 Dec 2026, dia-agent/research/2026-12-03/harness-calls.md).
+    """
+
+    def setUp(self) -> None:
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.p = pathlib.Path(self.dir.name) / ".claude.json"
+
+    def _write(self, initial: str) -> str:
+        self.p.write_text(initial, encoding="utf-8")
+        with mock.patch.object(reg, "verify", return_value=[]), \
+                mock.patch.object(reg, "find", return_value=self.p), \
+                contextlib.redirect_stdout(io.StringIO()):
+            rc = reg.cmd_write(["claude"], dry=False, force=False)
+        self.assertEqual(rc, 0)
+        return self.p.read_text(encoding="utf-8")
+
+    def test_writes_mcpservers_dia_and_no_root_dia(self) -> None:
+        after = json.loads(self._write('{"theme":"dark"}\n'))
+        self.assertIn("mcpServers", after, "Claude Code reads mcpServers.dia")
+        self.assertIn("dia", after["mcpServers"])
+        self.assertNotIn("dia", after, "a root-level dia is invisible to Claude Code - never write one")
+
+    def test_stray_root_dia_is_reported_removed_and_backed_up(self) -> None:
+        initial = ('{"theme":"dark","dia":{"type":"stdio","command":"/old/py",'
+                   '"args":["/old/mcp_server.py"]},"editor":"vim"}\n')
+        self.p.write_text(initial, encoding="utf-8")
+        out = io.StringIO()
+        with mock.patch.object(reg, "verify", return_value=[]), \
+                mock.patch.object(reg, "find", return_value=self.p), \
+                contextlib.redirect_stdout(out):
+            rc = reg.cmd_write(["claude"], dry=False, force=False)
+        self.assertEqual(rc, 0)
+        after_text = self.p.read_text(encoding="utf-8")
+        after = json.loads(after_text)
+        self.assertNotIn("dia", after, "the stray root entry is migrated away, not duplicated")
+        self.assertEqual(after["mcpServers"]["dia"], reg._block_stdio())
+        self.assertIn('"theme":"dark"', after_text, "other keys survive byte-identically")
+        self.assertIn('"editor":"vim"', after_text, "other keys survive byte-identically")
+        backups = list(pathlib.Path(self.dir.name).glob(".claude.json.bak-dia-*"))
+        self.assertEqual(len(backups), 1, "the file's own backup convention, one per run")
+        self.assertEqual(json.loads(backups[0].read_text(encoding="utf-8")), json.loads(initial),
+                         "the backup is the exact pre-write file")
+        self.assertIn("removed a stray root-level", out.getvalue(), "the write says what it did")
+
+
+class CheckReadsThePathTheHarnessReads(unittest.TestCase):
+    """`--check` must fail on the exact state that fooled it: a root-level `dia`."""
+
+    def _run_check(self, body: str) -> str:
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        p = pathlib.Path(d.name) / ".claude.json"
+        p.write_text(body, encoding="utf-8")
+        out = io.StringIO()
+        with mock.patch.object(reg, "verify", return_value=[]), \
+                mock.patch.object(reg, "find",
+                                  side_effect=lambda k: p if k == "claude" else None), \
+                contextlib.redirect_stdout(out):
+            rc = reg.cmd_check()
+        self.assertEqual(rc, 0, "the exit-code shape is unchanged: only verify faults redden it")
+        return next(line for line in out.getvalue().splitlines() if line.startswith("claude "))
+
+    def test_root_only_dia_is_not_present(self) -> None:
+        line = self._run_check('{"dia":{"type":"stdio","command":"/x/py","args":["/x/s.py"]}}')
+        self.assertIn("NO dia entry", line, "the check fails on the state that fooled it")
+
+    def test_mcpservers_dia_is_present(self) -> None:
+        line = self._run_check('{"mcpServers":{"dia":{"type":"stdio","command":"/x/py",'
+                               '"args":["/x/s.py"]}}}')
+        self.assertIn("dia present", line)
+
+
+class OtherHarnessPathsUnchanged(unittest.TestCase):
+    """One assertion each, so a later refactor cannot silently move a written path."""
+
+    def test_every_other_path(self) -> None:
+        self.assertEqual(reg.HARNESSES["opencode"][2], ("mcp", "servers"))
+        self.assertEqual(reg.HARNESSES["kilo"][2], ("mcp",))
+        self.assertEqual(reg.HARNESSES["codex"][2], ("mcp_servers",))
+        self.assertEqual(reg.HARNESSES["antigravity"][2], ("mcpServers",))
+        self.assertEqual(reg.HARNESSES["hermes"][2], ())
+        self.assertEqual(reg.HARNESSES["zed"][2], ("context_servers",))
+        self.assertEqual(reg.HARNESSES["vibe"][2], ("mcp_servers",))
+        self.assertEqual(reg.HARNESSES["cursor"][2], ("mcpServers",))
+        self.assertEqual(reg.HARNESSES["sixth"][2], ("mcpServers",))
+        self.assertEqual(reg.HARNESSES["muse"][2], ("mcpServers",))
+        self.assertEqual(reg.HARNESSES["claude-desktop"][2], ("mcpServers",))
+        self.assertEqual(reg.HARNESSES["devin"][2], ())
+        self.assertEqual(reg.HARNESSES["goose"][2], ())
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
