@@ -8,7 +8,7 @@ import { expect, test } from "bun:test";
 import { domActRefusal, isDomActSite, DOM_ACT_TOOLS, DOM_ACT_ORIGINS, domActBatchRefusal } from "../extension/dom-act-guard.js";
 
 test("only app.devin.ai over https is an allowed site", () => {
-  expect(isDomActSite("https://app.devin.ai/org/jayptl-me/settings")).toBe(true);
+  expect(isDomActSite("https://app.devin.ai/org/example/settings")).toBe(true);
   expect(isDomActSite("https://app.devin.ai/")).toBe(true);
   expect(isDomActSite("https://app.devin.ai.evil.test/settings")).toBe(false);
   expect(isDomActSite("http://app.devin.ai/settings")).toBe(false);

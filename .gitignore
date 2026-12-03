@@ -22,3 +22,8 @@ extension/bridge-token.txt
 # editor
 .idea/
 .vscode/
+
+# working notes, not part of the tool (untracked 3 Dec 2026; files stay on disk)
+research/
+pm/
+HARDENING-PROOF.md

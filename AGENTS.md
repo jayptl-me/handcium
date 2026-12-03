@@ -457,7 +457,7 @@ Both passes were read-only, with Jay's own logged-in session, about 40 actions e
 account is on "Lights out", a site setting, so `prefers-color-scheme` cannot produce a light
 capture — the phone pair came back byte-identical and only two honest captures were kept.
 
-**Instagram.** `/jayptl.me/saved/` is full, and the first reading in this session said it was empty.
+**Instagram.** `<your-profile>/saved/` is full, and the first reading in this session said it was empty.
 That was wrong and is worth keeping as a lesson: **Instagram builds the collection list only when it
 is scrolled into view.** Reading `document.body.innerText` at scroll 0 returns the profile header and
 a "+ New Collection" button and nothing else, which looks exactly like an empty shelf. Jay corrected

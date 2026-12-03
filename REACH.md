@@ -9,7 +9,7 @@ its own tab.
 
 | piece | where | who starts it |
 |---|---|---|
-| The bridge | `tools/bridge.py serve`, launch agent `me.jayptl.dia-bridge`, `127.0.0.1:9777`, token in `.bridge-token` | macOS, at login, and it stays up |
+| The bridge | `tools/bridge.py serve`, launch agent `me.jayptl.dia-bridge` (the author's; your label will differ), `127.0.0.1:9777`, token in `.bridge-token` | macOS, at login, and it stays up |
 | The extension | `extension/` loaded unpacked in **the Dia Jay is already signed into** | Jay, once |
 | A server per agent | `mcp_server.py` over stdio | the agent's harness, when the session opens |
 | The chat harness | `dia-agent/` (its own `mcp.py`, `turn.py`) | the probes, and the web-brain loop |
@@ -28,8 +28,8 @@ One entry, absolute paths, no arguments, no environment:
       "dia": {
         "type": "local",
         "command": [
-          "/Users/jay/Development/Projects/PersonalProjects/dia-mcp/.venv/bin/python",
-          "/Users/jay/Development/Projects/PersonalProjects/dia-mcp/mcp_server.py"
+          "/path/to/dia-mcp/.venv/bin/python",
+          "/path/to/dia-mcp/mcp_server.py"
         ]
       }
     }
@@ -118,7 +118,7 @@ Still the rule for anything the registrar does not know: **copy the block from t
 5. **A click is not a send.** Report ok only on a page witness (composer cleared, URL moved, stop
    control up).
 6. **The Mac does not compute.** The bridge is a local socket; probes that render, build or grade go
-   to mini-arm.
+   to a second machine over ssh.
 
 ## How the next agent finds this without being told
 
@@ -135,8 +135,8 @@ Codex, `~/.codex/config.toml`:
 
 ```toml
 [mcp_servers.dia]
-command = "/Users/jay/Development/Projects/PersonalProjects/dia-mcp/.venv/bin/python"
-args = ["/Users/jay/Development/Projects/PersonalProjects/dia-mcp/mcp_server.py"]
+command = "/path/to/dia-mcp/.venv/bin/python"
+args = ["/path/to/dia-mcp/mcp_server.py"]
 ```
 
 Claude Code (`~/.claude.json` → `mcpServers`), Kilo (`~/.config/kilo/kilo.jsonc` → `mcp`),
@@ -147,8 +147,8 @@ its own CLI, not by hand:
 
 ```
 hermes mcp add dia --connect-timeout 60 \
-  --command /Users/jay/Development/Projects/PersonalProjects/dia-mcp/.venv/bin/python \
-  --args /Users/jay/Development/Projects/PersonalProjects/dia-mcp/mcp_server.py
+  --command /path/to/dia-mcp/.venv/bin/python \
+  --args /path/to/dia-mcp/mcp_server.py
 ```
 
 Every write made a backup beside the file (`*.bak-dia-20261202-2130`). The command line itself is

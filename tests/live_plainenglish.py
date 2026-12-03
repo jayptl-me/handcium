@@ -6,13 +6,15 @@ back, so the claim "it matches without a model" has a receipt rather than a
 passed unit test.
 """
 import json
+import pathlib
 import sys
 
-sys.path.insert(0, "/Users/jay/.hermes/tools/dia-mcp")
+HERE = pathlib.Path(__file__).resolve().parents[1]   # the repo this test lives in
+sys.path.insert(0, str(HERE))
 import plainenglish as pe
 
-FIX = "file:///Users/jay/.hermes/tools/dia-mcp/tests/fixtures/elements.html"
-THEME = "file:///Users/jay/.hermes/tools/dia-mcp/tests/fixtures/theme.html"
+FIX = (HERE / "tests/fixtures/elements.html").as_uri()
+THEME = (HERE / "tests/fixtures/theme.html").as_uri()
 
 
 def show(label, value):
