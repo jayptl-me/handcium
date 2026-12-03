@@ -217,8 +217,11 @@ Five traps, all measured:
   2026 are why this is enforced in the tool and not only written down. Guards:
   `dia-agent/probe_windows.py`, `dia-agent/probe_window_cap.py`. Ownership lives in
   `chrome.storage.local` (session storage forgot its own window across a reload, measured
-  3 Dec 2026), and `tidy_windows` with `orphans:true` reports and closes an unfocused
-  single-tab shell nobody owns.
+  3 Dec 2026). A new window is born on `extension/shell.html`, not `about:blank`, so a shell
+  left by a crash is provably ours. `tidy_windows {orphans:true}` closes such a window only
+  when its tab is a page **this extension serves**; a New Tab, `about:blank` or Dia's start
+  page is reported and left alone, because in any other Chromium one of those is a window a
+  person just opened (`extension/page-kind.js`, 3 Dec 2026).
 - **A freshly created tab has no URL yet.** `chrome.tabs.create` resolves before the
   navigation commits, so attaching immediately failed with "cannot attach to unknown"; `attach`
   now waits up to 3 s for the URL to appear.

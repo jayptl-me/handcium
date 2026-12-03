@@ -1,7 +1,7 @@
 // BUILD is stamped into every status reply so a test can tell a freshly
 // reloaded worker from the old one still answering. Bump it on every change
 // that a test depends on.
-const BUILD = '2026-11-28-wa-tools';
+const BUILD = '2026-12-03-orphan-scope';
 
 // Dia Live Bridge — command channel.
 // The extension long-polls the local bridge for commands and executes them against a
@@ -25,8 +25,12 @@ const BUILD = '2026-11-28-wa-tools';
 import { batchRefusal, isWhatsAppUrl, needsWhatsAppPage } from './whatsapp-guard.js';
 import { domActRefusal, domActBatchRefusal, DOM_ACT_ORIGINS } from './dom-act-guard.js';
 import { commandLimitMs, frozenTabRefusal, runWithLimit } from './run-limits.js';
+import { isEmptyShell, isWebPage, pageKind, isClosableOrphan } from './page-kind.js';
 
 const BRIDGE = 'http://127.0.0.1:9777';
+// Our own pages, so a window holding one of them can be told from a person's window.
+const OUR_ORIGIN = chrome.runtime.getURL('');
+const SHELL_URL = chrome.runtime.getURL('shell.html');
 // Local bridge secret: read from bridge-token.txt beside this file, which is gitignored
 // and written by tools/rotate-token.py. A missing or empty file leaves the token blank and
 // the bridge refuses every call, which is the safe way to be wrong. Read lazily on first
@@ -606,7 +610,7 @@ async function run(cmd) {
     case 'claim': {
       // Background by default: an agent never takes the owner's screen unless asked.
       const tab = await chrome.tabs.create({
-        url: cmd.url || 'about:blank',
+        url: cmd.url || SHELL_URL,
         active: cmd.active === true,
         ...(cmd.windowId != null ? { windowId: cmd.windowId } : {}),
       });
@@ -617,7 +621,7 @@ async function run(cmd) {
       if (cmd.windowId != null) {
         const sibs = await chrome.tabs.query({ windowId: cmd.windowId }).catch(() => []);
         for (const s of sibs) {
-          if (s.id !== tab.id && ownedTabs.has(s.id) && (s.url || '') === 'about:blank') {
+          if (s.id !== tab.id && ownedTabs.has(s.id) && isEmptyShell(s.url, OUR_ORIGIN)) {
             ownedTabs.delete(s.id);
             try { await chrome.tabs.remove(s.id); } catch (e) {}
           }
@@ -641,7 +645,7 @@ async function run(cmd) {
         } catch (e) { ownedWindows.delete(id); saveOwned(); }
       }
       const win = await chrome.windows.create({
-        url: cmd.url || 'about:blank',
+        url: cmd.url || SHELL_URL,
         focused: false,
         width: 1100,
         height: 800,
@@ -674,7 +678,7 @@ async function run(cmd) {
         };
       }
       const win = await chrome.windows.create({
-        url: cmd.url || 'about:blank',
+        url: cmd.url || SHELL_URL,
         focused: cmd.focus === true,
         width: cmd.width || 900,
         height: cmd.height || 600,
@@ -698,14 +702,11 @@ async function run(cmd) {
           const win = await chrome.windows.get(wid, { populate: true });
           const tabs = win.tabs || [];
           const his = tabs.filter((t) => !ownedTabs.has(t.id));
-          // Empty means: every tab in it is ours and none is a real page. Covers about:blank,
-          // Dia's start page, and the chrome-extension:// URL that a tab left parked can report
-          // (seen 3 Dec 2026 — one window held `chrome-extension://<id>/claude` and survived a
-          // tidy that only knew about start pages). An http/https/file page is never "empty".
-          const empty = tabs.every((t) => {
-            const u = t.url || '';
-            return ownedTabs.has(t.id) && !/^(https?|file):/i.test(u);
-          });
+          // Empty means: every tab in it is ours and none holds a real page. Covers about:blank,
+          // Dia's start page, and the chrome-extension:// URL a parked tab can report (seen 3 Dec
+          // 2026). The window is ours and so are its tabs, so any browser page counts as empty
+          // here; the sweep of windows we do NOT remember is narrower (page-kind.js).
+          const empty = tabs.every((t) => ownedTabs.has(t.id) && !isWebPage(t.url));
           if (his.length === 0 && empty) {
             for (const t of tabs) ownedTabs.delete(t.id);
             ownedWindows.delete(wid);
@@ -719,20 +720,23 @@ async function run(cmd) {
         }
       }
       // Windows nobody remembers making, holding one tab that is not a real page: the shell a
-      // crashed or pre-reload run leaves. Reported always; closed only on `orphans:true`, and
-      // never when it is the window in front (that is Jay's, just opened).
+      // crashed or pre-reload run leaves. Reported always; closed only on `orphans:true`, never
+      // when it is the window in front, and only when the tab is a page THIS extension serves
+      // (`shell.html`). about:blank, a New Tab and Dia's start page are reported and left alone:
+      // in any browser those can be a window a person just opened (page-kind.js, 3 Dec 2026).
       const orphans = [];
       for (const w of await chrome.windows.getAll({ populate: true })) {
         if (ownedWindows.has(w.id)) continue;
         const tabs = w.tabs || [];
         if (tabs.length !== 1) continue;
         const u = tabs[0].url || '';
-        if (/^(https?|file):/i.test(u)) continue;
-        orphans.push({ windowId: w.id, tabId: tabs[0].id, url: u, focused: !!w.focused });
+        if (isWebPage(u)) continue;
+        orphans.push({ windowId: w.id, tabId: tabs[0].id, url: u, focused: !!w.focused,
+                       kind: pageKind(u, OUR_ORIGIN), closable: isClosableOrphan(u, OUR_ORIGIN) });
       }
       if (cmd.orphans === true) {
         for (const o of orphans) {
-          if (o.focused) continue;
+          if (o.focused || !o.closable) continue;
           try {
             ownedTabs.delete(o.tabId);
             saveOwned();
@@ -828,7 +832,7 @@ async function run(cmd) {
           ownedWindows.delete(id);
         }
         if (windowId == null) {
-          const win = await chrome.windows.create({ url: 'about:blank', focused: false,
+          const win = await chrome.windows.create({ url: SHELL_URL, focused: false,
                                                     width: 1100, height: 800 });
           ownedWindows.add(win.id);
           windowId = win.id;
@@ -844,7 +848,7 @@ async function run(cmd) {
       // Drop the about:blank a fresh window is born with, so it cannot keep the window alive.
       const sibs = await chrome.tabs.query({ windowId }).catch(() => []);
       for (const s of sibs) {
-        if (s.id !== tab.id && ownedTabs.has(s.id) && (s.url || '') === 'about:blank') {
+        if (s.id !== tab.id && ownedTabs.has(s.id) && isEmptyShell(s.url, OUR_ORIGIN)) {
           ownedTabs.delete(s.id);
           try { await chrome.tabs.remove(s.id); } catch (e) {}
         }
