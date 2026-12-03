@@ -6,7 +6,7 @@
 // "which build is running" on 3 Dec 2026 and a live sweep contradicted the
 // code on disk. The `status` reply's `browser` field is the second,
 // shape-level way to tell them apart; this string is the first.
-const BUILD = '2026-12-03-window-lease';
+const BUILD = '2026-12-03-window-claim';
 
 // Dia Live Bridge — command channel.
 // The extension long-polls the local bridge for commands and executes them against a
@@ -31,7 +31,7 @@ import { batchRefusal, isWhatsAppUrl, needsWhatsAppPage } from './whatsapp-guard
 import { domActRefusal, domActBatchRefusal, DOM_ACT_ORIGINS } from './dom-act-guard.js';
 import { commandLimitMs, frozenTabRefusal, runWithLimit } from './run-limits.js';
 import { isEmptyShell, isWebPage, pageKind, isClosableOrphan, tidyDecision } from './page-kind.js';
-import { releaseWindow } from './window-lease.js';
+import { loadClaimedWindows, releaseWindow } from './window-lease.js';
 
 const BRIDGE = 'http://127.0.0.1:9777';
 // Our own pages, so a window holding one of them can be told from a person's window.
@@ -78,10 +78,14 @@ const ownedWindows = new Set();
 const ownedReady = chrome.storage.local.get(['ownedTabs', 'ownedWindows'])
   .then(async (v) => {
     for (const id of (v && v.ownedTabs) || []) ownedTabs.add(id);
-    for (const id of (v && v.ownedWindows) || []) {
-      const win = await chrome.windows.get(id).catch(() => null);
-      if (win) ownedWindows.add(id);
-    }
+    // A stored window id is a claim only while one of its tabs is still ours (3 Dec 2026:
+    // window 489959722 was listed as ours with four of Jay's tabs in it, so `new_window`
+    // refused him a window and `tidy_windows` called his window ours). Dropping the id never
+    // touches the screen - it only stops us claiming a window we no longer hold. It is also
+    // what lets the orphan sweep see a shell Dia parked a start page in, since that sweep skips
+    // any window still in `ownedWindows`.
+    for (const id of await loadClaimedWindows(chrome, (v && v.ownedWindows) || [],
+                                              (t) => ownedTabs.has(t))) ownedWindows.add(id);
     // Tab ids are reused across a browser restart, so a stored id that no longer exists must
     // be dropped too, or one of Jay's tabs can later wear it and count as ours.
     const live = new Set((await chrome.tabs.query({})).map((t) => t.id));

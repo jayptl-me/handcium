@@ -36,6 +36,45 @@ export function releaseDecision(tabs, isOurs, ourOrigin) {
 }
 
 /**
+ * Is this window still ours? A stored window id is a claim, and a claim with none of our tabs
+ * in it is not a claim (3 Dec 2026). Live: window 489959722 sat in `ownedWindows` while all
+ * four of its tabs were Jay's (PrimeVideo, two billing consoles, a cloud console), because the
+ * load path re-added every stored id the browser still answered for. `new_window` then refused
+ * him a window and `tidy_windows` listed his window as ours; only `close_window`'s tab check
+ * kept him safe, by accident.
+ *
+ * Deciding on tabs, not on the window, is what makes the orphan sweep work: Dia parks a
+ * `chrome://start-page` tab in a window whose last tab closed, so a shell a crashed run left
+ * has no tab of ours and is dropped here - which is exactly what lets the orphan sweep see it
+ * (`background.js` skips anything still in `ownedWindows`) instead of being hidden by a claim
+ * nobody holds. A live session's window still holds its claimed tab, so a reload mid-run keeps
+ * its lease. Dropping a flag never touches the screen; the caller only forgets the window.
+ */
+export function isClaimedWindow(tabs, isOurs) {
+  for (const t of tabs || []) if (isOurs(t.id)) return true;
+  return false;
+}
+
+/**
+ * The load path, pure enough to test with a fake browser: given the stored ids and a
+ * chrome-like `{windows: {get}}`, return only the ids still worth claiming. Never throws for a
+ * window that is gone (that is already a dropped claim) and never closes anything.
+ */
+export async function loadClaimedWindows(chromeApi, storedIds, isOurs) {
+  const kept = [];
+  for (const id of storedIds || []) {
+    let win;
+    try {
+      win = await chromeApi.windows.get(id, { populate: true });
+    } catch (e) {
+      continue;
+    }
+    if (win && isClaimedWindow(win.tabs || [], isOurs)) kept.push(id);
+  }
+  return kept;
+}
+
+/**
  * Give the leased window back, called from `release` after our tabs are closed. Never throws:
  * a window that is already gone, or one the browser refuses, is reported in the reply rather
  * than failing a release whose tabs did close.

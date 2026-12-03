@@ -12,7 +12,13 @@
 //
 // Run with: bun test tests/window_lease.test.ts
 import { expect, test } from "bun:test";
-import { releaseDecision, releaseWindow } from "../extension/window-lease.js";
+import { readFileSync } from "node:fs";
+import {
+  isClaimedWindow,
+  loadClaimedWindows,
+  releaseDecision,
+  releaseWindow,
+} from "../extension/window-lease.js";
 
 const OUR_ORIGIN = "chrome-extension://abcdefghijklmnop/";
 const START_PAGE = "chrome://start-page/7FA3C0C5-2023-4E0F";
@@ -122,6 +128,64 @@ test("a window that is already gone is reported, not thrown", async () => {
   const lease = await releaseWindow(b.api, 404, { ownedTabs: new Set(), ownedWindows: new Set(), ourOrigin: OUR_ORIGIN });
   expect(lease.windowRemoved).toBe(false);
   expect(b.removed).toEqual([]);
+});
+
+test("the claim, as a table: a window holding none of our tabs is not ours", () => {
+  const t = (id: number) => ({ id });
+  const ours = new Set([2]);
+  const isOurs = (id: number) => ours.has(id);
+
+  // The live defect, 3 Dec 2026: window 489959722, four tabs, every one of them Jay's.
+  expect(isClaimedWindow([t(10), t(11), t(12), t(13)], isOurs)).toBe(false);
+
+  // One of ours among three of his is still a claim: our tab is in that window.
+  expect(isClaimedWindow([t(10), t(2), t(12)], isOurs)).toBe(true);
+
+  // Empty, and a window whose tab list could not be read, hold no claim either.
+  expect(isClaimedWindow([], isOurs)).toBe(false);
+  expect(isClaimedWindow(undefined as any, isOurs)).toBe(false);
+});
+
+test("the load path asks the predicate, not the browser alone", () => {
+  // Reverting the load path to "the browser still has this window, so it is ours" must fail
+  // here: that is the line that put window 489959722 in `ownedWindows` with four of Jay's tabs.
+  const src = readFileSync(new URL("../extension/background.js", import.meta.url), "utf8");
+  expect(src).toContain("loadClaimedWindows(chrome, (v && v.ownedWindows) || [],");
+  expect(src).not.toMatch(/if \(win\) ownedWindows\.add\(id\);|if \(win\)\s*ownedWindows\.add\(id\)/);
+});
+
+test("at load a stranger's window is dropped, and a window holding our tab stays", async () => {
+  const b = fakeBrowser();
+
+  // A live lease: our shell tab in the window `claim` handed out.
+  const leased = await b.api.windows.create();
+  const oursTab = await b.api.tabs.create({ windowId: leased.id, url: OUR_ORIGIN + "shell.html" });
+  const ownedTabs = new Set([oursTab.id]);
+
+  // Jay's window: four real pages and no tab of ours (the shape found live).
+  const his = await b.api.windows.create();
+  for (const url of ["https://primevideo.com/", "https://sandbase.ai/billing",
+                     "https://kiro.dev/usage", "https://verda.com/console"]) {
+    await b.api.tabs.create({ windowId: his.id, url });
+  }
+
+  const isOurs = (id: number) => ownedTabs.has(id);
+
+  // Only his window stored: the load path keeps nothing, so `ownedWindows` ends empty.
+  const dropped = await loadClaimedWindows(b.api, [his.id], isOurs);
+  const afterDropped = new Set(dropped);
+  expect(dropped).toEqual([]);
+  expect(afterDropped.size).toBe(0);
+
+  // Both stored, plus an id the browser no longer has: only the leased window survives.
+  const kept = await loadClaimedWindows(b.api, [leased.id, his.id, 999], isOurs);
+  const afterKept = new Set(kept);
+  expect(kept).toEqual([leased.id]);
+  expect(afterKept.size).toBe(1);
+
+  // Dropping a claim forgets a window; it never closes one.
+  expect(b.removed).toEqual([]);
+  expect(b.wins.size).toBe(2);
 });
 
 test("the decision, as a table: ours, our shell, Dia's parked start page - and nothing else", () => {
