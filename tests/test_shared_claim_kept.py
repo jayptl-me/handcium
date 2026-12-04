@@ -82,9 +82,14 @@ check("the claim is only dropped after releaseDecision answered",
 # the box). A row that cannot go green is a bug in the test; a row that goes green against
 # nothing is worse, which is why the empty-slice row is checked first.
 refusal_start = body.index("if (!decision.remove) {")
-refusal = body[refusal_start: body.index("ownedWindows.delete(windowId);", refusal_start)]
-check("the refusal block was found, and the slice is not empty",
-      len(refusal) > 100, "the slice is %d chars" % len(refusal))
+# To the END of the function, not to the next delete. Twice now an end boundary cost a grade:
+# first the first `ownedWindows.delete` in the function (which sits above `let win`), then the
+# delete INSIDE the refusal block itself - a slice that stops at a token cannot assert on it.
+# The rows below name exact statements, so a tail cannot make them pass by accident.
+refusal = body[refusal_start:]
+check("the refusal block was found, and the slice includes its delete",
+      "if (!sharedWith.length) ownedWindows.delete(windowId);" in refusal,
+      "the slice is %d chars and does not carry the conditional delete" % len(refusal))
 check("a refusal computes which kept tabs belong to another agent",
       "owners.has(id) && owners.get(id) !== agent" in refusal, refusal.strip()[:160])
 check("and keeps the claim when there are any",
