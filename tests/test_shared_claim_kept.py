@@ -74,7 +74,17 @@ check("the claim is only dropped after releaseDecision answered",
       body.index("releaseDecision(") < body.index("if (!decision.remove)"), "")
 
 # 3. a refusal keeps it while another agent's tab is in the window
-refusal = body[body.index("if (!decision.remove) {"): body.index("ownedWindows.delete(windowId);")]
+#
+# The slice starts AT the refusal block and stops at the next delete AFTER it. An earlier
+# version sliced from the refusal block to the FIRST delete in the function, which sits above
+# `let win` (the "window is already gone" path) - so the slice was backwards and empty, every
+# row below asserted against "", and the suite was red on correct code (4 Dec 2026, found on
+# the box). A row that cannot go green is a bug in the test; a row that goes green against
+# nothing is worse, which is why the empty-slice row is checked first.
+refusal_start = body.index("if (!decision.remove) {")
+refusal = body[refusal_start: body.index("ownedWindows.delete(windowId);", refusal_start)]
+check("the refusal block was found, and the slice is not empty",
+      len(refusal) > 100, "the slice is %d chars" % len(refusal))
 check("a refusal computes which kept tabs belong to another agent",
       "owners.has(id) && owners.get(id) !== agent" in refusal, refusal.strip()[:160])
 check("and keeps the claim when there are any",
