@@ -128,6 +128,22 @@ def ok(name: str, res: dict, detail: str = "") -> bool:
     return good
 
 
+def http_status(value: object) -> int | None:
+    """The HTTP status the page or the network reader reported, or None.
+
+    A delivered command is not a completed fetch. The page answers with `r.status`, or with
+    `ERR ...` text when the browser blocked it, and a captured request carries no status when
+    no response was ever read. Only a numeric status counts as a completed round trip.
+    """
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, str) and value.strip().isdigit():
+        value = int(value.strip())
+    if isinstance(value, int) and 100 <= value <= 599:
+        return value
+    return None
+
+
 def no_extension(res: dict) -> bool:
     """A bridge that is up with nothing polling it: Dia's extension is not loaded, so it all waits."""
     err = str(res.get("error") or "").lower()
@@ -217,15 +233,35 @@ def _checks(results: list[bool]) -> None:
 
     # Network: fire a same-origin request, then read it back plus its body.
     res = call({"type": "eval", "expression": f"fetch(location.pathname + '?dia-probe=1', {{cache:'no-store'}}).then(r=>r.status).catch(e=>'ERR '+e)", "awaitPromise": True})
-    results.append(ok("fetch completes on focused tab", res, str((res.get("result") or {}).get("value"))[:40]))
+    value = (res.get("result") or {}).get("value") if res.get("ok") else None
+    status = http_status(value)
+    if not res.get("ok"):
+        # The command never reached the page: report the bridge's own error, unchanged.
+        results.append(ok("fetch completes on focused tab", res))
+    elif status is None:
+        # A delivered command is not a completed fetch - the page's own answer is the check.
+        # The error text is the useful line, so print it rather than swallow it.
+        results.append(ok("fetch completes on focused tab",
+                          {"ok": False, "error": "the page returned no HTTP status"},
+                          str(value)[:40]))
+    else:
+        results.append(ok("fetch completes on focused tab", res, str(value)[:40]))
 
     time.sleep(1)
     res = call({"type": "network", "limit": 20})
     reqs = (res.get("result") or {}).get("requests") or []
-    with_body = [r for r in reqs if r.get("status") == 200]
-    probe = [r for r in with_body if "dia-probe=1" in str(r.get("url"))]
-    target = (probe or with_body[-1:] or [r for r in reversed(reqs) if r.get("status")] or [None])[-1]
-    results.append(ok("network capture", res, f"{len(reqs)} requests; last with status={str((target or {}).get('url'))[:60]} status={(target or {}).get('status')}"))
+    with_status = [r for r in reqs if http_status(r.get("status")) is not None]
+    probe = [r for r in with_status if "dia-probe=1" in str(r.get("url"))]
+    target = (probe or with_status[-1:] or [None])[-1]
+    if not res.get("ok"):
+        results.append(ok("network capture", res))
+    elif not with_status:
+        # Counting requests is not capturing one: a request with no status has no response behind it.
+        results.append(ok("network capture",
+                          {"ok": False, "error": "no captured request carries an HTTP status"},
+                          f"{len(reqs)} requests; no response was captured"))
+    else:
+        results.append(ok("network capture", res, f"{len(reqs)} requests; last with status={str(target.get('url'))[:60]} status={(target or {}).get('status')}"))
 
     # Service-worker-served responses on a page we do not own can refuse bodies, so
     # verify body retrieval on a tab this test opens and closes itself.

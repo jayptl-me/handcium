@@ -97,6 +97,10 @@ def everything_works(cmd: dict) -> dict:
     if kind == "snapshot":
         return {"ok": True, "result": {"elements": []}}
     if kind == "eval":
+        if "dia-probe=1" in expr:
+            # A healthy page answers its own fetch with a status; before the fix this row
+            # passed on the catch-all `True` below, because nothing read the value.
+            return {"ok": True, "result": {"value": 200}}
         if "visibilityState" in expr:
             return {"ok": True, "result": {"value": "visible"}}
         if "timer ran" in expr:
