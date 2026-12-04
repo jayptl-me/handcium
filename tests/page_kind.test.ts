@@ -153,7 +153,7 @@ test("the sweep is wired to the predicate, not to a copy of the old regex", () =
 // ------------------------------------------------------ the window we own, and its parked shell
 //
 // 4 Dec 2026, P9, measured: `tidy_windows` closed a window it remembers making only when EVERY
-// tab in it was in `ownedTabs` (`background.js` 6c25f98:757/763). Dia parks its own start page,
+// tab in it was in `ownedTabs` (`background.js` 6c25f98:761/766). Dia parks its own start page,
 // `chrome://start-page/<guid>`, as a NEW tab id in a window whose last tab closes - so after an
 // agent released, `his.length === 1`, the window was refused, the orphan sweep skipped it (still
 // in `ownedWindows`) and the claim survived while another agent's tab was in the window. The
@@ -186,7 +186,7 @@ test("a window we own holding Dia's start page plus one http page is refused", (
 });
 
 test("about:blank is NOT exempt: a window we own holding only it is refused", () => {
-  // Only `chrome://start-page/<guid>` is exempt (page-kind.js:11-28): it is the shell a fork
+  // Only `chrome://start-page/<guid>` is exempt (page-kind.js:11-22): it is the shell a fork
   // parks, which plain Chromium cannot render and web content cannot forge. `about:blank` is
   // what any window a person just opened shows, so it is not evidence of anything.
   const r = sweepableEmpty([{ id: 7, url: "about:blank" }], owns(), OUR_ORIGIN);
