@@ -234,6 +234,37 @@ async def test_unknown_uid_is_a_clear_error():
     assert "take_snapshot" in str(result)
 
 
+async def test_a_live_page_id_attaches_to_that_page():
+    # The control the other two read against: naming a page that exists is obeyed.
+    stub = install_stub()
+    assert server._use_page(2) == 2
+    assert server._state["attached_tab"] == 202
+    assert [c.get("tabId") for c in stub.calls if c.get("type") == "attach"] == [202]
+
+
+async def test_no_page_id_keeps_the_current_page():
+    # Old behaviour, kept: `None` means "the current page, else the most recent".
+    install_stub()
+    server._use_page(1)
+    assert server._use_page(None) == 1
+    assert server._state["attached_tab"] == 101
+
+
+async def test_an_unknown_page_id_is_an_error_not_a_fallback():
+    # Measured 4 Dec 2026: a read addressed to page 9999 returned another tab's document
+    # with no error, because an explicit id was silently replaced by `max(pages)`. A named
+    # page that is gone must fail loudly - never be answered by somebody else's tab.
+    stub = install_stub()
+    try:
+        server._use_page(9999)
+    except ToolError as e:
+        assert "unknown pageId 9999" in str(e), str(e)
+    else:
+        raise AssertionError("a dead pageId was served instead of refused")
+    assert not [c for c in stub.calls if c.get("type") == "attach"], \
+        "it attached to a page nobody asked for: %r" % (stub.calls,)
+
+
 async def test_network_reqids_and_type_filter():
     install_stub()
     text = text_of(await call("list_network_requests", {"pageId": 1, "pageSize": 10}))

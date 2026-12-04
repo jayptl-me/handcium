@@ -282,6 +282,15 @@ def _refresh_pages() -> dict[int, int]:
 def _use_page(pageId: int | None) -> int:
     """Attach to the page (default: current, else most recent) and focus it."""
     pages = _refresh_pages()
+    # An id the caller *named* and that no longer exists is an error, not an invitation to
+    # pick one. `pid not in pages` below cannot tell "passed nothing" from "passed a page
+    # that is gone", and the fallback served such a call from `max(pages)` - measured
+    # 4 Dec 2026: a read addressed to page 9999 came back with another tab's document and no
+    # error, which is how two-lane runs read each other's page. `close_page` already raises.
+    if pageId is not None and pageId not in pages:
+        raise ToolError(
+            "unknown pageId %d: that page is closed or was never opened. "
+            "Call list_pages for the current ids." % pageId)
     pid = pageId if pageId is not None else _state["current"]
     if pid is None or pid not in pages:
         if not pages:
