@@ -1,0 +1,134 @@
+// Who may release a tab, and who may not (4 Dec 2026, pagehands P1).
+//
+// Measured today: 14 live `mcp_server.py` processes share ONE global `ownedTabs` set
+// (`extension/background.js:66`), so `release` (`:830-845`) closes every agent's tabs.
+// Nothing can safely be released until ownership has an identity, and this is the identity:
+// `owners: Map<tabId, agentId>` beside the union, with the union left exactly as it was
+// because it is the refusal's witness (`background.js:855-858`).
+//
+// The rules the test holds down:
+//   - a tab records the agent that claimed it, and the last claim wins;
+//   - a release naming an agent closes only that agent's tabs;
+//   - a release naming NO agent closes every owned tab - the legacy path, kept because the
+//     probes call `release` with no agent and their live proofs must keep working;
+//   - a tab nobody owns is not released by anyone: the recovery is the legacy path or a
+//     person, never another process's guess, because a wrong guess closes someone's work.
+//
+// Run with: bun test tests/owners.test.ts
+import { expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { dropOwner, recordOwner, tabsForRelease } from "../extension/owners.js";
+
+const HERE = import.meta.dir;
+const BACKGROUND = readFileSync(join(HERE, "..", "extension", "background.js"), "utf8");
+
+// The text of one `case '<name>'` block, up to the next case. A source assertion is the only
+// way to prove the wiring exists: these functions are correct on their own, and a release
+// that never calls them is a release that still closes everyone's tabs. `background.js` itself
+// cannot be imported here - its switch needs chrome, a bridge and a browser - so the claim
+// path is asserted where a fixture is built, which is what stops a fixture passing on a
+// wiring that has been dropped.
+function caseBlock(name: string): string {
+  const start = BACKGROUND.indexOf("case '" + name + "'");
+  expect(start).toBeGreaterThan(-1);
+  const next = BACKGROUND.indexOf("case '", start + 1);
+  return BACKGROUND.slice(start, next === -1 ? BACKGROUND.length : next);
+}
+
+// These two lines are what `case 'claim'` must do: add to the union, then record the owner.
+function claimInto(
+  ownedTabs: Set<number>,
+  owners: Map<number, string>,
+  tabId: number,
+  agent: string,
+) {
+  expect(caseBlock("claim")).toContain("recordOwner(");
+  ownedTabs.add(tabId);
+  recordOwner(owners, tabId, agent);
+}
+
+// One owned-tab union and one owners map, the shape the extension holds after:
+// A claimed 1, B claimed 2, and someone emitted 3 the old way (a tab that predates this
+// change: owned, but with no owner recorded).
+function fixture() {
+  const ownedTabs = new Set<number>([3]);
+  const owners = new Map<number, string>();
+  claimInto(ownedTabs, owners, 1, "agent-A");
+  claimInto(ownedTabs, owners, 2, "agent-B");
+  return { ownedTabs, owners };
+}
+
+test("claim by A then claim by B: owners names A then B, and both tabs stay in the union", () => {
+  const ownedTabs = new Set<number>();
+  const owners = new Map<number, string>();
+
+  claimInto(ownedTabs, owners, 1, "agent-A");
+  expect(owners.get(1)).toBe("agent-A");
+
+  claimInto(ownedTabs, owners, 2, "agent-B");
+  expect(owners.get(2)).toBe("agent-B");
+
+  // The union is the refusal's witness and must keep every tab we opened, whoever owns it.
+  expect([...ownedTabs].sort()).toEqual([1, 2]);
+  expect(owners.get(1)).toBe("agent-A");
+});
+
+test("the last claim of a tab owns it", () => {
+  const owners = new Map<number, string>();
+  recordOwner(owners, 7, "agent-A");
+  recordOwner(owners, 7, "agent-B");
+  expect(owners.get(7)).toBe("agent-B");
+});
+
+test("a release by A returns only A's tabs: not B's, not B's window tab", () => {
+  const { ownedTabs, owners } = fixture();
+  // 2 is B's claimed tab; 3 is a tab with no owner at all.
+  expect(tabsForRelease(ownedTabs, owners, "agent-A")).toEqual([1]);
+});
+
+test("an agentless release returns every owned tab (legacy path, unchanged)", () => {
+  const { ownedTabs, owners } = fixture();
+  // Probes call `release` with no agent and their live proofs must keep working.
+  expect(tabsForRelease(ownedTabs, owners, undefined).sort()).toEqual([1, 2, 3]);
+  expect(tabsForRelease(ownedTabs, owners, "").sort()).toEqual([1, 2, 3]);
+});
+
+test("a tab with no owner is not released by A: the legacy path or a person, never a guess", () => {
+  const { ownedTabs, owners } = fixture();
+  const released = tabsForRelease(ownedTabs, owners, "agent-A");
+  expect(released).not.toContain(3);
+  expect(released).not.toContain(2);
+});
+
+test("dropOwner after a close: a later A-release no longer names that tab", () => {
+  const { ownedTabs, owners } = fixture();
+  ownedTabs.delete(1);            // `close_tab` deletes from the union...
+  dropOwner(owners, 1);           // ...and drops the owner in the same pass
+  expect(owners.has(1)).toBe(false);
+  expect(tabsForRelease(ownedTabs, owners, "agent-A")).toEqual([]);
+  // B is untouched: one agent's close is not another's.
+  expect(tabsForRelease(ownedTabs, owners, "agent-B")).toEqual([2]);
+});
+
+test("recordOwner leaves the map alone for an agent that is not a name", () => {
+  const owners = new Map<number, string>();
+  recordOwner(owners, 4, "");
+  recordOwner(owners, 5, undefined as unknown as string);
+  expect(owners.size).toBe(0);
+});
+
+test("wiring: claim records an owner, release asks tabsForRelease and drops the owner", () => {
+  expect(caseBlock("claim")).toContain("recordOwner(");
+  expect(caseBlock("release")).toContain("tabsForRelease(");
+  expect(caseBlock("release")).toContain("dropOwner(");
+  // close_tab must forget the owner too, or a reused tab id inherits it.
+  expect(caseBlock("close_tab")).toContain("dropOwner(");
+});
+
+test("wiring: ensure_window records the tab it makes, and invents no window ownership", () => {
+  const block = caseBlock("ensure_window");
+  expect(block).toContain("recordOwner(");
+  // P1 records tabs only; window ownership is `ownedWindows` + releaseWindow, untouched.
+  expect(block).not.toContain("windowOwners");
+});

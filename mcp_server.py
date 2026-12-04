@@ -8,6 +8,9 @@ The tool surface deliberately mirrors chrome-devtools-mcp: same tool names, same
 `pageId` routing, same `uid` element references. Anything chrome-devtools-mcp can
 do that Dia cannot (Lighthouse, traces, screencast, heap snapshots) is present as a
 tool and fails with an explicit message instead of silently missing.
+
+Every bridge command carries this process's `AGENT_ID` (agent_lease.py), so the extension
+can hand back only the tabs this server opened.
 """
 from __future__ import annotations
 
@@ -29,6 +32,7 @@ from fastmcp.utilities.types import Image
 # on sys.path; bridge_command.py (the pure rules, stdlib only) sits beside it.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from bridge_command import poll_diagnosis  # noqa: E402
+from agent_lease import AGENT_ID, stamp  # noqa: E402
 
 BRIDGE = os.environ.get("DIA_BRIDGE_URL", "http://127.0.0.1:9777")
 CALL_TIMEOUT = float(os.environ.get("DIA_CALL_TIMEOUT", "60"))
@@ -96,7 +100,10 @@ def _bridge_token() -> str:
 def _bridge(cmd: dict[str, Any], timeout: float | None = None) -> dict[str, Any]:
     if not _bridge_alive():
         _ensure_bridge()
-    payload = {"cmd": cmd, "timeout": timeout or CALL_TIMEOUT}
+    # Every command to the bridge leaves through here, so this one line gives all of them an
+    # identity - page calls, status, health and the wake (pagehands P1, 4 Dec 2026). The extension
+    # uses it to release only this process's tabs; ownership is `extension/owners.js`.
+    payload = {"cmd": stamp(cmd, AGENT_ID), "timeout": timeout or CALL_TIMEOUT}
     req = urllib.request.Request(
         BRIDGE + "/request",
         data=json.dumps(payload).encode(),

@@ -6,7 +6,7 @@
 // "which build is running" on 3 Dec 2026 and a live sweep contradicted the
 // code on disk. The `status` reply's `browser` field is the second,
 // shape-level way to tell them apart; this string is the first.
-const BUILD = '2026-12-03-lease-close';
+const BUILD = '2026-12-04-owner-lease';
 
 // Dia Live Bridge — command channel.
 // The extension long-polls the local bridge for commands and executes them against a
@@ -32,6 +32,7 @@ import { domActRefusal, domActBatchRefusal, DOM_ACT_ORIGINS } from './dom-act-gu
 import { commandLimitMs, frozenTabRefusal, runWithLimit } from './run-limits.js';
 import { isEmptyShell, isWebPage, pageKind, isClosableOrphan, tidyDecision } from './page-kind.js';
 import { loadClaimedWindows, releaseWindow } from './window-lease.js';
+import { dropOwner, recordOwner, tabsForRelease } from './owners.js';
 
 const BRIDGE = 'http://127.0.0.1:9777';
 // Our own pages, so a window holding one of them can be told from a person's window.
@@ -64,6 +65,12 @@ let lastDrag = null;         // drag data captured from Input.dragIntercepted
 // are his: work in our own tab, refuse his unless it is named (force), and only
 // ever close what we opened.
 const ownedTabs = new Set();
+// Who may release which tab (4 Dec 2026, pagehands P1). 14 live servers shared the set above, so
+// `release` closed every agent's tabs and nobody could safely call it. The set stays the UNION and
+// stays the refusal's witness (`:855`); this map is only who-may-release. Deliberately not
+// persisted: an agent id dies with its process, and a stale owner must never let a new process
+// release a tab it never opened.
+const owners = new Map();   // tabId -> agentId
 // A worker restart wipes globals, so the list of tabs we opened lives in session
 // storage too (1 Dec 2026: after a reload, close_tab refused our own tab).
 // Windows this extension created (3 Dec 2026). A window whose last tab closes is supposed to
@@ -634,6 +641,7 @@ async function run(cmd) {
         ...(cmd.windowId != null ? { windowId: cmd.windowId } : {}),
       });
       ownedTabs.add(tab.id); saveOwned();
+      recordOwner(owners, tab.id, cmd.agent);
       // A window has to be born with a tab, so `ensure_window` leaves an about:blank in it.
       // That placeholder would keep the window alive after the real chat's tab closes, which
       // is the same empty-window problem one layer down. Drop it now that a real tab is here.
@@ -675,6 +683,7 @@ async function run(cmd) {
       ownedWindows.add(win.id);
       const tab = (win.tabs && win.tabs[0]) || null;
       if (tab) ownedTabs.add(tab.id);
+      if (tab) recordOwner(owners, tab.id, cmd.agent);
       saveOwned();
       return { windowId: win.id, reused: false, tabId: tab ? tab.id : null };
     }
@@ -829,10 +838,14 @@ async function run(cmd) {
     // see it, instead of skipping it as still claimed (3 Dec 2026).
     case 'release': {
       const closed = [];
-      for (const id of [...ownedTabs]) {
+      // Only the tabs this caller owns (pagehands P1): a release by one agent used to close all
+      // 14 servers' tabs. No agent at all keeps the legacy path, for the probes. `releaseWindow`
+      // keeps its own arguments and its own guard.
+      for (const id of tabsForRelease(ownedTabs, owners, cmd.agent)) {
         try { if (attachedTabId === id) await detach(); await chrome.tabs.remove(id); closed.push(id); }
         catch (e) {}
         ownedTabs.delete(id);
+        dropOwner(owners, id);
       }
       saveOwned();
       if (attachedTabId != null) await detach();
@@ -922,13 +935,14 @@ async function run(cmd) {
         // closing it, so the window has to be removed while it is still empty.
         ownedWindows.delete(wid);
         ownedTabs.delete(cmd.tabId);
+        dropOwner(owners, cmd.tabId);
         saveOwned();
         await detachTab(cmd.tabId);
         await chrome.windows.remove(wid);
         return { closed: cmd.tabId, windowClosed: wid };
       }
       await chrome.tabs.remove(cmd.tabId);
-      ownedTabs.delete(cmd.tabId); saveOwned();
+      ownedTabs.delete(cmd.tabId); dropOwner(owners, cmd.tabId); saveOwned();
       await detachTab(cmd.tabId);
       return { closed: cmd.tabId };
     }
