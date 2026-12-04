@@ -502,6 +502,46 @@ refused by the guard, no characters were typed, and the URL did not change. X's 
 (`/i/chat`) renders its app inside a frame the page scripts cannot read, so the proof was done on
 Instagram instead.
 
+## Without the debugger, on any site (4 Dec 2026)
+
+A tab with another extension's frame in it (WhatsApp Web, measured 27 Nov) refuses
+`chrome.debugger`, so `attach`, `act`, `scroll` and `press` cannot reach it. The `dom_*` commands
+work through `chrome.scripting` instead and now cover what an agent needs there, on any http(s)
+page. The page half is one file, `extension/dom-page.js`, injected per call and tested as shipped
+(`tests/dom_page.test.ts`).
+
+| Command | Use |
+|---|---|
+| `dom_read` `{mode:"buttons"}` | every visible clickable with its label and icon: find a menu item before clicking it |
+| `dom_click` `{selector\|text, how, within, nth, contains}` | `how`: click, dblclick, rightclick, hover, focus; several matches are refused with candidates |
+| `dom_fill` `{selector\|text, value, commit}` | inputs, textareas, rich text, selects; returns the length, never the value |
+| `dom_key` `{key, mods, selector}` | Enter, Escape, Tab, arrows, one character; on what has focus by default |
+| `dom_scroll` `{selector, direction, px, steps, waitMs}` | step by step on the scroller around `selector`; reports `atTop` / `atBottom` |
+| `dom_collect` `{selector, attr, budget}` | a virtualised list in full, in page order, one row per stable `data-id`; `complete` says the end was reached |
+
+The rules, enforced in the tool (`extension/dom-act-guard.js`, Jay's pick 4 Dec 2026):
+
+- **Acts** (`dom_click`, `dom_fill`, `dom_key`) run on a tab we opened, or on the owner's tab once
+  he named it for the job (`force:true`). app.devin.ai stays a standing named site. Never a
+  `chrome://`, extension or `file:` page. Reads and scrolls need no force.
+- **A send needs `confirm:true`, on its own call:** a click on a Send / Post / Reply / Submit
+  control or anything inside one, Enter (or `\r`, NumpadEnter) in a message box or on whatever
+  has focus, Enter or Space on a Send control, a line break or `commit` in a composer.
+- **No act and no `dom_collect` inside a `batch`.**
+- The manifest grants script access to `https://*/*` and `http://*/*`; that is what "any site"
+  costs, and it is why the tab rule above exists.
+
+Three traps:
+
+- **A background tab is paused.** `dom_scroll` and `dom_collect` return `hidden: true` instead of
+  walking a frozen page and calling it complete. The owner brings his tab to the front.
+- **Events are synthetic** (`isTrusted: false`). Menus, rows and buttons on WhatsApp take them
+  (row click proved 28 Nov); a key's browser default (typing a character, moving focus on Tab)
+  does not happen, only the page's own handlers run. Use `dom_fill` to type.
+- **WhatsApp history:** `dom_collect {selector:"#main [data-pre-plain-text]", attr:"data-pre-plain-text"}`
+  reads text rows; media, stickers and calls have no such attribute and are not rows of that
+  selector. Export chat is the complete record.
+
 ## Failure table
 
 | Symptom | Cause | Fix |
