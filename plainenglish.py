@@ -59,6 +59,8 @@ import urllib.error
 import urllib.request
 from urllib.parse import urlsplit
 
+import bridge_command
+
 __all__ = [
     "explain",
     "score_element",
@@ -1041,7 +1043,10 @@ class ModelClient:
             },
         )
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            # This request carries a model key. A bare urlopen honours http_proxy, so the key
+            # could be handed to a proxy; `bridge_command.bridge_opener()` ignores every proxy
+            # variable (the same rule the bridge calls below follow).
+            with bridge_command.bridge_opener().open(req, timeout=self.timeout) as resp:
                 payload = json.loads(resp.read() or b"{}")
         except urllib.error.HTTPError as exc:
             raise PlainEnglishError(f"model HTTP {exc.code} from {url}") from None
@@ -1088,7 +1093,8 @@ def bridge_call(cmd: dict, timeout: float = 60.0) -> dict:
         headers={"content-type": "application/json", "x-bridge-token": token},
     )
     try:
-        with urllib.request.urlopen(req, timeout=timeout + 10) as resp:
+        # The request carries `x-bridge-token`, so no proxy may see it.
+        with bridge_command.bridge_opener().open(req, timeout=timeout + 10) as resp:
             return json.loads(resp.read() or b"{}")
     except Exception as exc:
         return {"ok": False, "error": f"bridge unreachable ({type(exc).__name__})"}

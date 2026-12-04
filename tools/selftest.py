@@ -20,6 +20,10 @@ import time
 import urllib.error
 import urllib.request
 
+# bridge_command.py (the one transport rule) sits at the repo root, one level up.
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from bridge_command import bridge_opener  # noqa: E402
+
 BASE = "http://127.0.0.1:9777"
 
 # One name per check, in the order they run, so a run that stops early can still account for
@@ -106,7 +110,8 @@ def call(cmd: dict, timeout: float = 40) -> dict:
         headers={"content-type": "application/json", "x-bridge-token": token},
     )
     try:
-        with urllib.request.urlopen(req, timeout=timeout + 10) as r:
+        # This request carries the bridge token, so no proxy may see it.
+        with bridge_opener().open(req, timeout=timeout + 10) as r:
             return json.loads(r.read() or b"{}")
     except urllib.error.HTTPError as exc:
         # HTTPError before URLError: it is a subclass, and a 403 is a different problem,

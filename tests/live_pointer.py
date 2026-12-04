@@ -33,6 +33,9 @@ ROOT = Path(__file__).resolve().parent.parent
 BRIDGE = "http://127.0.0.1:9777/request"
 FIXTURE = ROOT / "tests" / "fixtures" / "pointer.html"
 
+sys.path.insert(0, str(ROOT))          # bridge_command.py, the one transport rule
+from bridge_command import bridge_opener  # noqa: E402
+
 fails, notes = [], []
 
 
@@ -51,7 +54,7 @@ def call(cmd, timeout=60):
     req = urllib.request.Request(
         BRIDGE, data=body, headers={"content-type": "application/json", "x-bridge-token": token()}
     )
-    with urllib.request.urlopen(req, timeout=timeout + 10) as r:
+    with bridge_opener().open(req, timeout=timeout + 10) as r:
         return json.loads(r.read().decode())
 
 

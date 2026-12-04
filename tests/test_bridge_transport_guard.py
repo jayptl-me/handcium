@@ -23,6 +23,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import tempfile
 import threading
 import unittest
 import urllib.request
@@ -173,6 +174,62 @@ class Transport(unittest.TestCase):
         sent, why = exit_release.send(self.url, "test-token", "abc123", timeout=1.5)
         self.assertEqual((sent, why), (True, "released"))
         self.assertEqual(Recorder.seen[-1]["cmd"], {"type": "release", "agent": "abc123"})
+
+    def test_plainenglish_reaches_the_bridge_through_a_dead_proxy(self):
+        """The answerer module carries the same token, so it gets the same transport."""
+        import plainenglish
+
+        token_file = tempfile.NamedTemporaryFile("w", prefix="dia-guard-token-", delete=False)
+        token_file.write("test-token\n")
+        token_file.close()
+        real_bridge, real_token = plainenglish.BRIDGE, plainenglish.TOKEN_PATH
+        plainenglish.BRIDGE, plainenglish.TOKEN_PATH = self.url, token_file.name
+        try:
+            answer = plainenglish.bridge_call({"type": "status"}, timeout=2)
+        finally:
+            plainenglish.BRIDGE, plainenglish.TOKEN_PATH = real_bridge, real_token
+            os.unlink(token_file.name)
+        self.assertTrue(answer.get("ok"), answer)
+        self.assertEqual(Recorder.seen[-1]["token"], "test-token",
+                         "the call reached the bridge itself, token and all")
+
+
+class NoBareUrlopen(unittest.TestCase):
+    """The shipped modules may not call `urlopen` directly - the opener is the seam.
+
+    A static read, and deliberately so: this defect is a *call site*, it was fixed in six
+    places on 4 Dec while four more went unnoticed in the same tree, and the cheapest way to
+    keep the next one out is to fail on the text. The two allowed files ask `/health`, which
+    carries no token, so a proxy there is a privacy nit rather than a leaked credential.
+    """
+
+    ALLOWED = {"tools/register.py", "tools/setup.py"}
+
+    def test_no_shipped_module_calls_urlopen_directly(self):
+        offenders = []
+        for name in sorted(os.listdir(ROOT)):
+            if name.endswith(".py"):
+                path = os.path.join(ROOT, name)
+                rel = name
+                offenders.extend(self._scan(path, rel))
+        tools = os.path.join(ROOT, "tools")
+        if os.path.isdir(tools):
+            for name in sorted(os.listdir(tools)):
+                if name.endswith(".py"):
+                    offenders.extend(self._scan(os.path.join(tools, name),
+                                                os.path.join("tools", name)))
+        self.assertEqual(offenders, [], "these call urlopen directly and may carry a token: "
+                         + "; ".join(offenders))
+
+    def _scan(self, path: str, rel: str) -> list[str]:
+        if rel in self.ALLOWED:
+            return []
+        found = []
+        with open(path, encoding="utf-8") as fh:
+            for number, line in enumerate(fh, 1):
+                if "urlopen(" in line and not line.lstrip().startswith("#"):
+                    found.append(f"{rel}:{number}")
+        return found
 
 
 if __name__ == "__main__":
