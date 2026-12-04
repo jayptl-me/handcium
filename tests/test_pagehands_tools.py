@@ -9,8 +9,8 @@ The rules held down here:
   - every one of the three talks to the bridge through `_call`, because `_bridge` is where the
     agent id is stamped: a tool that posted by itself would send no identity and would release
     somebody else's tabs;
-  - `dia_release` sends `release` with NO `windowId`, so it closes tabs and never a whole
-    window;
+  - `dia_release` names back the window the session borrowed and no other, so a session that
+    opened a window gives it back and a session that attached to a tab names nothing;
   - `dia_claim` attaches when given a tab, and asks the extension to open one when not;
   - `dia_close_session` releases and then detaches, in that order, and returns what closed.
 
@@ -90,20 +90,80 @@ def install(recorder: Recorder) -> None:
 
 
 # --------------------------------------------------------------- the rules
-def test_release_sends_one_release_with_no_window_id():
-    rec = Recorder({"release": {"closed": [11, 12]}})
+def test_release_names_the_window_it_borrowed():
+    """The window `dia_claim` borrowed is the one thing that must be named back.
+
+    Measured 5 Dec 2026: `dia_claim` asked for a window, never remembered it, and `dia_release`
+    sent a bare release - so the shared window stayed claimed with Dia's parked start page in it
+    for ever, skipped by both sweeps. A release that does not name it is the leak, not the fix.
+    """
+    rec = Recorder({"release": {"closed": [11, 12], "windowRemoved": True}})
     with Patched():
         install(rec)
+        server._state["window"] = 3
         out = server.dia_release()
+        left = server._state["window"]
         cleared = (server._state["attached_tab"], server._state["current"])
     assert len(rec.cmds) == 1, rec.cmds
     assert rec.cmds[0]["type"] == "release", rec.cmds[0]
-    # A windowId would make the extension try to close a whole window: a release hands back
-    # tabs, and a window belongs to the lease, not to this call.
-    assert "windowId" not in rec.cmds[0], rec.cmds[0]
-    assert out == {"closed": [11, 12]}, out
+    assert rec.cmds[0].get("windowId") == 3, rec.cmds[0]
+    assert out == {"closed": [11, 12], "windowRemoved": True}, out
+    assert left is None, left          # given back, so never named again
     assert cleared == (None, None), cleared
-    return "release, no windowId, closed [11, 12]"
+    return "release names window 3, says it was removed, forgets it"
+
+
+def test_a_release_with_no_borrowed_window_names_none():
+    """The legacy-safe half, and the old row this replaced: no lease, no window id.
+
+    A release by a session that attached to a tab of ours must never name a window - that tab
+    may be sitting in a window of Jay's, and naming it would offer it to the extension.
+    """
+    rec = Recorder({"release": {"closed": [11]}})
+    with Patched():
+        install(rec)
+        out = server.dia_release()
+    assert len(rec.cmds) == 1, rec.cmds
+    assert "windowId" not in rec.cmds[0], rec.cmds[0]
+    assert out == {"closed": [11]}, out
+    return "no lease, no windowId, closed [11]"
+
+
+def test_a_refused_release_keeps_the_window_for_the_next_call():
+    """P7's rule reaching the MCP surface: another agent is still in it, so keep the claim.
+
+    If this row forgets the window, the next `dia_release` can never give it back and the
+    window is stranded exactly as before the fix.
+    """
+    rec = Recorder({"release": {"closed": [], "windowRemoved": False,
+                                "why": "that window holds 2 tab(s) that are not ours",
+                                "sharedWith": [77]}})
+    with Patched():
+        install(rec)
+        server._state["window"] = 3
+        out = server.dia_release()
+        left = server._state["window"]
+    assert rec.cmds[0].get("windowId") == 3, rec.cmds[0]
+    assert left == 3, left
+    assert out.get("windowRemoved") is False, out
+    assert out.get("sharedWith") == [77], out
+    assert "not ours" in str(out.get("why")), out
+    return "refused, window 3 kept, sharedWith [77]"
+
+
+def test_a_refusal_with_no_other_agent_forgets_the_window():
+    """Jay's page or a leftover start page: the extension gave the claim up, so must we."""
+    rec = Recorder({"release": {"closed": [], "windowRemoved": False,
+                                "why": "that window holds 1 tab(s) that are not ours"}})
+    with Patched():
+        install(rec)
+        server._state["window"] = 3
+        out = server.dia_release()
+        left = server._state["window"]
+    assert left is None, left
+    assert out.get("windowRemoved") is False, out
+    assert "sharedWith" not in out, out
+    return "refused with no sharer, window forgotten"
 
 
 def test_every_tool_reaches_call_and_none_goes_round_it():
@@ -157,7 +217,8 @@ def test_claim_with_a_tab_id_attaches_to_it():
     assert "claim" not in rec.types(), rec.cmds
     assert out == {"tabId": 42, "windowId": 9}, out
     assert attached_now == 42, attached_now
-    return "attach tabId=42, window 9"
+    assert server._state.get("window") is None, server._state
+    return "attach tabId=42, window 9, no window borrowed"
 
 
 def test_claim_without_a_tab_id_asks_the_extension_to_open_one():
@@ -173,18 +234,25 @@ def test_claim_without_a_tab_id_asks_the_extension_to_open_one():
     assert rec.cmds[1]["url"] == "https://example.com/x", rec.cmds[1]
     assert rec.cmds[1]["active"] is False, rec.cmds[1]   # never takes Jay's screen
     assert out == {"tabId": 7, "windowId": 3}, out
-    return "ensure_window, then claim url given, window 3"
+    with Patched():
+        install(Recorder({"claim": {"tabId": 7, "windowId": 3}}))
+        server.dia_claim(url="https://example.com/x")
+        borrowed = server._state["window"]
+    assert borrowed == 3, borrowed
+    return "ensure_window, then claim url given, window 3 recorded"
 
 
-def test_close_session_releases_then_detaches():
-    rec = Recorder({"release": {"closed": [21]}, "detach": "detached"})
+def test_close_session_releases_then_detaches_and_gives_the_window_back():
+    rec = Recorder({"release": {"closed": [21], "windowRemoved": True}, "detach": "detached"})
     with Patched():
         install(rec)
+        server._state["window"] = 4
         out = server.dia_close_session()
     assert rec.types() == ["release", "detach"], rec.cmds
-    assert all("windowId" not in c for c in rec.cmds), rec.cmds
+    assert rec.cmds[0].get("windowId") == 4, rec.cmds
+    assert "windowId" not in rec.cmds[1], rec.cmds[1]
     assert out == {"closed": [21], "detached": "detached"}, out
-    return "release then detach, closed [21]"
+    return "release window 4 then detach, closed [21]"
 
 
 def test_release_twice_is_a_no_op_and_an_empty_session_does_not_raise():
@@ -241,9 +309,11 @@ def test_every_command_carries_the_same_agent_id():
         server._poller_age = lambda: 0.0
         urllib.request.urlopen = fake_urlopen
         try:
-            server.dia_claim(tab_id=5)
-            server.dia_release()
-            server.dia_close_session()
+            server.dia_claim(tab_id=5)          # attaches; borrows no window
+            server.dia_release()                # so this release names none
+            server.dia_claim(url="https://example.com/")   # this one borrows window 2
+            server.dia_release()                # and this one must say so on the wire
+            server.dia_close_session()          # already given back, so names none again
         finally:
             urllib.request.urlopen = real_urlopen
 
@@ -252,10 +322,12 @@ def test_every_command_carries_the_same_agent_id():
     assert agents == {agent_lease.AGENT_ID}, agents
     assert agent_lease.AGENT_ID == getattr(server, "AGENT_ID"), server.AGENT_ID
     assert agent_lease.AGENT_ID and "/" not in agent_lease.AGENT_ID, agent_lease.AGENT_ID
-    releases = [p for p in sent if p["cmd"].get("type") == "release"]
-    assert len(releases) == 2, sent          # dia_release, then the one inside close_session
-    assert all("windowId" not in p["cmd"] for p in releases), releases
-    return f"{len(sent)} commands, one agent id"
+    releases = [p["cmd"] for p in sent if p["cmd"].get("type") == "release"]
+    assert len(releases) == 3, sent
+    assert "windowId" not in releases[0], releases[0]      # claim by tab id borrowed nothing
+    assert releases[1].get("windowId") == 2, releases[1]   # the borrowed one, named back
+    assert "windowId" not in releases[2], releases[2]      # given back already
+    return f"{len(sent)} commands, one agent id, the borrowed window named once"
 
 
 # -------------------------------------------------------------------- no pytest

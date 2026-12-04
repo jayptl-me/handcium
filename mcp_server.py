@@ -50,7 +50,14 @@ mcp = FastMCP(
     ),
 )
 
-_state: dict[str, Any] = {"attached_tab": None, "current": None}
+_state: dict[str, Any] = {
+    "attached_tab": None,
+    "current": None,
+    # The window this session borrowed, so `dia_release` can give it back. Set by a claim
+    # that asked the extension for one; a claim by tab id borrows no window, because that
+    # tab may be sitting in a window of Jay's.
+    "window": None,
+}
 _pages: dict[int, int] = {}          # pageId -> tabId
 _tab_to_page: dict[int, int] = {}    # tabId -> pageId
 _next_page_id = 1
@@ -1309,19 +1316,28 @@ def dia_claim(tab_id: int | None = None, url: str | None = None) -> dict[str, An
         if not landed:
             raise ToolError("the extension opened no tab and named none; call dia_list_tabs")
         window_id = opened.get("windowId")
+    if tab_id is None and window_id is not None:
+        _state["window"] = int(window_id)
     _state["attached_tab"] = landed
     return {"tabId": landed, "windowId": window_id}
 
 
 @mcp.tool
 def dia_release() -> dict[str, Any]:
-    """Give back every page this session opened, and close nothing that is not ours.
+    """Give back every page this session opened, and the window it borrowed.
 
-    Sends the extension's `release` with no window id, so only the caller's own tabs close:
-    every command carries this process's agent id (stamped in `_bridge`), and the extension
-    looks the tabs up by it (`extension/owners.js`). Another session's tab, a tab no one
-    claimed, and the windows this session did not borrow are all left alone. Our attachment,
-    page and uid state is cleared, as `dia_detach` does.
+    Only the caller's own tabs close: every command carries this process's agent id (stamped in
+    `_bridge`), and the extension looks the tabs up by it (`extension/owners.js`). Another
+    session's tab and a tab no one claimed are left alone.
+
+    The window is named too, and only one this session borrowed. Leaving it unnamed was the
+    5 Dec measurement: `dia_claim` borrowed a window and nothing ever gave it back, so after the
+    first session the shared window sat claimed with Dia's parked start page in it, skipped by
+    both sweeps - the one stray window the one-window rule exists to prevent. Naming it also
+    brings the extension's own answer back: `windowRemoved`, and `why` plus `sharedWith` when it
+    was refused because another agent's page is still in the window. A refusal for that reason
+    keeps the window; every other answer forgets it, so a later call never names a window this
+    session has given up.
 
     Call it when the work is done. Twice is harmless - the second call closes nothing and says
     so - and a session that claimed nothing releases nothing without raising.
@@ -1329,8 +1345,24 @@ def dia_release() -> dict[str, Any]:
     _state["attached_tab"] = None
     _state["current"] = None
     _uids.clear()
-    res = _call({"type": "release"}, timeout=30) or {}
-    return {"closed": [int(i) for i in (res.get("closed") or [])]}
+    borrowed = _state.get("window")
+    cmd: dict[str, Any] = {"type": "release"}
+    if borrowed is not None:
+        cmd["windowId"] = int(borrowed)
+    res = _call(cmd, timeout=30) or {}
+    out: dict[str, Any] = {"closed": [int(i) for i in (res.get("closed") or [])]}
+    if borrowed is not None:
+        shared = [int(i) for i in (res.get("sharedWith") or [])]
+        out["windowRemoved"] = res.get("windowRemoved")
+        if res.get("why"):
+            out["why"] = str(res["why"])
+        if shared:
+            out["sharedWith"] = shared
+        # Another agent is still in it: the claim stays, and so does our memory of it, so a
+        # later release can give it back. Any other answer means we gave it up.
+        if res.get("windowRemoved") is True or not shared:
+            _state["window"] = None
+    return out
 
 
 @mcp.tool

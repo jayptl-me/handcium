@@ -859,9 +859,15 @@ async function run(cmd) {
     // whose last tab closes rather than closing it, and that window is then neither all ours
     // (the tidy sweep refuses it) nor provably ours (the orphan sweep cannot tell). It is
     // removed only when every tab left in it is ours, a page this extension serves, or Dia's
-    // parked start page; one tab of his and it is refused, never emptied. The claim is dropped
-    // either way: a refused window must stop being ours so `tidy_windows`' orphan sweep can
-    // see it, instead of skipping it as still claimed (3 Dec 2026).
+    // parked start page; one tab of his and it is refused, never emptied.
+    //
+    // THE CLAIM IS NOT DROPPED ON EVERY PATH (P7, 4 Dec 2026). It used to be, and that was right
+    // on 3 Dec when one session owned the window: a refused window must stop being ours so
+    // `tidy_windows`' orphan sweep can see it, instead of skipping it as still claimed. P5 gave
+    // every page hand ONE shared window, so a refusal now has two causes: another agent's tab in
+    // it (the window is still in service - keep the claim, or the next `ensure_window` opens a
+    // second window, measured) or Jay's page / a leftover start page (give it up). `releaseWindow`
+    // makes that split; this comment records it so the next reader does not restore the old line.
     case 'release': {
       const closed = [];
       // Only the tabs this caller owns (pagehands P1): a release by one agent used to close all

@@ -95,7 +95,16 @@ check("a refusal computes which kept tabs belong to another agent",
 check("and keeps the claim when there are any",
       re.search(r"if \(!sharedWith\.length\) ownedWindows\.delete\(windowId\)", refusal) is not None,
       "an unconditional delete in the refusal path leaks the shared window")
-check("and says so in the reply", "sharedWith" in refusal, "")
+# The reply must CARRY the field, not merely mention it. The grader's mutation M4 proved the
+# old row ("sharedWith" in refusal) stayed green with the spread deleted, so it guarded a word
+# rather than the behaviour it is labelled for. Both the row and its own control are here: the
+# control strips the spread out of the same text and the row must go false.
+reply_carries_shared = lambda s: "...(sharedWith.length ? { sharedWith } : {})" in s  # noqa: E731
+check("and says so in the reply, by spreading sharedWith into it", reply_carries_shared(refusal),
+      "the reply must carry the field, not just mention it")
+check("that row is not satisfied by the same text with the spread deleted (control)",
+      not reply_carries_shared(refusal.replace("...(sharedWith.length ? { sharedWith } : {})", "", 1)),
+      "the row would pass on a reply that does not carry sharedWith")
 
 # 4. Jay's page and a leftover start page still give the claim up (the 3 Dec rule)
 check("a refusal with no other agent still drops the claim", "if (!sharedWith.length)" in refusal, "")
