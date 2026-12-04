@@ -172,8 +172,9 @@ async def test_every_chrome_devtools_tool_is_present():
     names = await tool_names()
     missing = [n for n in CHROME_TOOLS if n not in names]
     assert not missing, f"missing chrome-devtools-mcp tools: {missing}"
-    # 35 chrome-devtools-mcp tools + 3 dia_* extras + the three pagehands tools (4 Dec 2026).
-    assert len(names) == 38, names
+    # 35 chrome-devtools-mcp tools + 3 dia_* extras + the three pagehands tools (4 Dec 2026)
+    # + dia_dom, the debugger-free path for tabs attach cannot reach (4 Dec 2026).
+    assert len(names) == 39, names
     for handed in ("dia_claim", "dia_release", "dia_close_session"):
         assert handed in names, f"missing the pagehands tool {handed}: {names}"
 
@@ -278,7 +279,7 @@ async def test_extras_are_the_only_ones_beyond_chrome():
     names = set(await tool_names())
     extras = names - set(CHROME_TOOLS)
     assert extras == {"dia_status", "dia_detach", "dia_cdp",
-                      "dia_claim", "dia_release", "dia_close_session"}, extras
+                      "dia_claim", "dia_release", "dia_close_session", "dia_dom"}, extras
 
 
 # ------------------------------------------------------------------ live tests
