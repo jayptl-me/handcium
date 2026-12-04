@@ -33,6 +33,7 @@ from fastmcp.utilities.types import Image
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from bridge_command import poll_diagnosis  # noqa: E402
 from agent_lease import AGENT_ID, stamp  # noqa: E402
+import exit_release  # noqa: E402
 
 BRIDGE = os.environ.get("DIA_BRIDGE_URL", "http://127.0.0.1:9777")
 CALL_TIMEOUT = float(os.environ.get("DIA_CALL_TIMEOUT", "60"))
@@ -105,6 +106,10 @@ def _bridge(cmd: dict[str, Any], timeout: float | None = None) -> dict[str, Any]
     # identity - page calls, status, health and the wake (pagehands P1, 4 Dec 2026). The extension
     # uses it to release only this process's tabs; ownership is `extension/owners.js`.
     payload = {"cmd": stamp(cmd, AGENT_ID), "timeout": timeout or CALL_TIMEOUT}
+    # A process that has reached this line may now own a tab, so it must give it back even when
+    # it is killed rather than asked to detach (pagehands P3). Armed once, from the single path
+    # every command takes; a process that never sends anything registers nothing.
+    exit_release.arm(lambda: exit_release.send(BRIDGE, _bridge_token(), AGENT_ID))
     req = urllib.request.Request(
         BRIDGE + "/request",
         data=json.dumps(payload).encode(),
