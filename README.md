@@ -1,15 +1,19 @@
-# dia mcp
+# pagehands
 
 **Dia Browser MCP server.** Let an AI agent use the Dia browser you already have open: your
 tabs, your logins, your session. No debug port, no restart, no second browser.
+
+The tool is called **pagehands**; the repo and the distribution are still `dia-mcp`, and the
+MCP server entry keeps that name until the rename (Jay's pick, 4 Dec 2026: the public name is
+`pagehands`, because "Dia" is The Browser Company's product and ours should not lean on it).
 
 `dia-mcp` is the Dia equivalent of `chrome-devtools-mcp`. It exposes the Chrome DevTools
 Protocol of a **live** Dia tab over MCP, so any agent client (Claude Desktop, Cursor, Hermes,
 VS Code) can read pages, click, type, inspect network traffic and console errors, and take
 screenshots. Built with [FastMCP](https://gofastmcp.com).
 
-Also searched for as: Dia MCP, Dia Browser MCP, Dia MCP DevTools, Dia MCP server, Dia DevTools
-MCP.
+Also searched for as: pagehands, Dia MCP, Dia Browser MCP, Dia MCP DevTools, Dia MCP server,
+Dia DevTools MCP.
 
 ```
 your agent  →  mcp_server.py  →  bridge.py (127.0.0.1:9777)  →  Dia extension  →  chrome.debugger  →  your tab
