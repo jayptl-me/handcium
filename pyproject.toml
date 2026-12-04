@@ -1,7 +1,7 @@
 [project]
 name = "dia-mcp"
 version = "0.1.0"
-description = "Drive a live browser tab from an agent: a local bridge, a Chromium extension and an MCP server."
+description = "Drive a live browser tab from an agent: a local bridge, a Chromium extension and an MCP server. The public name is pagehands; the repo, the distribution and the server entry are still dia-mcp."
 requires-python = ">=3.11"
 dependencies = ["fastmcp>=4.1,<5"]
 readme = "README.md"
