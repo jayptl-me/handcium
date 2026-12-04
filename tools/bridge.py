@@ -36,7 +36,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # bridge_command.py is at the repo root
-from bridge_command import reload_refusal  # noqa: E402
+from bridge_command import reload_refusal, touch_lease, expired_leases  # noqa: E402
 
 HOST, PORT = "127.0.0.1", 9777
 BASE = f"http://{HOST}:{PORT}"
@@ -84,6 +84,11 @@ LEASE = [0]
 # When each result arrived, so results nobody waits for any more can be dropped.
 RESULT_AT: dict = {}
 RESULT_TTL_S = 120.0
+# agent id -> when the bridge last heard from it. A server process that dies without a
+# chance to release leaves its lease here until the sweeper takes it (pagehands P4): the
+# extension then closes that agent's tabs and nobody else's.
+LEASES: dict = {}
+SWEEP_EVERY_S = 30.0
 
 
 def _drop_pollers(conns) -> int:
@@ -259,6 +264,9 @@ class Handler(BaseHTTPRequestHandler):
                 "last_poll_seconds_ago": round(age, 1) if age is not None else None,
                 "inflight": inflight,
                 "inflight_oldest_seconds": round(time.time() - oldest, 1) if oldest is not None else None,
+                "leases": len(LEASES),
+                "leased_oldest_seconds": (round(time.time() - min(LEASES.values()), 1)
+                                           if LEASES else None),
                 "refused_polls": REFUSED["count"],
                 "last_refused_seconds_ago": round(r_age, 1) if r_age is not None else None,
                 # Compared on raw timestamps here: the rounded ages above are equal to the
@@ -361,6 +369,10 @@ class Handler(BaseHTTPRequestHandler):
             cmd = payload.get("cmd") if isinstance(payload.get("cmd"), dict) else {}
             with POLLERS_LOCK:
                 inflight = len(INFLIGHT)
+                # The heartbeat is the command itself: a process that is still asking for
+                # anything is alive, and one that has stopped asking has died. No extra
+                # endpoint, no timer in the server.
+                touch_lease(LEASES, str(cmd.get("agent") or ""), time.time())
             refusal = reload_refusal(cmd, inflight, cmd.get("force") is True)
             if refusal:
                 return self._json(409, {"ok": False, "error": refusal})
@@ -384,6 +396,35 @@ def _already_serving() -> bool:
         return False
 
 
+def sweep() -> list:
+    """Release the leases nobody has touched. Returns the agents swept, for the log and a probe.
+
+    A sweep is the same command an agent sends on its way out: `{"type": "release", "agent": id}`,
+    so the extension needs no second code path and the security property (`background.js:867-870`,
+    a tab we did not open is refused) is untouched - a release can only ever give back what that
+    agent claimed.
+    """
+    now = time.time()
+    with POLLERS_LOCK:
+        gone = expired_leases(LEASES, now)
+        for agent in gone:
+            LEASES.pop(agent, None)
+    for agent in gone:
+        enqueue({"type": "release", "agent": agent, "why": "lease expired: no command from this "
+                                                          "server for 10 minutes"})
+        print(f"[sweep] released the lease of {agent} (silent for over 10 minutes)", flush=True)
+    return gone
+
+
+def _sweeper() -> None:
+    while True:
+        time.sleep(SWEEP_EVERY_S)
+        try:
+            sweep()
+        except Exception as e:  # a sweeper that dies is a leak with nothing to say
+            print(f"[sweep] failed: {type(e).__name__}: {e}", flush=True)
+
+
 def serve() -> None:
     # One bridge only. The extension long-polls a single port, so a second
     # instance would split the queue and hand commands to the wrong one — it is
@@ -400,6 +441,7 @@ def serve() -> None:
               f"(is another copy running? check {BASE}/health)", flush=True)
         raise SystemExit(1)
     print(f"bridge on {BASE}  (extension must be loaded in Dia)", flush=True)
+    threading.Thread(target=_sweeper, name="lease-sweeper", daemon=True).start()
     httpd.serve_forever()
 
 

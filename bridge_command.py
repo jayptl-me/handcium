@@ -101,3 +101,32 @@ def poll_diagnosis(health: dict | None) -> str | None:
         " out of date, or Dia is not running. If Dia is open, run tools/rotate-token.py --apply"
         " (it writes both sides), then Reload the extension in chrome://extensions."
     )
+
+
+# --- leases: which server processes are still alive (pagehands P4, 4 Dec 2026) ----------------
+# A lease is one server process. The bridge remembers when it last heard from each one; a lease
+# nobody has touched for this long is swept, and the extension then releases only that agent's
+# tabs. Measured reason (4 Dec): 14 live servers shared one global tab set, so the process that
+# died left its pages behind and the process that survived could not take them.
+LEASE_TTL_S = 600.0
+
+
+def touch_lease(leases: dict, agent: str, now: float) -> dict:
+    """Record that `agent` was alive at `now`, and hand the same dict back for one-line callers.
+
+    An empty or missing agent is not a lease: a command with no owner on it (an older client, a
+    probe) must not become a thing the sweeper can release.
+    """
+    if agent:
+        leases[agent] = now
+    return leases
+
+
+def expired_leases(leases: dict, now: float, ttl: float = LEASE_TTL_S) -> list[str]:
+    """The agents to sweep, oldest first.
+
+    Strictly older than the TTL, so 9m59s survives and 10m01s is swept - and a lease touched at
+    exactly the boundary is not a coin toss. Sorted oldest first so a sweep of two is
+    reproducible in a test and in a log.
+    """
+    return sorted((a for a, t in leases.items() if now - t > ttl), key=lambda a: leases[a])
