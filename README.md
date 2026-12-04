@@ -123,6 +123,12 @@ call answers `403`.
 Leave it running. This is the local channel between the extension and your agent. If you skip
 it, the MCP server starts it for you on first use.
 
+Run it with the venv's python, the same interpreter your harness names for the server. If you keep
+it alive with a launchd job, a systemd unit or a shortcut, that job must name this interpreter too:
+a bridge on the system Python is a second runtime for one product, and a bug that shows on one and
+not the other costs an hour to find. (Measured on the maintainer's Mac, 4 Dec 2026: the launchd job
+said `/usr/bin/python3` at 3.9.6 while every harness config used the venv at 3.12.)
+
 ### 4. It refuses a request that carries no token
 
 The bridge is a server on loopback, so the question that matters is not whether it starts but
