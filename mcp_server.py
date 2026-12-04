@@ -1371,11 +1371,12 @@ def dia_close_session() -> dict[str, Any]:
 
     It closes only the tabs this process opened - another session's tabs are never touched,
     because the agent id travels with every command - and then detaches so the user can open
-    DevTools on the tab again. What was closed is returned.
+    DevTools on the tab again. What was closed is returned. The reply is the release answer
+    itself, so the caller also sees `windowRemoved` and any refusal reason (`why`, `sharedWith`).
     """
     released = dia_release()
     detached = dia_detach()
-    return {"closed": released["closed"], "detached": detached}
+    return {**released, "detached": detached}
 
 
 @mcp.tool

@@ -12,7 +12,8 @@ The rules held down here:
   - `dia_release` names back the window the session borrowed and no other, so a session that
     opened a window gives it back and a session that attached to a tab names nothing;
   - `dia_claim` attaches when given a tab, and asks the extension to open one when not;
-  - `dia_close_session` releases and then detaches, in that order, and returns what closed.
+  - `dia_close_session` releases and then detaches, in that order, and returns the release
+    answer whole, so a refused give-back keeps its `why` and `sharedWith`.
 
 Run with the box venv (it imports mcp_server, which needs FastMCP):
 
@@ -256,8 +257,32 @@ def test_close_session_releases_then_detaches_and_gives_the_window_back():
     assert rec.types() == ["release", "detach"], rec.cmds
     assert rec.cmds[0].get("windowId") == 4, rec.cmds
     assert "windowId" not in rec.cmds[1], rec.cmds[1]
-    assert out == {"closed": [21], "detached": "detached"}, out
-    return "release window 4 then detach, closed [21]"
+    # Whole dict on purpose: the stub already answers `windowRemoved: True`, and the old
+    # assertion dropped it - so this row pinned the loss it was supposed to catch.
+    assert out == {"closed": [21], "windowRemoved": True, "detached": "detached"}, out
+    return "release window 4 then detach, closed [21], windowRemoved True"
+
+
+def test_close_session_carries_a_refused_window_answer_whole():
+    """A refused give-back must be visible on the recommended last call (4 Dec 2026).
+
+    `dia_release` answers `windowRemoved: false` with `why` and `sharedWith` when another
+    agent's page is still in the window. `dia_close_session` is the call a session makes last,
+    so throwing that answer away left a caller unable to tell a window given back from one
+    refused - the one thing it needs to know before it stops.
+    """
+    why = "that window holds 1 tab(s) that are not ours"
+    rec = Recorder({"release": {"closed": [], "windowRemoved": False,
+                                "why": why, "sharedWith": [88]},
+                    "detach": "detached"})
+    with Patched():
+        install(rec)
+        server._state["window"] = 4
+        out = server.dia_close_session()
+    assert rec.types() == ["release", "detach"], rec.cmds
+    assert out == {"closed": [], "windowRemoved": False, "why": why,
+                   "sharedWith": [88], "detached": "detached"}, out
+    return "refusal reason and sharer survive the close"
 
 
 def test_release_twice_is_a_no_op_and_an_empty_session_does_not_raise():
