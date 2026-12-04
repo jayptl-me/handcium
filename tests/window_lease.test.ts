@@ -19,6 +19,7 @@ import {
   releaseDecision,
   releaseWindow,
 } from "../extension/window-lease.js";
+import { tabsForRelease } from "../extension/owners.js";
 
 const OUR_ORIGIN = "chrome-extension://abcdefghijklmnop/";
 const START_PAGE = "chrome://start-page/7FA3C0C5-2023-4E0F";
@@ -88,18 +89,22 @@ function fakeBrowser(opts: { park?: string[] } = {}) {
   return { api, wins, removed, reads };
 }
 
-// What `release` does to our tabs (in background.js, unchanged) followed by the lease step.
+// What `release` does in background.js followed by the lease step. `agent` and `owners` are the
+// P1/P6 change: a caller closes its own tabs, and the window only goes when nothing else is in it.
 async function release(
   b: ReturnType<typeof fakeBrowser>,
   windowId: number,
   ownedTabs: Set<number>,
   ownedWindows: Set<number>,
+  owners: Map<number, string> = new Map(),
+  agent?: string,
 ) {
-  for (const id of [...ownedTabs]) {
+  for (const id of tabsForRelease(ownedTabs, owners, agent)) {
     try { await b.api.tabs.remove(id); } catch (e) {}
     ownedTabs.delete(id);
+    owners.delete(id);
   }
-  return releaseWindow(b.api, windowId, { ownedTabs, ownedWindows, owners: new Map(), ourOrigin: OUR_ORIGIN });
+  return releaseWindow(b.api, windowId, { ownedTabs, ownedWindows, owners, ourOrigin: OUR_ORIGIN, agent });
 }
 
 test("claim, work, release: the window Dia parked a start page in is given back", async () => {
@@ -121,6 +126,43 @@ test("claim, work, release: the window Dia parked a start page in is given back"
   expect(b.wins.size).toBe(0);             // and no window left behind
   expect(ownedWindows.size).toBe(0);
   expect(ownedTabs.size).toBe(0);
+});
+
+test("another agent's page keeps the window open, even when it looks like a shell", async () => {
+  // P6 (4 Dec 2026). P5 put every page hand in ONE window, so the union is no longer enough to
+  // decide "only ours is in here": agent B claims a tab and has not navigated yet, so its tab
+  // shows our own shell.html - indistinguishable from a shell by URL alone. Agent A's release
+  // used to close the window (a shell page is skippable whoever owns it) and take B's page with
+  // it. The same window with the same tabs, released by no agent at all, still goes: that is the
+  // legacy path, and it is what proves the guard is the named caller and not the URL.
+  const b = fakeBrowser();
+  const ownedTabs = new Set<number>();
+  const ownedWindows = new Set<number>();
+  const owners = new Map<number, string>();
+
+  const win = await b.api.windows.create();
+  ownedWindows.add(win.id);
+  const mine = await b.api.tabs.create({ windowId: win.id, url: "https://chatgpt.com/c/mine" });
+  ownedTabs.add(mine.id); owners.set(mine.id, "agent-a");
+  const theirs = await b.api.tabs.create({ windowId: win.id, url: OUR_ORIGIN + "shell.html" });
+  ownedTabs.add(theirs.id); owners.set(theirs.id, "agent-b");
+
+  const lease = await release(b, win.id, ownedTabs, ownedWindows, owners, "agent-a");
+
+  expect(lease.windowRemoved).toBe(false);
+  expect(lease.keptTabs).toEqual([theirs.id]);
+  expect(String(lease.why)).toContain("not ours");
+  expect(b.removed).toEqual([]);                 // the window was not closed
+  expect(b.wins.has(win.id)).toBe(true);
+  expect(ownedTabs.has(theirs.id)).toBe(true);   // B's page survived
+  expect(ownedTabs.has(mine.id)).toBe(false);    // A's own page did go
+  expect(owners.get(theirs.id)).toBe("agent-b");
+
+  // The control: the legacy caller names no agent, so the same window is given back. This is the
+  // old answer, kept deliberately, and it is what shows the refusal above came from the agent.
+  const legacy = await release(b, win.id, ownedTabs, ownedWindows, owners);
+  expect(legacy.windowRemoved).toBe(true);
+  expect(b.removed).toEqual([win.id]);
 });
 
 test("a window holding even one tab of Jay's is refused, never emptied", async () => {

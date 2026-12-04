@@ -25,12 +25,18 @@ import { forgetTab } from './owners.js';
 /**
  * May the window go, given what is in it? Pure, so a test can ask it without a browser:
  * `{remove: true}`, or `{remove: false, keptTabs, why}` naming what stopped it.
+ *
+ * `isShellYours(tabId)` is optional and defaults to "yes, any of ours is a shell". It exists for
+ * one case (4 Dec 2026, P6): since every page hand shares ONE window, a tab showing our own
+ * `shell.html` may belong to ANOTHER agent that has just claimed it and not yet navigated. That
+ * tab looks exactly like a shell and must not be closed as one. The caller that knows who is
+ * asking (pagedhands' `release`) passes a predicate that answers "is this shell mine?".
  */
-export function releaseDecision(tabs, isOurs, ourOrigin) {
+export function releaseDecision(tabs, isOurs, ourOrigin, isShellYours = () => true) {
   const kept = [];
   for (const t of tabs || []) {
     if (isOurs(t.id)) continue;
-    if (pageKind(t.url, ourOrigin) === 'ours') continue;
+    if (pageKind(t.url, ourOrigin) === 'ours' && isShellYours(t.id)) continue;
     if (isDiaStartPage(t.url)) continue;
     kept.push(t.id);
   }
@@ -133,9 +139,27 @@ function allUnresolved(tabs, keptTabs) {
  * `owners` is the map `release` uses (pagehands P2): a tab this closes also loses its owner, so
  * a reused tab id cannot inherit an agent that already gave the window back.
  */
-export async function releaseWindow(chromeApi, windowId, { ownedTabs, ownedWindows, owners, ourOrigin }) {
+export async function releaseWindow(chromeApi, windowId, { ownedTabs, ownedWindows, owners, ourOrigin, agent }) {
   // The loan ends here, on every path, before anything can return (see note 2 above).
   ownedWindows.delete(windowId);
+
+  // Whose tab is it? Since P5 (4 Dec 2026) every page hand shares ONE window, so the union is
+  // no longer a safe answer to "is this window still only ours": an agent's tab sitting beside
+  // another agent's would have let either one close the window and take the other's page with
+  // it. When the caller names an agent, only that agent's tabs (and shells) are ours. With no
+  // agent, the legacy answer stands - every tab in the union is ours - because that is what an
+  // older client and `close_window`'s own callers expect, and the probe that needs it names
+  // itself.
+  const named = typeof agent === 'string' && agent !== '';
+  const isOurs = (id) => {
+    if (!ownedTabs.has(id)) return false;
+    if (!named) return true;                  // no caller named: the legacy answer
+    return owners.get(id) === agent;
+  };
+  // A tab showing our own shell page is a shell only if nobody else has claimed it. One with no
+  // owner was never claimed by an agent (the placeholder a window is born with, or a tab this
+  // extension opened for itself), so it is safe to treat as a shell.
+  const isShellYours = (id) => !named || owners.get(id) === agent || owners.get(id) === undefined;
 
   let win;
   try {
@@ -144,7 +168,7 @@ export async function releaseWindow(chromeApi, windowId, { ownedTabs, ownedWindo
     return { windowRemoved: false, why: 'that window is already gone' };
   }
   let tabs = (win && win.tabs) || [];
-  let decision = releaseDecision(tabs, (id) => ownedTabs.has(id), ourOrigin);
+  let decision = releaseDecision(tabs, isOurs, ourOrigin, isShellYours);
 
   if (!decision.remove && allUnresolved(tabs, decision.keptTabs)) {
     const started = Date.now();
@@ -156,7 +180,7 @@ export async function releaseWindow(chromeApi, windowId, { ownedTabs, ownedWindo
         return { windowRemoved: false, why: 'that window is already gone' };
       }
       tabs = (win && win.tabs) || [];
-      decision = releaseDecision(tabs, (id) => ownedTabs.has(id), ourOrigin);
+      decision = releaseDecision(tabs, isOurs, ourOrigin, isShellYours);
       if (decision.remove) break;
       // A URL landed and it is not a start page: refuse now, do not keep waiting.
       if (!allUnresolved(tabs, decision.keptTabs)) break;
