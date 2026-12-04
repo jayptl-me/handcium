@@ -82,6 +82,32 @@ export function isClosableOrphan(url, ourOrigin, browser) {
 }
 
 /**
+ * May `tidy_windows` close a window it remembers making? The whole decision, pure, so a test can
+ * ask it without chrome.
+ *
+ * A tab is ours-to-close when we opened it (`isOurs(t.id)`) OR when it is Dia's parked start
+ * page. That second half is the fix for 4 Dec 2026 (P9): Dia puts its start page - a tab this
+ * extension never created, and so never in `ownedTabs` - into a window whose last tab closes.
+ * The old inline test demanded every tab be in `ownedTabs`, so once an agent released, the
+ * shared window held exactly one tab we did not own, `his` was never empty, and the sweep
+ * refused the window for ever while the orphan sweep skipped it (still in `ownedWindows`).
+ *
+ * `empty` means every tab is ours-to-close and none is a real web page. A tab of somebody's
+ * that is a real page keeps `his` non-empty, and a non-web page that is not a start page
+ * (`about:blank`, a New Tab) also keeps it non-empty: only the `chrome://start-page/<guid>`
+ * shell is exempt, because only that URL is a fork's parked tab rather than a window a person
+ * just opened (see `DIA_START` above). The window itself must be one we remember making; that
+ * is the caller's `ownedWindows` check, not this function's.
+ */
+export function sweepableEmpty(tabs, isOurs, ourOrigin) {
+  const list = tabs || [];
+  const his = list.filter((t) => !isOurs(t.id) && !isDiaStartPage(t.url));
+  // `isEmptyShell` is "not a real web page", for a window that is ours.
+  const empty = his.length === 0 && list.every((t) => isEmptyShell(t.url, ourOrigin));
+  return { his, empty };
+}
+
+/**
  * May the orphan sweep close this window? The whole decision, so a test can ask it without a
  * browser: unfocused, exactly one tab, and that tab is a page we may close (see
  * `isClosableOrphan`). The caller re-reads all three from the live window immediately before

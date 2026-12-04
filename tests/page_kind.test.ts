@@ -9,7 +9,7 @@
 import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import {
-  isClosableOrphan, isEmptyShell, isWebPage, pageKind, tidyDecision,
+  isClosableOrphan, isEmptyShell, isWebPage, pageKind, sweepableEmpty, tidyDecision,
 } from "../extension/page-kind.js";
 
 const OURS = "chrome-extension://abcdefghijklmnop/shell.html";
@@ -144,4 +144,69 @@ test("the sweep is wired to the predicate, not to a copy of the old regex", () =
   expect(src).toContain("url: SHELL_URL, focused: false,");
   // The one inline web regex that used to define "empty" is gone from the tidy path.
   expect(src).not.toMatch(/const empty = tabs\.every\(\(t\) => \{\s*const u = t\.url/);
+  // P9 (4 Dec 2026): the owned-window sweep asks the pure decision instead of keeping its own
+  // copy of the rule. The copy it kept demanded that every tab be in `ownedTabs`, so Dia's
+  // parked start page - a tab we never opened - refused the window for ever.
+  expect(src).toContain("sweepableEmpty(tabs, (id) => ownedTabs.has(id), OUR_ORIGIN)");
+});
+
+// ------------------------------------------------------ the window we own, and its parked shell
+//
+// 4 Dec 2026, P9, measured: `tidy_windows` closed a window it remembers making only when EVERY
+// tab in it was in `ownedTabs` (`background.js` 6c25f98:757/763). Dia parks its own start page,
+// `chrome://start-page/<guid>`, as a NEW tab id in a window whose last tab closes - so after an
+// agent released, `his.length === 1`, the window was refused, the orphan sweep skipped it (still
+// in `ownedWindows`) and the claim survived while another agent's tab was in the window. The
+// stray window the one-window rule exists to prevent, refused by the code that clears it.
+//
+// The decision is now `sweepableEmpty` in page-kind.js, where a test can ask it without chrome.
+const START_PAGE = "chrome://start-page/7FA3C0C5-2023-4E0F";
+const owns = (...ids: number[]) => {
+  const set = new Set(ids);
+  return (id: number) => set.has(id);
+};
+
+test("a window we own holding only a Dia start page is swept", () => {
+  const r = sweepableEmpty([{ id: 5, url: START_PAGE }], owns(), OUR_ORIGIN);
+  expect(r.his).toEqual([]);
+  expect(r.empty).toBe(true);
+});
+
+test("a window we own holding our shell tab plus Dia's start page is swept", () => {
+  const r = sweepableEmpty([{ id: 1, url: OURS }, { id: 5, url: START_PAGE }], owns(1), OUR_ORIGIN);
+  expect(r.his).toEqual([]);
+  expect(r.empty).toBe(true);
+});
+
+test("a window we own holding Dia's start page plus one http page is refused", () => {
+  const hisPage = { id: 6, url: "https://chatgpt.com/c/1" };
+  const r = sweepableEmpty([{ id: 5, url: START_PAGE }, hisPage], owns(), OUR_ORIGIN);
+  expect(r.his.map((t: { id: number }) => t.id)).toEqual([6]);
+  expect(r.empty).toBe(false);
+});
+
+test("about:blank is NOT exempt: a window we own holding only it is refused", () => {
+  // Only `chrome://start-page/<guid>` is exempt (page-kind.js:11-28): it is the shell a fork
+  // parks, which plain Chromium cannot render and web content cannot forge. `about:blank` is
+  // what any window a person just opened shows, so it is not evidence of anything.
+  const r = sweepableEmpty([{ id: 7, url: "about:blank" }], owns(), OUR_ORIGIN);
+  expect(r.his.map((t: { id: number }) => t.id)).toEqual([7]);
+  expect(r.empty).toBe(false);
+});
+
+test("the control: the same start-page input is refused once the exemption is removed", () => {
+  // `background.js` at 6c25f98, verbatim, so this file cannot pass on an implementation that
+  // never exempts anything: the two must disagree on exactly the start-page input.
+  const withoutExemption = (tabs: Array<{ id: number; url: string }>, isOurs: (id: number) => boolean) => {
+    const his = tabs.filter((t) => !isOurs(t.id));
+    const empty = tabs.every((t) => isOurs(t.id) && !isWebPage(t.url));
+    return { his, empty };
+  };
+  const tabs = [{ id: 5, url: START_PAGE }];
+  expect(withoutExemption(tabs, owns()).empty).toBe(false);
+  expect(sweepableEmpty(tabs, owns(), OUR_ORIGIN).empty).toBe(true);
+  // And they agree wherever nothing is exempted: a web page refuses under both.
+  const mixed = [{ id: 6, url: "http://127.0.0.1:9777/health" }];
+  expect(withoutExemption(mixed, owns(6)).empty).toBe(false);
+  expect(sweepableEmpty(mixed, owns(6), OUR_ORIGIN).empty).toBe(false);
 });

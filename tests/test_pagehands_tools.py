@@ -74,7 +74,9 @@ class Patched:
         for name, value in self.replacements.items():
             setattr(server, name, value)
         # Fresh session state, so an assertion about what a tool cleared is about this call.
-        server._state = {"attached_tab": 99, "current": 7}
+        # `window` is here even though every read is a `.get` today: without it, a future direct
+        # `_state["window"]` read under Patched raises KeyError and the failure looks like a bug.
+        server._state = {"attached_tab": 99, "current": 7, "window": None}
         server._uids.clear()
         return self
 
@@ -93,7 +95,7 @@ def install(recorder: Recorder) -> None:
 def test_release_names_the_window_it_borrowed():
     """The window `dia_claim` borrowed is the one thing that must be named back.
 
-    Measured 5 Dec 2026: `dia_claim` asked for a window, never remembered it, and `dia_release`
+    Measured 4 Dec 2026: `dia_claim` asked for a window, never remembered it, and `dia_release`
     sent a bare release - so the shared window stayed claimed with Dia's parked start page in it
     for ever, skipped by both sweeps. A release that does not name it is the leak, not the fix.
     """
@@ -212,12 +214,15 @@ def test_claim_with_a_tab_id_attaches_to_it():
         install(rec)
         out = server.dia_claim(tab_id=42)
         attached_now = server._state["attached_tab"]
+        # INSIDE the block: `Patched.__exit__` restores the saved state, whose "window" is None,
+        # so this line read there could never fail. The row is that a claim by tab id borrows no
+        # window, and a row that cannot fail does not say that (grade of 6c25f98, 4 Dec 2026).
+        assert server._state.get("window") is None, server._state
     assert rec.types() == ["attach", "list_tabs"], rec.cmds
     assert rec.cmds[0]["tabId"] == 42, rec.cmds[0]
     assert "claim" not in rec.types(), rec.cmds
     assert out == {"tabId": 42, "windowId": 9}, out
     assert attached_now == 42, attached_now
-    assert server._state.get("window") is None, server._state
     return "attach tabId=42, window 9, no window borrowed"
 
 

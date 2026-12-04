@@ -6,7 +6,7 @@
 // "which build is running" on 3 Dec 2026 and a live sweep contradicted the
 // code on disk. The `status` reply's `browser` field is the second,
 // shape-level way to tell them apart; this string is the first.
-const BUILD = '2026-12-04-shared-claim-p7';
+const BUILD = '2026-12-04-start-page-sweep-p9';
 
 // Dia Live Bridge — command channel.
 // The extension long-polls the local bridge for commands and executes them against a
@@ -30,7 +30,7 @@ const BUILD = '2026-12-04-shared-claim-p7';
 import { batchRefusal, isWhatsAppUrl, needsWhatsAppPage } from './whatsapp-guard.js';
 import { domActRefusal, domActBatchRefusal, isActablePage, SEND_LABEL, SEND_ICON } from './dom-act-guard.js';
 import { collectBudgetMs, commandLimitMs, frozenTabRefusal, runWithLimit, scrollSteps, scrollWaitMs } from './run-limits.js';
-import { isEmptyShell, isWebPage, pageKind, isClosableOrphan, tidyDecision } from './page-kind.js';
+import { isEmptyShell, isWebPage, pageKind, isClosableOrphan, sweepableEmpty, tidyDecision } from './page-kind.js';
 import { loadClaimedWindows, releaseWindow } from './window-lease.js';
 import { forgetTab, recordOwner, tabsForRelease } from './owners.js';
 
@@ -750,7 +750,12 @@ async function run(cmd) {
     // Close the windows we made that hold nothing but an empty page. Called when a session
     // closes its last chat, so a crashed or interrupted run cannot leave a shell behind.
     // Refuses to touch a window holding any tab of Jay's by construction: it only looks at
-    // windows in ownedWindows, and only when every tab in them is ours.
+    // windows in ownedWindows, and the decision (page-kind.js `sweepableEmpty`) keeps `his`
+    // non-empty for any tab that is neither ours nor Dia's parked start page.
+    //
+    // The start page is the whole of 4 Dec 2026 (P9): Dia parks one - a tab id we never created
+    // - in a window whose last tab closes, so the old test ("every tab is in ownedTabs") refused
+    // the window for ever, and the orphan sweep below skipped it because it was still claimed.
     case 'tidy_windows': {
       await ownedReady;
       const closed = [];
@@ -758,12 +763,7 @@ async function run(cmd) {
         try {
           const win = await chrome.windows.get(wid, { populate: true });
           const tabs = win.tabs || [];
-          const his = tabs.filter((t) => !ownedTabs.has(t.id));
-          // Empty means: every tab in it is ours and none holds a real page. Covers about:blank,
-          // Dia's start page, and the chrome-extension:// URL a parked tab can report (seen 3 Dec
-          // 2026). The window is ours and so are its tabs, so any browser page counts as empty
-          // here; the sweep of windows we do NOT remember is narrower (page-kind.js).
-          const empty = tabs.every((t) => ownedTabs.has(t.id) && !isWebPage(t.url));
+          const { his, empty } = sweepableEmpty(tabs, (id) => ownedTabs.has(id), OUR_ORIGIN);
           if (his.length === 0 && empty) {
             for (const t of tabs) forgetTab(ownedTabs, owners, t.id);
             ownedWindows.delete(wid);

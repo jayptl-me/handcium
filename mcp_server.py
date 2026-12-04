@@ -1331,7 +1331,7 @@ def dia_release() -> dict[str, Any]:
     session's tab and a tab no one claimed are left alone.
 
     The window is named too, and only one this session borrowed. Leaving it unnamed was the
-    5 Dec measurement: `dia_claim` borrowed a window and nothing ever gave it back, so after the
+    4 Dec measurement: `dia_claim` borrowed a window and nothing ever gave it back, so after the
     first session the shared window sat claimed with Dia's parked start page in it, skipped by
     both sweeps - the one stray window the one-window rule exists to prevent. Naming it also
     brings the extension's own answer back: `windowRemoved`, and `why` plus `sharedWith` when it
