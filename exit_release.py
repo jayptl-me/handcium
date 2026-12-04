@@ -20,7 +20,10 @@ from __future__ import annotations
 
 import atexit
 import json
+import urllib.error
 import urllib.request
+
+import bridge_command
 
 # Long enough for a bridge on loopback to answer, short enough that a stopped Dia costs a user
 # a blink at exit. The plan names 1.5 s; it is the ceiling, not a suggestion.
@@ -45,6 +48,10 @@ def send(url: str, token: str, agent: str, timeout: float = EXIT_TIMEOUT) -> tup
     printed from an atexit handler lands on top of whatever the harness was saying on its way out.
     """
     timeout = min(float(timeout), EXIT_TIMEOUT)
+    refused = bridge_command.bridge_url_refusal(url)
+    if refused:
+        # Same rule as every other call: this machine only, or nothing goes out.
+        return False, refused
     body = json.dumps(payload(agent, timeout)).encode()
     req = urllib.request.Request(
         url.rstrip("/") + "/request",
@@ -52,7 +59,7 @@ def send(url: str, token: str, agent: str, timeout: float = EXIT_TIMEOUT) -> tup
         headers={"content-type": "application/json", "x-bridge-token": token},
     )
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with bridge_command.bridge_opener().open(req, timeout=timeout) as r:
             r.read()
         return True, "released"
     except urllib.error.HTTPError as e:

@@ -36,7 +36,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # bridge_command.py is at the repo root
-from bridge_command import reload_refusal, touch_lease, expired_leases  # noqa: E402
+from bridge_command import reload_refusal, touch_lease, expired_leases, bridge_opener  # noqa: E402
 
 HOST, PORT = "127.0.0.1", 9777
 BASE = f"http://{HOST}:{PORT}"
@@ -390,7 +390,7 @@ class Handler(BaseHTTPRequestHandler):
 def _already_serving() -> bool:
     """True when a healthy bridge already owns the port (28 Nov: two starts raced and one crashed)."""
     try:
-        with urllib.request.urlopen(BASE + "/health", timeout=2) as r:
+        with bridge_opener().open(BASE + "/health", timeout=2) as r:
             return bool(json.loads(r.read() or b"{}").get("ok"))
     except Exception:
         return False
@@ -453,7 +453,7 @@ def _post(path: str, payload: dict, timeout: float = CALL_WAIT_S + 10) -> dict:
         headers={"content-type": "application/json", "x-bridge-token": TOKEN},
     )
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with bridge_opener().open(req, timeout=timeout) as r:
             return json.loads(r.read() or b"{}")
     except urllib.error.HTTPError as exc:
         # A refusal (409/403) carries the bridge's own sentence in its body. Throwing the

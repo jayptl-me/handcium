@@ -9,6 +9,59 @@ Standard library only, so the rule is testable without the MCP SDK installed.
 """
 from __future__ import annotations
 
+import urllib.parse
+import urllib.request
+
+
+# --- transport: the bridge is this machine's, and only this machine's (4 Dec 2026) ------------
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
+
+
+def _host_of(url: str) -> str:
+    """The lowercased host in `url`, or "" when there is not one.
+
+    `urlsplit` cannot split a bare IPv6 literal (`http://::1`), so its netloc is read by hand:
+    `[::1]:9777` between brackets, `::1` unchanged, `host:port` up to the colon.
+    """
+    try:
+        netloc = urllib.parse.urlsplit(url).netloc
+    except ValueError:
+        return ""
+    host = netloc.rsplit("@", 1)[-1]
+    if host.startswith("["):
+        return host[1:].split("]", 1)[0].lower()
+    if host.count(":") > 1:
+        return host.lower()
+    return host.split(":", 1)[0].lower()
+
+
+def bridge_url_refusal(url: str) -> str | None:
+    """None when `url` is this machine's bridge over plain http, else the one sentence saying why not.
+
+    `DIA_BRIDGE_URL` used to accept any host, and every command carries this process's
+    `x-bridge-token`, so one env var sent page reads, evals and the token somewhere else.
+    """
+    try:
+        scheme = urllib.parse.urlsplit(url).scheme
+    except ValueError:
+        scheme = ""
+    if scheme == "http" and _host_of(url) in LOOPBACK_HOSTS:
+        return None
+    return (
+        f"the bridge url {url!r} is refused: the bridge answers only on this machine, over plain "
+        f"http at 127.0.0.1, ::1 or localhost, and every command carries this process's token, "
+        f"so nothing was sent."
+    )
+
+
+def bridge_opener() -> urllib.request.OpenerDirector:
+    """An opener with no proxy at all.
+
+    A bare `urllib.request.urlopen` honours `http_proxy`/`https_proxy`/`all_proxy`, so a request
+    to 127.0.0.1 - token included - was handed to whatever proxy the environment named.
+    """
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
 
 def build_command(name: str, args: dict | None, allowed: set[str] | frozenset[str]) -> tuple[dict | None, str | None]:
     """The bridge command for this tool call, or (None, why not).

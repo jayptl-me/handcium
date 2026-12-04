@@ -32,7 +32,7 @@ from fastmcp.utilities.types import Image
 # A harness starts this file by absolute path from any directory, so the repo root is not always
 # on sys.path; bridge_command.py (the pure rules, stdlib only) sits beside it.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from bridge_command import poll_diagnosis  # noqa: E402
+from bridge_command import poll_diagnosis, bridge_opener, bridge_url_refusal  # noqa: E402
 from agent_lease import AGENT_ID, stamp  # noqa: E402
 import exit_release  # noqa: E402
 
@@ -88,8 +88,10 @@ def _set_caller_tab(tab_id: int | None) -> None:
 # bridge transport
 # --------------------------------------------------------------------------
 def _bridge_alive() -> bool:
+    if bridge_url_refusal(BRIDGE):
+        return False
     try:
-        with urllib.request.urlopen(BRIDGE + "/health", timeout=1.5) as r:
+        with bridge_opener().open(BRIDGE + "/health", timeout=1.5) as r:
             return r.status == 200
     except Exception:
         return False
@@ -124,6 +126,10 @@ def _bridge_token() -> str:
 
 
 def _bridge(cmd: dict[str, Any], timeout: float | None = None) -> dict[str, Any]:
+    refused = bridge_url_refusal(BRIDGE)
+    if refused:
+        # Refused before any socket opens: nothing of this session leaves the machine.
+        raise ToolError(refused)
     if not _bridge_alive():
         _ensure_bridge()
     # Every command to the bridge leaves through here, so this one line gives all of them an
@@ -140,7 +146,7 @@ def _bridge(cmd: dict[str, Any], timeout: float | None = None) -> dict[str, Any]
         headers={"content-type": "application/json", "x-bridge-token": _bridge_token()},
     )
     try:
-        with urllib.request.urlopen(req, timeout=(timeout or CALL_TIMEOUT) + 10) as r:
+        with bridge_opener().open(req, timeout=(timeout or CALL_TIMEOUT) + 10) as r:
             return json.loads(r.read() or b"{}")
     except urllib.error.HTTPError as e:
         # A refusal (409/403) is the bridge answering, not a missing one. Its body is the
@@ -161,8 +167,10 @@ def _bridge(cmd: dict[str, Any], timeout: float | None = None) -> dict[str, Any]
 
 def _health() -> dict:
     """The bridge's own account of itself, or {} when it cannot be asked."""
+    if bridge_url_refusal(BRIDGE):
+        return {}
     try:
-        with urllib.request.urlopen(BRIDGE + "/health", timeout=2) as r:
+        with bridge_opener().open(BRIDGE + "/health", timeout=2) as r:
             return json.loads(r.read() or b"{}")
     except Exception:
         return {}

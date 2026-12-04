@@ -63,7 +63,7 @@ class Patched:
     passes on nothing.
     """
 
-    NAMES = ("_call", "_bridge", "_state", "_bridge_alive", "_poller_age")
+    NAMES = ("_call", "_bridge", "_state", "_bridge_alive", "_poller_age", "bridge_opener")
 
     def __init__(self, **replacements):
         self.replacements = replacements
@@ -331,21 +331,21 @@ def test_every_command_carries_the_same_agent_id():
             result = {"tabId": 5, "windowId": 2}
         return _FakeResponse({"ok": True, "result": result})
 
-    import urllib.request
+    class _FakeOpener:
+        """Every command now leaves through `bridge_opener()`, so this is where to stand."""
 
-    real_urlopen = urllib.request.urlopen
+        def open(self, req, timeout=None, **_kw):
+            return fake_urlopen(req, timeout=timeout)
+
     with Patched():
         server._bridge_alive = lambda: True
         server._poller_age = lambda: 0.0
-        urllib.request.urlopen = fake_urlopen
-        try:
-            server.dia_claim(tab_id=5)          # attaches; borrows no window
-            server.dia_release()                # so this release names none
-            server.dia_claim(url="https://example.com/")   # this one borrows window 2
-            server.dia_release()                # and this one must say so on the wire
-            server.dia_close_session()          # already given back, so names none again
-        finally:
-            urllib.request.urlopen = real_urlopen
+        server.bridge_opener = lambda: _FakeOpener()
+        server.dia_claim(tab_id=5)          # attaches; borrows no window
+        server.dia_release()                # so this release names none
+        server.dia_claim(url="https://example.com/")   # this one borrows window 2
+        server.dia_release()                # and this one must say so on the wire
+        server.dia_close_session()          # already given back, so names none again
 
     assert sent, "nothing reached the bridge"
     agents = {p["cmd"].get("agent") for p in sent}
