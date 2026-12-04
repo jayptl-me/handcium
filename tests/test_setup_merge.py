@@ -15,6 +15,9 @@ its own `HOME`, so the exit code is the one a stranger gets:
   4. `{"mcpServers": "nope"}`              -> exit 1, byte-identical, no backup
   5. a `dia` entry naming another checkout -> exit 1, said plainly, file untouched;
      with `--replace` -> exit 0, repointed once; a second run changes nothing.
+  6. no harness config at all (a stranger's empty HOME) -> exit 0, but the last line says
+     nothing was wired and names the next step; it never reads as success.
+  7. a second run against an already-correct config -> exit 0 and still says the work is done.
 
 Cases 3 and 4 are the negative control: the fix for 1 and 2 must not become a bulldozer.
 
@@ -180,6 +183,30 @@ check("--replace twice: still exits 0", r.returncode == 0, f"exit {r.returncode}
 check("--replace twice: the file is unchanged", config_of(w).read_bytes() == replaced)
 check("--replace twice: no second backup", len(backups(w)) == 1, str(backups(w)))
 check("--replace twice: says it is already right", "already" in r.stdout, r.stdout[-300:])
+
+# 6. no harness config at all: a stranger's first problem, and never a success line -------
+w = tree()
+shutil.rmtree(w / "home" / ".gemini")          # the only config `tree()` made: HOME is now empty
+r = run(w)
+final = r.stdout.strip().splitlines()[-1] if r.stdout.strip() else "no output"
+check("no harness: exits 0", r.returncode == 0, f"exit {r.returncode}")
+check("no harness: the last line does not read as success", "RESULT: ok" not in final, final)
+check("no harness: says nothing was wired", "nothing wired" in final, final)
+check("no harness: keeps the register.py --list pointer", "register.py --list" in final, final)
+check("no harness: does not say Done", "Done." not in r.stdout)
+left = [p for p in (w / "home").rglob("*") if p.is_file()]
+check("no harness: wrote nothing into HOME", left == [], str(left))
+
+# 7. a second run against an already-correct config: still a success (idempotency) --------
+w = tree()
+config_of(w).write_text("{}", encoding="utf-8")
+run(w)
+r = run(w)
+final = r.stdout.strip().splitlines()[-1] if r.stdout.strip() else "no output"
+check("already correct: exits 0", r.returncode == 0, f"exit {r.returncode}")
+check("already correct: the last line still reads as success", "RESULT: ok" in final, final)
+check("already correct: still says the work is done", "Done." in r.stdout)
+check("already correct: says the entry is already right", "already" in r.stdout, r.stdout[-300:])
 
 if failures:
     for f in failures:

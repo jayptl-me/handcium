@@ -369,8 +369,12 @@ def _replace(key: str) -> tuple[pathlib.Path, str, str]:
     return path, old, new
 
 
-def register(dry: bool, replace: bool) -> tuple[int, list[str], int, int]:
-    """Write the dia entry into every harness found here. Returns (written, names, refused, mismatched).
+def register(dry: bool, replace: bool) -> tuple[int, list[str], int, int, bool]:
+    """Write the dia entry into every harness found here.
+
+    Returns (written, names, refused, mismatched, found_any). `found_any` is False when this
+    machine has no harness config at all: then nothing could be wired, and the caller must not
+    print the success line - a run that wrote nothing is not a run that did everything.
 
     A `dia` entry that is already here but names another checkout is counted, not rewritten: a
     moved folder is the one case where "already" is the dangerous answer, so it takes --replace.
@@ -383,7 +387,7 @@ def register(dry: bool, replace: bool) -> tuple[int, list[str], int, int]:
     found = [k for k in reg.HARNESSES if reg.find(k) is not None]
     if not found:
         say(3, "harness       none found on this machine - add one by hand, `register.py --list` shows the shapes")
-        return 0, [], 0, 0
+        return 0, [], 0, 0, False
     names: list[str] = []
     written = 0
     refused = 0
@@ -427,7 +431,7 @@ def register(dry: bool, replace: bool) -> tuple[int, list[str], int, int]:
             names.append(f"{key} (refused)")
             print(f"              {key}: {exc}")
     say(3, "harness       " + (", ".join(names) if names else "nothing to change"))
-    return written, names, refused, mismatched
+    return written, names, refused, mismatched, True
 
 
 def bridge_state(dry: bool) -> None:
@@ -477,8 +481,12 @@ def main() -> int:
         return 1
     if not make_token(a.check):
         return 1
-    written, names, refused, mismatched = register(a.check, a.replace)
+    written, names, refused, mismatched, found_any = register(a.check, a.replace)
     bridge_state(a.check)
+    if not found_any:
+        print("\nRESULT: nothing wired - this machine has no harness config, so no entry was written; "
+              "`python3 tools/register.py --list` shows the shapes, add one and run this again")
+        return 0
     if not refused and not mismatched:
         human_step()
     if refused:
