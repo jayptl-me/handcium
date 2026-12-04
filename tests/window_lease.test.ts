@@ -260,6 +260,90 @@ test("a window that is already gone is reported, not thrown", async () => {
   expect(b.removed).toEqual([]);
 });
 
+// P7, 4 Dec 2026: since P5 one window serves every agent, so "refused" has two causes that need
+// opposite answers. A refused release used to drop the claim on every path, which was right when
+// one session owned the window and wrong the moment a second one is still in it - measured live:
+// after a refused release the shared window was no longer ours and the next `ensure_window` made
+// a NEW one. That is the 32-window pile returning by a path P5 did not consider.
+test("a refused release keeps the claim while another agent is still in the window", async () => {
+  const b = fakeBrowser();
+  const win = await b.api.windows.create();
+  const ownedWindows = new Set<number>([win.id]);
+
+  const alphaTab = await b.api.tabs.create({ windowId: win.id, url: "https://example.com/alpha" });
+  const betaTab = await b.api.tabs.create({ windowId: win.id, url: OUR_ORIGIN + "shell.html" });
+  const ownedTabs = new Set([alphaTab.id, betaTab.id]);
+  const owners = new Map([[alphaTab.id, "alpha"], [betaTab.id, "beta"]]);
+
+  // alpha gives its own tab up; beta's tab is claimed and sitting on our shell page, exactly
+  // the state P6 protects.
+  const lease = await release(b, win.id, ownedTabs, ownedWindows, owners, "alpha");
+
+  expect(lease.windowRemoved).toBe(false);
+  expect(b.wins.has(win.id)).toBe(true);
+  // THE FIX: the window is still somebody's workplace, so it is still claimed.
+  expect(ownedWindows.has(win.id)).toBe(true);
+  expect(lease.sharedWith).toEqual([betaTab.id]);
+  // and the refusal is still a refusal - nothing of beta's was closed
+  expect(b.wins.get(win.id)!.map((t) => t.id)).toEqual([betaTab.id]);
+});
+
+test("and the last agent out still gives the window back", async () => {
+  const b = fakeBrowser();
+  const win = await b.api.windows.create();
+  const ownedWindows = new Set<number>([win.id]);
+
+  const betaTab = await b.api.tabs.create({ windowId: win.id, url: OUR_ORIGIN + "shell.html" });
+  const ownedTabs = new Set([betaTab.id]);
+  const owners = new Map([[betaTab.id, "beta"]]);
+
+  // Only beta is left: closing its tab parks a start page, and the window goes as before.
+  const lease = await release(b, win.id, ownedTabs, ownedWindows, owners, "beta");
+
+  expect(lease.windowRemoved).toBe(true);
+  expect(b.removed).toEqual([win.id]);
+  expect(ownedWindows.has(win.id)).toBe(false);
+});
+
+test("a window holding only Jay's page is still given up, claimed or not", async () => {
+  // The 3 Dec rule has to survive P7: a claim left on a window we refused to close is how the
+  // 25-shell leak hid from the sweep. Jay's page is not another agent's workplace.
+  const b = fakeBrowser();
+  const win = await b.api.windows.create();
+  const ownedWindows = new Set<number>([win.id]);
+
+  const ours = await b.api.tabs.create({ windowId: win.id, url: "https://example.com/ours" });
+  const his = await b.api.tabs.create({ windowId: win.id, url: "https://primevideo.com/" });
+  const ownedTabs = new Set([ours.id]);
+  const owners = new Map([[ours.id, "alpha"]]);
+
+  const lease = await release(b, win.id, ownedTabs, ownedWindows, owners, "alpha");
+
+  expect(lease.windowRemoved).toBe(false);
+  expect(lease.keptTabs).toEqual([his.id]);
+  expect(lease.sharedWith).toBeUndefined();
+  expect(ownedWindows.has(win.id)).toBe(false);
+});
+
+test("with no agent named the claim is dropped, as the legacy path always did", async () => {
+  const b = fakeBrowser();
+  const win = await b.api.windows.create();
+  const ownedWindows = new Set<number>([win.id]);
+
+  const ours = await b.api.tabs.create({ windowId: win.id, url: "https://example.com/ours" });
+  const his = await b.api.tabs.create({ windowId: win.id, url: "https://primevideo.com/" });
+  const ownedTabs = new Set([ours.id]);
+  const owners = new Map([[ours.id, "somebody"]]);
+
+  const lease = await release(b, win.id, ownedTabs, ownedWindows, owners);
+
+  // No caller named: every owned tab is ours, so the union is the legacy answer, and a refused
+  // window is given up. An older client depends on this.
+  expect(lease.windowRemoved).toBe(false);
+  expect(lease.sharedWith).toBeUndefined();
+  expect(ownedWindows.has(win.id)).toBe(false);
+});
+
 test("the claim, as a table: a window holding none of our tabs is not ours", () => {
   const t = (id: number) => ({ id });
   const ours = new Set([2]);

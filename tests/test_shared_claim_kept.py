@@ -1,0 +1,113 @@
+#!/usr/bin/env python3
+"""A refused window-scoped release keeps the claim while another agent is in it (P7, 4 Dec 2026).
+
+WHY: since P5 every page hand shares ONE window, so `release` refusing to close a window has two
+causes that need opposite answers. A window holding Jay's page, or a leftover start page, is one
+to give up - the 3 Dec leak happened because a claim left on it made the orphan sweep skip it.
+A window holding a tab ANOTHER AGENT has claimed is a window still in service, and dropping the
+claim there made the next `ensure_window` open a second window. Measured live on 4 Dec 2026: after
+a refused release the shared window 489961881 stopped being ours, and the next claim made a new
+one. That is the 32-window pile returning by a path P5 did not consider.
+
+What is checked:
+  * the claim is not dropped before the decision - the old `ownedWindows.delete(windowId)` sat
+    above `let win`, so every refusal leaked the window;
+  * the refusal path keeps the claim when `sharedWith` is non-empty, and gives it up otherwise;
+  * the close path still drops it, and so does a window that is already gone;
+  * `background.js` surfaces `sharedWith`, so a caller can see why the window stayed.
+
+Negative control: `--control` puts the unconditional delete back where it was, and the first row
+goes red. A test that cannot see the regression cannot claim to guard it.
+
+    python3 tests/test_shared_claim_kept.py
+    python3 tests/test_shared_claim_kept.py --control
+"""
+from __future__ import annotations
+
+import os
+import re
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+LEASE = os.path.join(ROOT, "extension", "window-lease.js")
+BACKGROUND = os.path.join(ROOT, "extension", "background.js")
+
+CONTROL = "--control" in sys.argv
+failures: list[str] = []
+
+
+def check(label: str, ok: bool, detail: str = "") -> None:
+    if not ok:
+        failures.append(label + (f" ({detail})" if detail else ""))
+
+
+def read(path: str) -> str:
+    with open(path, encoding="utf-8") as fh:
+        return fh.read()
+
+
+lease = read(LEASE)
+background = read(BACKGROUND)
+
+# The function body, so a `delete` somewhere else in the file cannot satisfy a row by accident.
+start = lease.index("export async function releaseWindow(")
+body = lease[start:]
+end = body.index("\n}\n")
+body = body[:end]
+
+if CONTROL:
+    # The bug, on a copy: the claim goes before anything is decided.
+    body = body.replace(
+        "export async function releaseWindow(chromeApi, windowId, { ownedTabs, ownedWindows, owners, ourOrigin, agent }) {",
+        "export async function releaseWindow(chromeApi, windowId, { ownedTabs, ownedWindows, owners, ourOrigin, agent }) {\n  ownedWindows.delete(windowId);",
+        1,
+    )
+
+# 1. the claim survives until something is known about the window
+head = body[: body.index("let win;")]
+check("releaseWindow does not drop the claim before it looks at the window",
+      "ownedWindows.delete" not in head,
+      "a delete above `let win` is the regression")
+
+# 2. the decision is asked, twice-fresh, before anything is dropped
+check("the claim is only dropped after releaseDecision answered",
+      body.index("releaseDecision(") < body.index("if (!decision.remove)"), "")
+
+# 3. a refusal keeps it while another agent's tab is in the window
+refusal = body[body.index("if (!decision.remove) {"): body.index("ownedWindows.delete(windowId);")]
+check("a refusal computes which kept tabs belong to another agent",
+      "owners.has(id) && owners.get(id) !== agent" in refusal, refusal.strip()[:160])
+check("and keeps the claim when there are any",
+      re.search(r"if \(!sharedWith\.length\) ownedWindows\.delete\(windowId\)", refusal) is not None,
+      "an unconditional delete in the refusal path leaks the shared window")
+check("and says so in the reply", "sharedWith" in refusal, "")
+
+# 4. Jay's page and a leftover start page still give the claim up (the 3 Dec rule)
+check("a refusal with no other agent still drops the claim", "if (!sharedWith.length)" in refusal, "")
+
+# 5. the paths that must always drop it, still do
+check("closing the window drops the claim", "ownedWindows.delete(windowId);\n  for (const t of tabs) forgetTab" in body, "")
+check("a window that is already gone drops it too",
+      body.count("ownedWindows.delete(windowId);") >= 3,
+      f"found {body.count('ownedWindows.delete(windowId);')}")
+
+# 6. the wire: the caller can see why the window stayed
+check("background.js returns the lease unchanged, so sharedWith reaches the caller",
+      "return { closed, ...lease };" in background, "")
+
+# 7. and the rule is not defeated by the legacy path: with no agent named, no sharing is claimed
+check("with no agent named the refusal never claims a share",
+      "const sharedWith = named" in body, "")
+
+for line in failures:
+    print("  FAIL", line)
+if CONTROL:
+    if not failures:
+        print("  FAIL the control put the claim drop back and every row still passed")
+        raise SystemExit(1)
+    print("negative control: %d row(s) red when the claim is dropped before the decision" % len(failures))
+    print("VERDICT: PASS - the control bites")
+    raise SystemExit(0)
+print("VERDICT:", "PASS - a refused release keeps the window only while another agent is in it"
+      if not failures else "FAIL - %d case(s)" % len(failures))
+raise SystemExit(0 if not failures else 1)

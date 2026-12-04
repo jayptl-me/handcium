@@ -113,7 +113,9 @@ function allUnresolved(tabs, keptTabs) {
  * a window that is already gone, or one the browser refuses, is reported in the reply rather
  * than failing a release whose tabs did close.
  *
- * TWO THINGS, both measured live on 3 Dec 2026, and both needed before this could be trusted.
+ * THREE THINGS. The first two were measured live on 3 Dec 2026 and are needed before this could
+ * be trusted; the third was measured live on 4 Dec 2026, when P5's shared window turned the
+ * second one into a leak.
  *
  * 1. The decision must not be made too early. When `release` closes our tab, Dia parks its
  *    start page in that window in the same instant, and for a moment that parked tab is blank
@@ -126,12 +128,21 @@ function allUnresolved(tabs, keptTabs) {
  *    and no retry, so the delay can never be used to walk a page of Jay's out of the decision.
  *    A blank tab that never resolves is refused at the deadline, exactly as before.
  *
- * 2. The loan ends when `release` is called, whatever happens to the window. A refused window
- *    is still given up: the claim is dropped before any decision, so a window left holding
- *    only a parked start-page tab is no longer in `ownedWindows`, and the orphan sweep in
- *    `tidy_windows` (which skips windows still claimed) can see and clear it. Keeping a claim
- *    on a window we refused to close is how the 25-shell leak hid from the sweep, one layer
- *    down.
+ * 2. A refused window is still given up, so a window left holding only a parked start-page tab
+ *    stops being claimed and the orphan sweep in `tidy_windows` (which skips windows still
+ *    claimed) can see and clear it. Keeping a claim on a window we refused to close is how the
+ *    25-shell leak hid from the sweep, one layer down.
+ *
+ * 3. UNLESS another agent is still working in it (pagehands P6/P7, 4 Dec 2026). Since P5 every
+ *    page hand shares ONE window, so "refused" now has two causes that need opposite answers:
+ *    a window holding Jay's page or a leftover start page is one to give up, but a window
+ *    holding a tab another agent has claimed is a window still in service. Dropping the claim
+ *    there made the next `ensure_window` open a SECOND window - measured live on 4 Dec 2026:
+ *    after a refused release the shared window 489961881 was no longer ours and the next claim
+ *    made a new one, which is the 32-window pile returning by a path P5 did not consider. The
+ *    claim is the window's, not one caller's, so it survives while somebody else is in there.
+ *    Honest residual: if that agent then dies without releasing, the claim outlives it until
+ *    another release names the window. Filed as the next unit rather than hidden here.
  *
  * The guard itself (`releaseDecision`) is not touched, and no wait may change its answer into
  * a yes: each re-read asks it again, and only its own `remove: true` closes the window.
@@ -140,9 +151,6 @@ function allUnresolved(tabs, keptTabs) {
  * a reused tab id cannot inherit an agent that already gave the window back.
  */
 export async function releaseWindow(chromeApi, windowId, { ownedTabs, ownedWindows, owners, ourOrigin, agent }) {
-  // The loan ends here, on every path, before anything can return (see note 2 above).
-  ownedWindows.delete(windowId);
-
   // Whose tab is it? Since P5 (4 Dec 2026) every page hand shares ONE window, so the union is
   // no longer a safe answer to "is this window still only ours": an agent's tab sitting beside
   // another agent's would have let either one close the window and take the other's page with
@@ -165,6 +173,7 @@ export async function releaseWindow(chromeApi, windowId, { ownedTabs, ownedWindo
   try {
     win = await chromeApi.windows.get(windowId, { populate: true });
   } catch (e) {
+    ownedWindows.delete(windowId);          // the window is gone; the claim goes with it
     return { windowRemoved: false, why: 'that window is already gone' };
   }
   let tabs = (win && win.tabs) || [];
@@ -177,6 +186,7 @@ export async function releaseWindow(chromeApi, windowId, { ownedTabs, ownedWindo
       try {
         win = await chromeApi.windows.get(windowId, { populate: true });
       } catch (e) {
+        ownedWindows.delete(windowId);
         return { windowRemoved: false, why: 'that window is already gone' };
       }
       tabs = (win && win.tabs) || [];
@@ -188,8 +198,17 @@ export async function releaseWindow(chromeApi, windowId, { ownedTabs, ownedWindo
   }
 
   if (!decision.remove) {
-    return { windowRemoved: false, keptTabs: decision.keptTabs, why: decision.why };
+    // Still in service? A tab another agent has claimed means the shared window is somebody
+    // else's workplace right now, so the claim stays (note 3). Anything else - Jay's page, a
+    // leftover start page - gives the claim up so the orphan sweep can clear it (note 2).
+    const sharedWith = named
+      ? decision.keptTabs.filter((id) => owners.has(id) && owners.get(id) !== agent)
+      : [];
+    if (!sharedWith.length) ownedWindows.delete(windowId);
+    return { windowRemoved: false, keptTabs: decision.keptTabs, why: decision.why,
+             ...(sharedWith.length ? { sharedWith } : {}) };
   }
+  ownedWindows.delete(windowId);
   for (const t of tabs) forgetTab(ownedTabs, owners, t.id);
   try {
     await chromeApi.windows.remove(windowId);
