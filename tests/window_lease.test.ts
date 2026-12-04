@@ -99,7 +99,7 @@ async function release(
     try { await b.api.tabs.remove(id); } catch (e) {}
     ownedTabs.delete(id);
   }
-  return releaseWindow(b.api, windowId, { ownedTabs, ownedWindows, ourOrigin: OUR_ORIGIN });
+  return releaseWindow(b.api, windowId, { ownedTabs, ownedWindows, owners: new Map(), ourOrigin: OUR_ORIGIN });
 }
 
 test("claim, work, release: the window Dia parked a start page in is given back", async () => {
@@ -213,7 +213,7 @@ test("a parked tab that never gets a URL is refused at the deadline, and still d
 
 test("a window that is already gone is reported, not thrown", async () => {
   const b = fakeBrowser();
-  const lease = await releaseWindow(b.api, 404, { ownedTabs: new Set(), ownedWindows: new Set(), ourOrigin: OUR_ORIGIN });
+  const lease = await releaseWindow(b.api, 404, { ownedTabs: new Set(), ownedWindows: new Set(), owners: new Map(), ourOrigin: OUR_ORIGIN });
   expect(lease.windowRemoved).toBe(false);
   expect(b.removed).toEqual([]);
 });

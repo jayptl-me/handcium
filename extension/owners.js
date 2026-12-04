@@ -49,3 +49,21 @@ export function dropOwner(owners, tabId) {
   owners.delete(tabId);
   return owners;
 }
+
+/**
+ * A tab stops being ours: gone from the union AND from the owner map, in one call
+ * (pagehands P2, 4 Dec 2026).
+ *
+ * These were two lines at every call site and one was easy to forget - so a tab dropped from
+ * the union stayed in the map, and a browser that reuses tab ids then handed the next tab that
+ * id an owner that had already closed it (`tabsForRelease` would hand it to that agent).
+ * Every removal goes through here; `tests/owners.test.ts` fails if `ownedTabs.delete(` comes
+ * back anywhere in `extension/*.js` outside this file.
+ *
+ * Both arguments are required: a caller that leaves the map out is a caller about to leak an
+ * owner, and a TypeError here is louder than a release that quietly closes too much.
+ */
+export function forgetTab(ownedTabs, owners, tabId) {
+  ownedTabs.delete(tabId);
+  dropOwner(owners, tabId);
+}

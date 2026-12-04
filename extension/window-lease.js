@@ -20,6 +20,7 @@
 // `releaseWindow`.
 
 import { isDiaStartPage, pageKind } from './page-kind.js';
+import { forgetTab } from './owners.js';
 
 /**
  * May the window go, given what is in it? Pure, so a test can ask it without a browser:
@@ -128,8 +129,11 @@ function allUnresolved(tabs, keptTabs) {
  *
  * The guard itself (`releaseDecision`) is not touched, and no wait may change its answer into
  * a yes: each re-read asks it again, and only its own `remove: true` closes the window.
+ *
+ * `owners` is the map `release` uses (pagehands P2): a tab this closes also loses its owner, so
+ * a reused tab id cannot inherit an agent that already gave the window back.
  */
-export async function releaseWindow(chromeApi, windowId, { ownedTabs, ownedWindows, ourOrigin }) {
+export async function releaseWindow(chromeApi, windowId, { ownedTabs, ownedWindows, owners, ourOrigin }) {
   // The loan ends here, on every path, before anything can return (see note 2 above).
   ownedWindows.delete(windowId);
 
@@ -162,7 +166,7 @@ export async function releaseWindow(chromeApi, windowId, { ownedTabs, ownedWindo
   if (!decision.remove) {
     return { windowRemoved: false, keptTabs: decision.keptTabs, why: decision.why };
   }
-  for (const t of tabs) ownedTabs.delete(t.id);
+  for (const t of tabs) forgetTab(ownedTabs, owners, t.id);
   try {
     await chromeApi.windows.remove(windowId);
   } catch (e) {

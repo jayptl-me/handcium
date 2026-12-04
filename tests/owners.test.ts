@@ -12,16 +12,19 @@
 //   - a release naming NO agent closes every owned tab - the legacy path, kept because the
 //     probes call `release` with no agent and their live proofs must keep working;
 //   - a tab nobody owns is not released by anyone: the recovery is the legacy path or a
-//     person, never another process's guess, because a wrong guess closes someone's work.
+//     person, never another process's guess, because a wrong guess closes someone's work;
+//   - a tab that stops being ours leaves the union AND the map in one call (`forgetTab`,
+//     pagehands P2), so a reused tab id cannot inherit an owner that already closed it.
 //
 // Run with: bun test tests/owners.test.ts
 import { expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
-import { dropOwner, recordOwner, tabsForRelease } from "../extension/owners.js";
+import { dropOwner, forgetTab, recordOwner, tabsForRelease } from "../extension/owners.js";
 
 const HERE = import.meta.dir;
 const BACKGROUND = readFileSync(join(HERE, "..", "extension", "background.js"), "utf8");
+const EXTENSION = join(HERE, "..", "extension");
 
 // The text of one `case '<name>'` block, up to the next case. A source assertion is the only
 // way to prove the wiring exists: these functions are correct on their own, and a release
@@ -111,6 +114,31 @@ test("dropOwner after a close: a later A-release no longer names that tab", () =
   expect(tabsForRelease(ownedTabs, owners, "agent-B")).toEqual([2]);
 });
 
+test("forgetTab: one call drops the tab from the union AND the owner map", () => {
+  // pagehands P2 (4 Dec 2026): these were two lines at every call site, and the union half is
+  // the one people remember. A tab left in the map is one `tabsForRelease` still hands to an
+  // agent that closed it, so the browser's reuse of tab ids makes it someone else's tab.
+  const { ownedTabs, owners } = fixture();
+  forgetTab(ownedTabs, owners, 1);
+  expect(ownedTabs.has(1)).toBe(false);
+  expect(owners.has(1)).toBe(false);
+  // B's tab is untouched: forgetting one tab is not forgetting the window.
+  expect(ownedTabs.has(2)).toBe(true);
+  expect(owners.get(2)).toBe("agent-B");
+  expect(tabsForRelease(ownedTabs, owners, "agent-A")).toEqual([]);
+});
+
+test("a tab id reused after forgetTab does not inherit the agent that closed it", () => {
+  const { ownedTabs, owners } = fixture();
+  forgetTab(ownedTabs, owners, 1);
+  // The browser hands tab 1 to a new tab; nobody has claimed it, so nobody may release it.
+  ownedTabs.add(1);
+  expect(tabsForRelease(ownedTabs, owners, "agent-A")).toEqual([]);
+  recordOwner(owners, 1, "agent-C");
+  expect(tabsForRelease(ownedTabs, owners, "agent-A")).toEqual([]);
+  expect(tabsForRelease(ownedTabs, owners, "agent-C")).toEqual([1]);
+});
+
 test("recordOwner leaves the map alone for an agent that is not a name", () => {
   const owners = new Map<number, string>();
   recordOwner(owners, 4, "");
@@ -118,12 +146,31 @@ test("recordOwner leaves the map alone for an agent that is not a name", () => {
   expect(owners.size).toBe(0);
 });
 
-test("wiring: claim records an owner, release asks tabsForRelease and drops the owner", () => {
+test("wiring: claim records an owner, release asks tabsForRelease and forgets the tab", () => {
   expect(caseBlock("claim")).toContain("recordOwner(");
   expect(caseBlock("release")).toContain("tabsForRelease(");
-  expect(caseBlock("release")).toContain("dropOwner(");
+  // pagehands P2: the removal goes through forgetTab, which drops the union entry AND the
+  // owner in one call. A bare `dropOwner(` alone would leave the union holding the tab.
+  expect(caseBlock("release")).toContain("forgetTab(");
   // close_tab must forget the owner too, or a reused tab id inherits it.
-  expect(caseBlock("close_tab")).toContain("dropOwner(");
+  expect(caseBlock("close_tab")).toContain("forgetTab(");
+});
+
+// Every tab removal in the extension goes through forgetTab, so no call site can drop the tab
+// from the union and leave the owner map holding it. Asserted on the source because the switch
+// needs chrome, a bridge and a browser; a new bare delete is exactly the regression this stops.
+test("no bare ownedTabs.delete( anywhere in extension/*.js outside owners.js", () => {
+  const files = readdirSync(EXTENSION).filter((f) => f.endsWith(".js"));
+  expect(files.length).toBeGreaterThan(5);
+  const offenders = files
+    .filter((f) => f !== "owners.js")
+    .filter((f) => readFileSync(join(EXTENSION, f), "utf8").includes("ownedTabs.delete("));
+  expect(offenders).toEqual([]);
+  // And the function is really used where tabs are forgotten, not merely imported.
+  const forgetCalls = (BACKGROUND.match(/forgetTab\(/g) || []).length;
+  expect(forgetCalls).toBeGreaterThanOrEqual(8);
+  const lease = readFileSync(join(EXTENSION, "window-lease.js"), "utf8");
+  expect(lease).toContain("forgetTab(");
 });
 
 test("wiring: ensure_window records the tab it makes, and invents no window ownership", () => {

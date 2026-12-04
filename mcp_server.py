@@ -44,7 +44,8 @@ mcp = FastMCP(
         "Controls the Dia browser the user already has open. Tool names, pageId routing "
         "and uid element references follow chrome-devtools-mcp. Start with list_pages, "
         "then take_snapshot to get uids. Page calls focus the tab, because Dia freezes "
-        "background tabs. Call dia_detach when finished."
+        "background tabs. Claim a page with dia_claim, and call dia_close_session when "
+        "finished: it closes this session's tabs and detaches."
     ),
 )
 
@@ -1206,6 +1207,79 @@ def dia_detach() -> str:
     _uids.clear()
     _call({"type": "detach"}, timeout=20)
     return "detached"
+
+
+@mcp.tool
+def dia_claim(tab_id: int | None = None, url: str | None = None) -> dict[str, Any]:
+    """Take a page of this session's own, and own it until `dia_release`.
+
+    With `tab_id`, attach to that tab. It must already be one of ours (`dia_list_tabs` marks
+    ours `ours: true`): the extension refuses a tab this server did not open, and nothing here
+    sends `force`. Without `tab_id`, the extension opens a tab - on `url`, or on its own blank
+    shell - inside the session's window, attaches to it, and hands back where it landed.
+
+    Call it at the start of the work, and `dia_close_session` at the end: a page claimed and
+    never released outlives the session that opened it.
+
+    Args:
+        tab_id: An existing tab of ours to attach to.
+        url: Page to open when no tab_id is given.
+    """
+    opened: dict[str, Any] = {}
+    if tab_id is not None:
+        # Attach only. The refusal at extension/background.js:867-870 is the security property
+        # that keeps an agent out of Jay's other windows; a claim never routes around it.
+        _call({"type": "attach", "tabId": int(tab_id)}, timeout=30)
+        landed = int(tab_id)
+        window_id: int | None = None
+        for tab in _call({"type": "list_tabs"}, timeout=20) or []:
+            if int(tab.get("tabId") or 0) == landed:
+                window_id = tab.get("windowId")
+                break
+    else:
+        cmd: dict[str, Any] = {"type": "claim", "active": False}
+        if url:
+            cmd["url"] = url
+        opened = _call(cmd, timeout=30) or {}
+        landed = int(opened.get("tabId") or 0)
+        if not landed:
+            raise ToolError("the extension opened no tab and named none; call dia_list_tabs")
+        window_id = opened.get("windowId")
+    _state["attached_tab"] = landed
+    return {"tabId": landed, "windowId": window_id}
+
+
+@mcp.tool
+def dia_release() -> dict[str, Any]:
+    """Give back every page this session opened, and close nothing that is not ours.
+
+    Sends the extension's `release` with no window id, so only the caller's own tabs close:
+    every command carries this process's agent id (stamped in `_bridge`), and the extension
+    looks the tabs up by it (`extension/owners.js`). Another session's tab, a tab no one
+    claimed, and the windows this session did not borrow are all left alone. Our attachment,
+    page and uid state is cleared, as `dia_detach` does.
+
+    Call it when the work is done. Twice is harmless - the second call closes nothing and says
+    so - and a session that claimed nothing releases nothing without raising.
+    """
+    _state["attached_tab"] = None
+    _state["current"] = None
+    _uids.clear()
+    res = _call({"type": "release"}, timeout=30) or {}
+    return {"closed": [int(i) for i in (res.get("closed") or [])]}
+
+
+@mcp.tool
+def dia_close_session() -> dict[str, Any]:
+    """End the session's page hands: release its tabs, then detach. Call it last.
+
+    It closes only the tabs this process opened - another session's tabs are never touched,
+    because the agent id travels with every command - and then detaches so the user can open
+    DevTools on the tab again. What was closed is returned.
+    """
+    released = dia_release()
+    detached = dia_detach()
+    return {"closed": released["closed"], "detached": detached}
 
 
 @mcp.tool

@@ -6,7 +6,7 @@
 // "which build is running" on 3 Dec 2026 and a live sweep contradicted the
 // code on disk. The `status` reply's `browser` field is the second,
 // shape-level way to tell them apart; this string is the first.
-const BUILD = '2026-12-04-owner-lease';
+const BUILD = '2026-12-04-owner-lease-p2';
 
 // Dia Live Bridge — command channel.
 // The extension long-polls the local bridge for commands and executes them against a
@@ -32,7 +32,7 @@ import { domActRefusal, domActBatchRefusal, DOM_ACT_ORIGINS } from './dom-act-gu
 import { commandLimitMs, frozenTabRefusal, runWithLimit } from './run-limits.js';
 import { isEmptyShell, isWebPage, pageKind, isClosableOrphan, tidyDecision } from './page-kind.js';
 import { loadClaimedWindows, releaseWindow } from './window-lease.js';
-import { dropOwner, recordOwner, tabsForRelease } from './owners.js';
+import { forgetTab, recordOwner, tabsForRelease } from './owners.js';
 
 const BRIDGE = 'http://127.0.0.1:9777';
 // Our own pages, so a window holding one of them can be told from a person's window.
@@ -96,7 +96,7 @@ const ownedReady = chrome.storage.local.get(['ownedTabs', 'ownedWindows'])
     // Tab ids are reused across a browser restart, so a stored id that no longer exists must
     // be dropped too, or one of Jay's tabs can later wear it and count as ours.
     const live = new Set((await chrome.tabs.query({})).map((t) => t.id));
-    for (const id of [...ownedTabs]) if (!live.has(id)) ownedTabs.delete(id);
+    for (const id of [...ownedTabs]) if (!live.has(id)) forgetTab(ownedTabs, owners, id);
     saveOwned();   // a window or tab that closed while we were asleep is dropped from the list
   })
   .catch(() => {});
@@ -318,7 +318,7 @@ chrome.debugger.onDetach.addListener((source, reason) => {
 
 chrome.tabs.onRemoved.addListener(async (tabId) => {
   await ownedReady; // a wake restore must not re-add a tab that just closed
-  ownedTabs.delete(tabId);
+  forgetTab(ownedTabs, owners, tabId);
   saveOwned();
 });
 
@@ -649,7 +649,7 @@ async function run(cmd) {
         const sibs = await chrome.tabs.query({ windowId: cmd.windowId }).catch(() => []);
         for (const s of sibs) {
           if (s.id !== tab.id && ownedTabs.has(s.id) && isEmptyShell(s.url, OUR_ORIGIN)) {
-            ownedTabs.delete(s.id);
+            forgetTab(ownedTabs, owners, s.id);
             try { await chrome.tabs.remove(s.id); } catch (e) {}
           }
         }
@@ -739,7 +739,7 @@ async function run(cmd) {
           // here; the sweep of windows we do NOT remember is narrower (page-kind.js).
           const empty = tabs.every((t) => ownedTabs.has(t.id) && !isWebPage(t.url));
           if (his.length === 0 && empty) {
-            for (const t of tabs) ownedTabs.delete(t.id);
+            for (const t of tabs) forgetTab(ownedTabs, owners, t.id);
             ownedWindows.delete(wid);
             saveOwned();
             await chrome.windows.remove(wid);
@@ -779,7 +779,7 @@ async function run(cmd) {
             const now = again.tabs || [];
             if ((now[0] && (now[0].url || '')) !== o.url) continue;
             if (!tidyDecision({ focused: !!again.focused, tabCount: now.length, url: o.url }, OUR_ORIGIN, browser)) continue;
-            ownedTabs.delete(o.tabId);
+            forgetTab(ownedTabs, owners, o.tabId);
             saveOwned();
             await chrome.windows.remove(o.windowId);
             closed.push(o.windowId);
@@ -821,7 +821,7 @@ async function run(cmd) {
         return { closed: false, why: 'that window holds ' + his.length + ' of his tabs',
                  windowId: cmd.windowId, keptTabs: his.map((t) => t.id) };
       }
-      for (const t of win.tabs || []) ownedTabs.delete(t.id);
+      for (const t of win.tabs || []) forgetTab(ownedTabs, owners, t.id);
       ownedWindows.delete(cmd.windowId);
       saveOwned();
       await chrome.windows.remove(cmd.windowId);
@@ -844,14 +844,13 @@ async function run(cmd) {
       for (const id of tabsForRelease(ownedTabs, owners, cmd.agent)) {
         try { if (attachedTabId === id) await detach(); await chrome.tabs.remove(id); closed.push(id); }
         catch (e) {}
-        ownedTabs.delete(id);
-        dropOwner(owners, id);
+        forgetTab(ownedTabs, owners, id);
       }
       saveOwned();
       if (attachedTabId != null) await detach();
       if (cmd.windowId == null) return { closed };
       const lease = await releaseWindow(chrome, cmd.windowId, {
-        ownedTabs, ownedWindows, ourOrigin: OUR_ORIGIN,
+        ownedTabs, ownedWindows, owners, ourOrigin: OUR_ORIGIN,
       });
       saveOwned();
       return { closed, ...lease };
@@ -906,7 +905,7 @@ async function run(cmd) {
       const sibs = await chrome.tabs.query({ windowId }).catch(() => []);
       for (const s of sibs) {
         if (s.id !== tab.id && ownedTabs.has(s.id) && isEmptyShell(s.url, OUR_ORIGIN)) {
-          ownedTabs.delete(s.id);
+          forgetTab(ownedTabs, owners, s.id);
           try { await chrome.tabs.remove(s.id); } catch (e) {}
         }
       }
@@ -934,15 +933,14 @@ async function run(cmd) {
         // Dia answers a closed last tab by putting a start page in the window instead of
         // closing it, so the window has to be removed while it is still empty.
         ownedWindows.delete(wid);
-        ownedTabs.delete(cmd.tabId);
-        dropOwner(owners, cmd.tabId);
+        forgetTab(ownedTabs, owners, cmd.tabId);
         saveOwned();
         await detachTab(cmd.tabId);
         await chrome.windows.remove(wid);
         return { closed: cmd.tabId, windowClosed: wid };
       }
       await chrome.tabs.remove(cmd.tabId);
-      ownedTabs.delete(cmd.tabId); dropOwner(owners, cmd.tabId); saveOwned();
+      forgetTab(ownedTabs, owners, cmd.tabId); saveOwned();
       await detachTab(cmd.tabId);
       return { closed: cmd.tabId };
     }

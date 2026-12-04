@@ -130,9 +130,10 @@ test("the sweep is wired to the predicate, not to a copy of the old regex", () =
   expect(src).toContain("tidyDecision({ focused: !!again.focused, tabCount: now.length, url: o.url }, OUR_ORIGIN, browser)");
   // A tab opened, a focus change or a URL change during the sweep skips the window.
   expect(src).toContain("if ((now[0] && (now[0].url || '')) !== o.url) continue;");
-  // A stored tab id that no longer exists is dropped before it is trusted.
+  // A stored tab id that no longer exists is dropped before it is trusted - through
+  // `forgetTab`, so the owner map learns it too (pagehands P2, 4 Dec 2026).
   expect(src).toContain("const live = new Set((await chrome.tabs.query({})).map((t) => t.id));");
-  expect(src).toContain("if (!live.has(id)) ownedTabs.delete(id);");
+  expect(src).toContain("if (!live.has(id)) forgetTab(ownedTabs, owners, id);");
   // The decision is fed the browser it detected. That field is diagnostics only now: the
   // start-page half is read from the URL (page-kind.js), never gated on it.
   expect(src).toContain("isClosableOrphan(u, OUR_ORIGIN, browser)");
