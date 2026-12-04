@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The forwarder may not be told which command to run by its own arguments.
+"""A tool call may not be told which command to run by its own arguments.
 
 `{"type": name, **args}` let any caller override the type: a `status` call carrying
 `{"type": "cdp"}` reached the bridge as a CDP command, and `{"type": "eval"}` as

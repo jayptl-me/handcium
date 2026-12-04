@@ -1,7 +1,7 @@
 # Plain-English → browser action (no model in the common case)
 
 Files: `plainenglish.py`, `tests/test_plainenglish.py`. Stdlib only, no dependency added,
-nothing outside those two files touched. `background.js` and `dia_forwarder.py` untouched;
+nothing outside those two files touched. `background.js` untouched;
 nothing committed.
 
 ## What works
@@ -93,7 +93,7 @@ ignored today (`git check-ignore -v .plainenglish-cache.json` → exit 1). Whoev
 - No learning from failures or refusals: only successful actions are remembered, and only by
   FIFO cap (500) — no age decay, no per-site ranking.
 - No retry/backoff on the model call: one POST, then rung "none".
-- No async/threading: synchronous like `dia_forwarder.py`, so a caller can run it in a thread.
+- No async/threading: synchronous like `mcp_server.py`, so a caller can run it in a thread.
 - No confidence calibration from real traffic; the two thresholds are hand-set and will want
   tuning once there are receipts.
 - Cache trusts ref liveness only — if a page re-renders a *different* element at the same ref,

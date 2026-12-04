@@ -2,7 +2,7 @@
 """Rotate the local bridge token in one move, and never print it.
 
 Two files hold the same secret and must never drift:
-  .bridge-token                 the bridge and the forwarder read it (repo root, 0600)
+  .bridge-token                 the bridge and the server read it (repo root, 0600)
   extension/bridge-token.txt    the extension reads it (gitignored, 0600)
 
 The old value is archived first (nothing is deleted), then both files are written with the

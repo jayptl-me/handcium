@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """dia_dom: the debugger-free commands on the main MCP surface (4 Dec 2026).
 
-A Claude session talks to mcp_server.py, not the forwarder. Without a dom tool there, the
+A Claude session talks to mcp_server.py, the one server. Without a dom tool there, the
 WhatsApp tab (where attach fails) had no way in at all.
 
 Held down here: the command type comes from `action` and can never be overridden by args, the

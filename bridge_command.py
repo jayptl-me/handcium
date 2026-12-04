@@ -1,8 +1,9 @@
 """One tool call, one command type — and the type always comes from the tool name.
 
-The forwarder used to build `{"type": name, **args}`, so any argument named `type` won by
-default: a `status` call carrying `{"type": "eval"}` reached the extension as arbitrary
-page JavaScript. Nothing offered that tool, so nothing asked a person either.
+The retired two-server forwarder (retired/2026-12-04/dia_forwarder.py) built `{"type": name, **args}`,
+so any argument named `type` won by default: a `status` call carrying `{"type": "eval"}` reached
+the extension as arbitrary page JavaScript. Nothing offered that tool, so nothing asked a person
+either.
 
 Standard library only, so the rule is testable without the MCP SDK installed.
 """
@@ -20,7 +21,7 @@ def build_command(name: str, args: dict | None, allowed: set[str] | frozenset[st
         return None, f"unknown tool: {name}"
     arguments = dict(args or {})
     claimed = arguments.pop("type", None)
-    # how long the caller waits is the forwarder's business, not the bridge's
+    # how long the caller waits is the server's business, not the bridge's
     if name != "wait_for":  # wait_for's timeout is its own page wait, not the caller's
         arguments.pop("timeout", None)
     if claimed is not None and claimed != name:
