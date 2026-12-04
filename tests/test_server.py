@@ -117,6 +117,7 @@ def reset() -> None:
     server._console_ids.clear()
     server._state["attached_tab"] = None
     server._state["current"] = None
+    server._set_caller_tab(None)
     setattr(server, "_next_page_id", 1)
 
 

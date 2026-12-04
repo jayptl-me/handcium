@@ -19,6 +19,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -65,6 +66,22 @@ _uids: dict[str, int] = {}           # "page:uid" -> backendNodeId
 _net_ids: dict[int, list[str]] = {}  # pageId -> [requestId]
 _console_ids: dict[int, list[dict]] = {}
 _bridge_spawn: dict[str, bool] = {"tried": False}
+
+# Which tab the *calling* thread is reading. This was one process-global (`_state["attached_tab"]`)
+# until 4 Dec 2026: `_use_page` wrote it just before a read and `_tabbed` stamped the read from it,
+# so two tool calls running at once in one server could be stamped with each other's tab and a read
+# came back with another page's document without raising - the shape of the two-lane misread ruled
+# VOID as row 6. Routing is now per caller. The global keeps the last attach for `dia_status`, and is
+# no longer the source a command is stamped from.
+_CALLER = threading.local()
+
+
+def _caller_tab() -> int | None:
+    return getattr(_CALLER, "tab", None)
+
+
+def _set_caller_tab(tab_id: int | None) -> None:
+    _CALLER.tab = tab_id
 
 
 # --------------------------------------------------------------------------
@@ -194,10 +211,12 @@ _TAB_AGNOSTIC = {
 
 
 def _tabbed(cmd: dict[str, Any]) -> dict[str, Any]:
-    """Give a tab-targeted command the tab this server is attached to, if it names none."""
+    """Give a tab-targeted command the tab this *caller* is attached to, if it names none."""
     if cmd.get("type") in _TAB_AGNOSTIC or "tabId" in cmd:
         return cmd
-    tab = _state.get("attached_tab")
+    tab = _caller_tab()
+    if tab is None:
+        tab = _state.get("attached_tab")
     if tab is None:
         return cmd
     return {**cmd, "tabId": tab}
@@ -297,9 +316,10 @@ def _use_page(pageId: int | None) -> int:
             raise ToolError("no web tabs open in Dia")
         pid = max(pages)
     tab_id = pages[pid]
-    if _state["attached_tab"] != tab_id:
+    if _caller_tab() != tab_id:
         _call({"type": "attach", "tabId": tab_id}, timeout=30)
-        _state["attached_tab"] = tab_id
+        _set_caller_tab(tab_id)
+    _state["attached_tab"] = tab_id
     _call({"type": "cdp", "method": "Page.bringToFront", "params": {}}, timeout=15)
     _state["current"] = pid
     return pid
@@ -444,6 +464,7 @@ def new_page(url: str, timeout: float = 15.0) -> str:
     # Dia does not park it — the freeze rule needs one activation, not the user's attention.
     created = _call({"type": "create_tab", "url": url, "active": False}, timeout=timeout) or {}
     _state["attached_tab"] = None
+    _set_caller_tab(None)
     tab_id = int(created.get("tabId") or 0)
     # The new tab can take a moment to show up in the tab list.
     deadline = time.time() + max(2.0, timeout)
@@ -476,6 +497,8 @@ def close_page(pageId: int) -> str:
     if tab_id is None:
         raise ToolError(f"unknown pageId {pageId}")
     _call({"type": "close_tab", "tabId": tab_id}, timeout=20)
+    if _caller_tab() == tab_id:
+        _set_caller_tab(None)
     if _state["attached_tab"] == tab_id:
         _state["attached_tab"] = None
         _state["current"] = None
@@ -1208,8 +1231,9 @@ def dia_status() -> dict[str, Any]:
     Not part of chrome-devtools-mcp; useful when something looks wrong.
     """
     res = _call({"type": "status"}, timeout=20) or {}
+    mine = _caller_tab()
     return {
-        "attached_tab": _state["attached_tab"],
+        "attached_tab": mine if mine is not None else _state["attached_tab"],
         "selected_page": _state["current"],
         "pages": _refresh_pages(),
         "bridge": res,
@@ -1226,6 +1250,7 @@ def dia_detach() -> str:
     _state["attached_tab"] = None
     _state["current"] = None
     _uids.clear()
+    _set_caller_tab(None)
     _call({"type": "detach"}, timeout=20)
     return "detached"
 
@@ -1328,6 +1353,7 @@ def dia_claim(tab_id: int | None = None, url: str | None = None) -> dict[str, An
     if tab_id is None and window_id is not None:
         _state["window"] = int(window_id)
     _state["attached_tab"] = landed
+    _set_caller_tab(landed)
     return {"tabId": landed, "windowId": window_id}
 
 
@@ -1354,6 +1380,7 @@ def dia_release() -> dict[str, Any]:
     _state["attached_tab"] = None
     _state["current"] = None
     _uids.clear()
+    _set_caller_tab(None)
     borrowed = _state.get("window")
     cmd: dict[str, Any] = {"type": "release"}
     if borrowed is not None:
