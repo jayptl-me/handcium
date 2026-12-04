@@ -165,11 +165,15 @@ def test_claim_without_a_tab_id_asks_the_extension_to_open_one():
     with Patched():
         install(rec)
         out = server.dia_claim(url="https://example.com/x")
-    assert rec.types() == ["claim"], rec.cmds
-    assert rec.cmds[0]["url"] == "https://example.com/x", rec.cmds[0]
-    assert rec.cmds[0]["active"] is False, rec.cmds[0]   # never takes Jay's screen
+    # P5 (4 Dec): the shared window is asked for first, so the tab is not created into
+    # whichever window happens to be in front. This fake answers nothing for `ensure_window`,
+    # which is the graceful path - the claim still goes out and still opens a page.
+    assert rec.types() == ["ensure_window", "claim"], rec.cmds
+    assert "windowId" not in rec.cmds[1], rec.cmds[1]
+    assert rec.cmds[1]["url"] == "https://example.com/x", rec.cmds[1]
+    assert rec.cmds[1]["active"] is False, rec.cmds[1]   # never takes Jay's screen
     assert out == {"tabId": 7, "windowId": 3}, out
-    return "claim url given, window 3"
+    return "ensure_window, then claim url given, window 3"
 
 
 def test_close_session_releases_then_detaches():

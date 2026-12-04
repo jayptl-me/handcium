@@ -1291,7 +1291,17 @@ def dia_claim(tab_id: int | None = None, url: str | None = None) -> dict[str, An
                 window_id = tab.get("windowId")
                 break
     else:
+        # One shared window by default (pagehands P5). The extension's `claim` calls
+        # `chrome.tabs.create` with whatever window id it is given, and with none the browser
+        # picks - measured 4 Dec: the tab lands in whichever window is in front, which can be
+        # Jay's own, and two servers each got a window of their own. Asking for the shared
+        # window first makes the reuse the path. Each tab still records its own agent, so a
+        # release by one server closes its own pages and leaves the other's beside them.
+        shared = _call({"type": "ensure_window"}, timeout=30) or {}
         cmd: dict[str, Any] = {"type": "claim", "active": False}
+        shared_window = shared.get("windowId")
+        if shared_window is not None:
+            cmd["windowId"] = int(shared_window)
         if url:
             cmd["url"] = url
         opened = _call(cmd, timeout=30) or {}
