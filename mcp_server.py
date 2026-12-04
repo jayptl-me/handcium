@@ -1209,6 +1209,55 @@ def dia_detach() -> str:
     return "detached"
 
 
+def _num(v: Any, default: float, lo: float, hi: float) -> float:
+    """A caller's number, clamped; anything not a number is the default (mirrors run-limits.js)."""
+    try:
+        n = float(v)
+    except (TypeError, ValueError):
+        return default
+    return default if n != n else max(lo, min(hi, n))
+
+
+_DOM_ACTIONS = ("read", "click", "fill", "key", "scroll", "collect", "open_chat", "search", "type", "send")
+
+
+@mcp.tool
+def dia_dom(action: str, tab_id: int, args: dict[str, Any] | None = None, timeout: float = 60.0) -> Any:
+    """Drive a tab WITHOUT the debugger, for tabs where attach fails (WhatsApp Web, or any tab
+    another extension's frame is in). Runs the extension's dom_<action> command.
+
+    Actions and their args:
+      read     mode: text | buttons | controls | links | wa_messages | wa_chats; selector, maxChars
+      click    selector or text (+ contains, within, nth); how: click | dblclick | rightclick | hover | focus
+      fill     selector or text, value; commit
+      key      key (Enter, Escape, Tab, arrows, one character); mods 1 Alt 2 Ctrl 4 Cmd 8 Shift; selector
+      scroll   direction up | down | top | bottom; px, steps, waitMs; selector (the list to scroll)
+      collect  selector of the rows, attr; budget seconds - a full, deduplicated history in page order
+      open_chat / search / type / send   WhatsApp only
+
+    Acts (click, fill, key) run on a tab this session opened, or on the owner's tab once he named
+    it for the job: pass force: true in args. A send (a Send control, Enter in a message box,
+    or action send) needs confirm: true, on its own call, after the person said yes.
+
+    Args:
+        action: One of the actions above.
+        tab_id: The tab to drive (from dia_list_tabs / list_pages).
+        args: The action's arguments.
+        timeout: Seconds to wait for the answer.
+    """
+    if action not in _DOM_ACTIONS:
+        raise ToolError(f"action must be one of {', '.join(_DOM_ACTIONS)}")
+    cmd: dict[str, Any] = {k: v for k, v in (args or {}).items() if k not in ("type", "tabId")}
+    cmd.update({"type": f"dom_{action}", "tabId": int(tab_id)})
+    if action == "collect":
+        timeout = max(timeout, _num(cmd.get("budget"), 40, 5, 240) + 25)
+    elif action == "scroll":
+        steps = int(_num(cmd.get("steps"), 1, 1, 50))
+        wait = _num(cmd.get("waitMs"), 600, 0, 5000) if cmd.get("waitMs") is not None else 600
+        timeout = max(timeout, steps * wait / 1000 + 25)
+    return _call(cmd, timeout=timeout)
+
+
 @mcp.tool
 def dia_claim(tab_id: int | None = None, url: str | None = None) -> dict[str, Any]:
     """Take a page of this session's own, and own it until `dia_release`.

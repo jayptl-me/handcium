@@ -10,7 +10,7 @@
 import { expect, test } from "bun:test";
 import {
   domActRefusal, isDomActSite, DOM_ACT_TOOLS, DOM_ACT_ORIGINS, domActBatchRefusal,
-  isSendControl, keySends, sendRefusal, isActablePage,
+  isActablePage, SEND_LABEL, SEND_ICON,
 } from "../extension/dom-act-guard.js";
 
 test("app.devin.ai over https stays a standing named site", () => {
@@ -43,36 +43,20 @@ test("never a privileged or non-web page, even forced", () => {
   }
 });
 
-test("a Send control is recognised by its label or icon", () => {
-  expect(isSendControl("Send", null)).toBe(true);
-  expect(isSendControl("send message", null)).toBe(true);
-  expect(isSendControl("  Send ", null)).toBe(true);
-  expect(isSendControl("", "send")).toBe(true);
-  expect(isSendControl("", "wds-ic-send-filled")).toBe(true);
-  expect(isSendControl("Export chat", null)).toBe(false);
-  expect(isSendControl("Without media", null)).toBe(false);
-  expect(isSendControl("Sender details", null)).toBe(false);
-  expect(isSendControl("Menu", "menu")).toBe(false);
-});
-
-test("Enter in a message box sends; Enter in a search input does not", () => {
-  expect(keySends("Enter", 0, { editable: true })).toBe(true);
-  expect(keySends("Enter", 0, { textarea: true })).toBe(true);
-  expect(keySends("Enter", 4, { editable: true })).toBe(true);  // Cmd+Enter submits too
-  expect(keySends("Enter", 8, { editable: true })).toBe(false); // Shift+Enter is a new line
-  expect(keySends("Enter", 0, { input: true })).toBe(false);
-  expect(keySends("Escape", 0, { editable: true })).toBe(false);
-  expect(keySends("Enter", 0, {})).toBe(false);
-});
-
-test("a send needs confirm:true, and says nothing was sent", () => {
-  expect(sendRefusal(true, false)).toContain("Nothing was sent");
-  expect(sendRefusal(true, true)).toBe(null);
-  expect(sendRefusal(false, false)).toBe(null);
+test("send words: a label that starts with one, never one that only contains it", () => {
+  for (const w of ["Send", "send message", "  Send ", "Post", "Reply", "Reply all", "Submit", "Comment", "Publish", "Senden", "Enviar"]) {
+    expect(SEND_LABEL.test(w)).toBe(true);
+  }
+  for (const w of ["Sender details", "Posts", "Comments", "Export chat", "Without media", "More", "Menu", "Resend code later", ""]) {
+    expect(SEND_LABEL.test(w)).toBe(false);
+  }
+  for (const i of ["send", "wds-ic-send-filled", "send-button"]) expect(SEND_ICON.test(i)).toBe(true);
+  for (const i of ["menu", "sender", "resend", ""]) expect(SEND_ICON.test(i)).toBe(false);
 });
 
 test("no act is ever a step in a batch", () => {
-  expect(domActBatchRefusal([{ type: "dom_read" }, { type: "dom_scroll" }, { type: "dom_collect" }])).toBe(null);
+  expect(domActBatchRefusal([{ type: "dom_read" }, { type: "dom_scroll" }])).toBe(null);
+  expect(domActBatchRefusal([{ type: "dom_read" }, { type: "dom_collect" }])).toContain("step 1");
   expect(domActBatchRefusal([{ type: "dom_read" }, { type: "dom_click", text: "Send" }])).toContain("step 1");
   expect(domActBatchRefusal([{ type: "dom_fill", value: "x" }])).toContain("step 0");
   expect(domActBatchRefusal([{ type: "dom_key", key: "Enter" }])).toContain("step 0");

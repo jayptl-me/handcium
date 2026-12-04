@@ -6,7 +6,7 @@
 // "which build is running" on 3 Dec 2026 and a live sweep contradicted the
 // code on disk. The `status` reply's `browser` field is the second,
 // shape-level way to tell them apart; this string is the first.
-const BUILD = '2026-12-04-owner-lease-p2';
+const BUILD = '2026-12-04-dom-everywhere';
 
 // Dia Live Bridge — command channel.
 // The extension long-polls the local bridge for commands and executes them against a
@@ -28,8 +28,8 @@ const BUILD = '2026-12-04-owner-lease-p2';
 // of per-key events) and `press` (a shortcut instead of hunting a button).
 
 import { batchRefusal, isWhatsAppUrl, needsWhatsAppPage } from './whatsapp-guard.js';
-import { domActRefusal, domActBatchRefusal, DOM_ACT_ORIGINS } from './dom-act-guard.js';
-import { commandLimitMs, frozenTabRefusal, runWithLimit } from './run-limits.js';
+import { domActRefusal, domActBatchRefusal, isActablePage, SEND_LABEL, SEND_ICON } from './dom-act-guard.js';
+import { collectBudgetMs, commandLimitMs, frozenTabRefusal, runWithLimit, scrollSteps, scrollWaitMs } from './run-limits.js';
 import { isEmptyShell, isWebPage, pageKind, isClosableOrphan, tidyDecision } from './page-kind.js';
 import { loadClaimedWindows, releaseWindow } from './window-lease.js';
 import { forgetTab, recordOwner, tabsForRelease } from './owners.js';
@@ -588,7 +588,8 @@ const TAB_AGNOSTIC = new Set([
   'status', 'list_tabs', 'claim', 'release', 'attach', 'detach', 'new_window',
   'list_windows', 'close_window', 'ensure_window', 'tidy_windows',
   'close_tab', 'activate_tab', 'reload_extension', 'dom_read', 'dom_open_chat',
-  'dom_click', 'dom_fill', 'dom_search', 'dom_type', 'dom_send', 'tab_go',
+  'dom_click', 'dom_fill', 'dom_key', 'dom_scroll', 'dom_collect', 'dom_search', 'dom_type',
+  'dom_send', 'tab_go',
 ]);
 
 // The page check every WhatsApp-only tool runs first (28 Nov 2026): the send selector
@@ -599,6 +600,31 @@ async function requireWhatsApp(type, tabId) {
   if (!isWhatsAppUrl(tab && tab.url)) {
     throw new Error(`${type} is for web.whatsapp.com only; tab ${tabId} is on ` +
       `${(tab && tab.url) || 'an unknown page'}. Nothing was typed or sent.`);
+  }
+}
+
+// A number from a caller, clamped; a missing or non-numeric value is the default.
+function num(v, dflt, lo, hi) {
+  const n = Number(v);
+  return Math.max(lo, Math.min(hi, v == null || !Number.isFinite(n) ? dflt : n));
+}
+
+// Load dom-page.js into the tab's isolated world (once per document; a second load just
+// redefines it) and call one of its functions (4 Dec 2026).
+async function inPage(tabId, fn, opts) {
+  await chrome.scripting.executeScript({ target: { tabId }, files: ['dom-page.js'] });
+  const [res] = await chrome.scripting.executeScript({
+    target: { tabId },
+    args: [fn, opts],
+    func: (name, o) => globalThis.__diaDom[name](o),
+  });
+  return res ? res.result : null;
+}
+
+async function requireWebPage(type, tabId) {
+  const tab = await chrome.tabs.get(tabId);
+  if (!isActablePage(tab && tab.url)) {
+    throw new Error(`${type} reads web pages only; tab ${tabId} is on ${(tab && tab.url) || 'an unknown page'}.`);
   }
 }
 
@@ -1544,6 +1570,16 @@ async function run(cmd) {
               text: (a.innerText || a.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim().slice(0, 60),
               href: a.getAttribute('href') })).filter((l) => l.href && !l.href.startsWith('javascript:'));
           }
+          if (mode === 'buttons') {
+            // Read-only: every visible clickable with its label, so a caller can find a menu
+            // item or an icon button by name before acting (4 Dec 2026).
+            const sel = 'button,a[href],[role=button],[role=menuitem],[role=menuitemradio],[role=menuitemcheckbox],[role=tab],[role=option],[role=link],li[tabindex],[aria-haspopup]';
+            return [...document.querySelectorAll(sel)].filter((e) => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; })
+              .map((e, i) => ({ i, tag: e.tagName, role: e.getAttribute('role'),
+                label: (e.getAttribute('aria-label') || e.innerText || e.getAttribute('title') || '').replace(/\s+/g, ' ').trim().slice(0, 80),
+                icon: e.getAttribute('data-icon') || (e.querySelector('[data-icon]') || { getAttribute: () => null }).getAttribute('data-icon'),
+                expanded: e.getAttribute('aria-expanded') })).slice(0, 400);
+          }
           if (mode === 'controls') {
             // Read-only: every visible switch, checkbox and select-like control with its state
             // and the text of the row it sits in, so a caller can pick one by id or selector.
@@ -1678,97 +1714,64 @@ async function run(cmd) {
       return { tabId, ...(res ? res.result : { opened: false }) };
     }
 
-    // Click or fill without the debugger, on the sites dom-act-guard.js allows only
-    // (1 Dec 2026). A foreign extension frame vetoes chrome.debugger for a whole tab,
-    // but not chrome.scripting, so the guard is the only thing between this and a
-    // wrong tab. Target: a CSS selector, or the exact visible text of a control.
+    // Act without the debugger, on any web page (1 Dec 2026; every site since 4 Dec 2026).
+    // A foreign extension frame vetoes chrome.debugger for a whole tab, but not
+    // chrome.scripting, so dom-act-guard.js is what stands between these and a wrong tab
+    // (ours, or named by the owner with force:true), and dom-page.js refuses a send without
+    // confirm:true. Target: a CSS selector, or the visible text / aria-label of a control.
     case 'dom_click':
-    case 'dom_fill': {
+    case 'dom_fill':
+    case 'dom_key': {
       const tabId = cmd.tabId != null ? cmd.tabId : attachedTabId;
       if (tabId == null) throw new Error(`${cmd.type} needs tabId`);
       const tab = await chrome.tabs.get(tabId);
-      const refusal = domActRefusal(cmd.type, tab && tab.url);
+      // Ours means this agent's own tab when the caller says who it is (pagehands, 4 Dec 2026).
+      const ours = cmd.agent ? owners.get(tabId) === cmd.agent : ownedTabs.has(tabId);
+      const refusal = domActRefusal(cmd.type, tab && tab.url, { ours, force: cmd.force === true });
       if (refusal) throw new Error(refusal);
-      if (!cmd.selector && !cmd.text) throw new Error(`${cmd.type} needs selector or text`);
-      const [res] = await chrome.scripting.executeScript({
-        target: { tabId },
-        args: [cmd.type, cmd.selector || null, cmd.text || null, cmd.value == null ? null : String(cmd.value), DOM_ACT_ORIGINS, cmd.press === 'down', cmd.commit === true],
-        func: (type, selector, text, value, origins, pressOnly, commit) => {
-          // The tab can navigate between the page check and this script; check again here.
-          if (!origins.includes(location.origin)) return { done: false, why: `page is now ${location.origin}; nothing was clicked or typed` };
-          const CONTROLS = 'button,a,[role=button],[role=switch],[role=checkbox],[role=tab],[role=option],[role=menuitem],[role=combobox],label,input,textarea,select,[contenteditable=true]';
-          const seen = (e) => {
-            let r = e.getBoundingClientRect();
-            if (!(r.width > 0 && r.height > 0)) return false;
-            // elementFromPoint sees only the viewport, so bring an off-screen control in first.
-            if (r.top < 0 || r.bottom > innerHeight || r.left < 0 || r.right > innerWidth) {
-              e.scrollIntoView({ block: 'center', inline: 'center' });
-              r = e.getBoundingClientRect();
-            }
-            const cs = getComputedStyle(e);
-            if (cs.visibility === 'hidden' || Number(cs.opacity) === 0) return false;
-            // On top at its centre: a control behind an open dialog is not clickable.
-            const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
-            return !!hit && (hit === e || e.contains(hit) || hit.contains(e));
-          };
-          let el = null, matches = 0;
-          if (selector) {
-            const all = [...document.querySelectorAll(selector)].filter(seen);
-            matches = all.length; el = all[0] || null;
-          } else {
-            const want = text.trim();
-            // An option's label is its first line; the lines under it are a description.
-            const label = (e) => {
-              const t = (e.innerText || e.getAttribute('aria-label') || e.getAttribute('placeholder') || '').trim();
-              return e.getAttribute('role') === 'option' ? t.split('\n')[0].trim() : t;
-            };
-            const all = [...document.querySelectorAll(CONTROLS)].filter(seen).filter((e) => label(e) === want);
-            matches = all.length; el = all[0] || null;
-          }
-          if (!el) return { done: false, why: 'no visible element matches', matches };
-          if (matches > 1) return { done: false, why: `${matches} visible elements match; give a selector`, matches };
-          const state = (e) => ({ tag: e.tagName, text: (e.innerText || e.getAttribute('aria-label') || '').slice(0, 80),
-            checked: e.getAttribute('aria-checked') ?? e.getAttribute('data-state') ?? (e.checked === undefined ? null : e.checked) });
-          if (type === 'dom_click') {
-            const r = el.getBoundingClientRect();
-            const o = { bubbles: true, cancelable: true, view: window,
-              clientX: Math.round(r.left + r.width / 2), clientY: Math.round(r.top + r.height / 2) };
-            const before = state(el);
-            // press:'down' opens a select or menu without a release: a release over the open
-            // list picks whatever item sits under the pointer (1 Dec 2026, it picked Ultra).
-            const seq = pressOnly ? ['pointerover', 'pointerdown', 'mousedown']
-              : ['pointerover', 'pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click'];
-            for (const t of seq) {
-              const Ev = t.startsWith('pointer') ? PointerEvent : MouseEvent;
-              el.dispatchEvent(new Ev(t, { ...o, pointerType: 'mouse', button: 0 }));
-            }
-            return { done: true, pressOnly, before, after: state(el) };
-          }
-          if (value == null) return { done: false, why: 'dom_fill needs value' };
-          el.focus();
-          if (el.isContentEditable) {
-            const sel = window.getSelection(); const range = document.createRange();
-            range.selectNodeContents(el); sel.removeAllRanges(); sel.addRange(range);
-            document.execCommand('insertText', false, value);
-          } else {
-            const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
-            Object.getOwnPropertyDescriptor(proto, 'value').set.call(el, value);
-            el.dispatchEvent(new Event('input', { bubbles: true }));
-            el.dispatchEvent(new Event('change', { bubbles: true }));
-          }
-          if (commit) {
-            // Finish the way a person does, so pages that save on Enter or on blur save.
-            for (const t of ['keydown', 'keyup']) {
-              el.dispatchEvent(new KeyboardEvent(t, { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true }));
-            }
-            el.blur();
-            el.dispatchEvent(new FocusEvent('focusout', { bubbles: true }));
-          }
-          // Length only: the value may be a secret (a password or API key field).
-          return { done: true, length: (el.value ?? el.innerText ?? '').length };
-        },
+      if (cmd.type === 'dom_key' && !cmd.key) throw new Error('dom_key needs key');
+      if (cmd.type !== 'dom_key' && !cmd.selector && cmd.text == null) throw new Error(`${cmd.type} needs selector or text`);
+      const how = cmd.how || 'click';
+      if (!['click', 'dblclick', 'rightclick', 'hover', 'focus'].includes(how)) throw new Error(`dom_click how must be click, dblclick, rightclick, hover or focus, not ${how}`);
+      const result = await inPage(tabId, 'act', {
+        type: cmd.type, selector: cmd.selector || null, text: cmd.text == null ? null : String(cmd.text),
+        value: cmd.value == null ? null : String(cmd.value), origin: new URL(tab.url).origin,
+        pressOnly: cmd.press === 'down', commit: cmd.commit === true, how,
+        nth: Number.isInteger(cmd.nth) ? cmd.nth : null, within: cmd.within || null, contains: cmd.contains === true,
+        key: cmd.key == null ? null : String(cmd.key), mods: Number(cmd.mods) || 0, confirm: cmd.confirm === true,
+        sendLabel: SEND_LABEL.source, sendIcon: SEND_ICON.source,
       });
-      return { tabId, type: cmd.type, ...(res ? res.result : { done: false }) };
+      return { tabId, type: cmd.type, ...(result || { done: false }) };
+    }
+
+    // Scroll without the debugger, step by step, on the scroller around `selector` (or the page).
+    // A read, not an act: it moves the view and changes nothing (4 Dec 2026).
+    case 'dom_scroll': {
+      const tabId = cmd.tabId != null ? cmd.tabId : attachedTabId;
+      if (tabId == null) throw new Error('dom_scroll needs tabId');
+      await requireWebPage('dom_scroll', tabId);
+      const dir = cmd.direction || 'down';
+      if (!['up', 'down', 'top', 'bottom'].includes(dir)) throw new Error('dom_scroll direction must be up, down, top or bottom');
+      const result = await inPage(tabId, 'scroll', { selector: cmd.selector || null, dir, px: num(cmd.px, 0, 0, 100000),
+        steps: scrollSteps(cmd), waitMs: scrollWaitMs(cmd) });
+      return { tabId, ...(result || { scrolled: false }) };
+    }
+
+    // Read a long, virtualised list in full: scroll step by step and keep every row seen, in
+    // page order (4 Dec 2026). WhatsApp keeps only a window of messages in the page, so a jump
+    // to the top leaves gaps; this walks it. Read-only. Call again to continue: the scroll
+    // position stays where it stopped, and `complete` says whether the end was reached.
+    case 'dom_collect': {
+      const tabId = cmd.tabId != null ? cmd.tabId : attachedTabId;
+      if (tabId == null || !cmd.selector) throw new Error('dom_collect needs tabId and selector (the rows to collect)');
+      await requireWebPage('dom_collect', tabId);
+      const result = await inPage(tabId, 'collect', { selector: cmd.selector, attr: cmd.attr || null,
+        idAttr: cmd.idAttr === undefined ? 'data-id' : (cmd.idAttr || null), up: (cmd.direction || 'up') === 'up',
+        stepPx: num(cmd.stepPx, 0, 0, 100000), waitMs: num(cmd.waitMs, 900, 100, 5000),
+        settleMs: num(cmd.settleMs, 6000, 1000, 30000),
+        maxSteps: num(cmd.maxSteps, 200, 1, 2000), maxItems: num(cmd.maxItems, 5000, 1, 20000),
+        maxChars: num(cmd.maxChars, 4000, 50, 20000), budgetMs: collectBudgetMs(cmd) });
+      return { tabId, ...(result || { complete: false, items: [] }) };
     }
 
     case 'wait_for': {

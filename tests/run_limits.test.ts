@@ -3,7 +3,7 @@
 // single poll loop waited on it for ever, and the next list_tabs was never even taken.
 // Run with: bun test tests/run_limits.test.ts
 import { expect, test } from "bun:test";
-import { commandLimitMs, frozenTabRefusal, runWithLimit } from "../extension/run-limits.js";
+import { collectBudgetMs, commandLimitMs, frozenTabRefusal, runWithLimit } from "../extension/run-limits.js";
 
 test("a hung command gives up at its limit and says it may still finish", async () => {
   const t0 = Date.now();
@@ -35,4 +35,22 @@ test("page work on a frozen or discarded tab is refused with a plain next step",
   expect(frozenTabRefusal({ id: 5, frozen: true }, "tab_go")).toBe(null);
   expect(frozenTabRefusal({ id: 5, discarded: true }, "close_tab")).toBe(null);
   expect(frozenTabRefusal(null, "dom_read")).toBe(null);
+});
+
+// dom_collect walks a long chat step by step (4 Dec 2026). Its in-page budget must end before
+// the command's own limit, or the loop moves on and the rows already read are lost.
+test("dom_collect's budget ends inside its command limit", () => {
+  for (const b of [undefined, 5, 40, 100, 9999]) {
+    const cmd = { type: "dom_collect", budget: b };
+    expect(collectBudgetMs(cmd)).toBeLessThan(commandLimitMs(cmd) - 5000);
+    expect(collectBudgetMs(cmd)).toBeGreaterThanOrEqual(5000);
+  }
+  expect(collectBudgetMs({ type: "dom_collect" })).toBe(40000);
+  expect(collectBudgetMs({ type: "dom_collect", budget: 9999 })).toBe(240000);
+});
+
+test("dom_scroll's limit covers its steps and waits", () => {
+  const cmd = { type: "dom_scroll", steps: 50, waitMs: 5000 };
+  expect(commandLimitMs(cmd)).toBeGreaterThan(50 * 5000);
+  expect(commandLimitMs({ type: "dom_scroll" })).toBe(45000);
 });

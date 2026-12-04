@@ -123,15 +123,46 @@ TOOLS: list[tuple[str, str, dict, list[str]]] = [
     ("console", "Console entries with level filter, grep, stack traces and thrown exceptions. clear empties the buffer.",
      {"level": {"type": "string"}, "grep": {"type": "string"}, "limit": {"type": "integer"}, "clear": {"type": "boolean"}}, []),
     ("reload_extension", "Reload the extension after editing background.js.", {}, []),
-    ("dom_read", "Read a tab WITHOUT the debugger (works when another extension's frame blocks attach, e.g. WhatsApp Web). Read-only. mode: text | wa_messages (open chat: sender, time, text) | wa_chats (chat list titles). scrollTopFirst loads older messages first.",
-     {"tabId": {"type": "integer"}, "mode": {"type": "string", "enum": ["text", "wa_messages", "wa_chats", "controls", "links"]}, "selector": {"type": "string"}, "maxChars": {"type": "integer"}, "scrollTopFirst": {"type": "boolean"}, "waitMs": {"type": "integer"}}, ["tabId"]),
+    ("dom_read", "Read a tab WITHOUT the debugger (works when another extension's frame blocks attach, e.g. WhatsApp Web). Read-only. mode: text | buttons (every visible clickable with its label and icon: find a menu item before clicking it) | controls | links | wa_messages (open chat: sender, time, text) | wa_chats (chat list titles). scrollTopFirst jumps to the top first; use dom_collect for a full history.",
+     {"tabId": {"type": "integer"}, "mode": {"type": "string", "enum": ["text", "buttons", "wa_messages", "wa_chats", "controls", "links"]}, "selector": {"type": "string"}, "maxChars": {"type": "integer"}, "scrollTopFirst": {"type": "boolean"}, "waitMs": {"type": "integer"}}, ["tabId"]),
     ("dom_open_chat", "Open one WhatsApp Web chat by its exact list title, without the debugger. Only shows the chat; never types or sends.",
      {"tabId": {"type": "integer"}, "title": {"type": "string"}}, ["tabId", "title"]),
+    ("dom_search", "Type into WhatsApp Web's chat search box, without the debugger. Shows matching chats; opens nothing.",
+     {"tabId": {"type": "integer"}, "text": {"type": "string"}}, ["tabId", "text"]),
+    ("dom_type", "Put text in the open WhatsApp chat's message box, without the debugger. Composing only: it never sends.",
+     {"tabId": {"type": "integer"}, "text": {"type": "string"}}, ["tabId", "text"]),
+    ("dom_send", "Press Send in the open WhatsApp chat. A real message to real people: only with confirm:true, on its own call, after the person you act for said yes to that exact text. Never in a batch.",
+     {"tabId": {"type": "integer"}, "confirm": {"type": "boolean"}}, ["tabId", "confirm"]),
 
-    ("dom_click", "Click one control WITHOUT the debugger, on app.devin.ai only (the guard refuses any other site). Target by CSS selector or exact visible text; refuses when several match. Returns the control's state before and after. press:'down' opens a select or menu without the release that would pick an item; an option matches on its first line.",
-     {"tabId": {"type": "integer"}, "selector": {"type": "string"}, "text": {"type": "string"}, "press": {"type": "string", "enum": ["down"]}}, ["tabId"]),
-    ("dom_fill", "Fill one input, textarea or rich-text box WITHOUT the debugger, on app.devin.ai only. Target by CSS selector or exact visible text or placeholder. Never presses submit, but fires input and change, so a page that autosaves will save. Returns the length only, never the value.",
-     {"tabId": {"type": "integer"}, "selector": {"type": "string"}, "text": {"type": "string"}, "value": {"type": "string"}, "commit": {"type": "boolean", "description": "press Enter and leave the field after filling, for pages that save on Enter or blur"}}, ["tabId", "value"]),
+    ("dom_click", "Click, double-click, right-click, hover or focus one control WITHOUT the debugger, on any web page: a tab we opened, or the owner's tab once he named it (force:true). Target by CSS selector, or by visible text / aria-label (exact, or contains:true); several matches are refused with candidates unless nth or within picks one. Hover opens hover menus; press:'down' opens a select without picking. A Send control needs confirm:true. Returns state before and after.",
+     {"tabId": {"type": "integer"}, "selector": {"type": "string"}, "text": {"type": "string"},
+      "how": {"type": "string", "enum": ["click", "dblclick", "rightclick", "hover", "focus"]},
+      "contains": {"type": "boolean", "description": "match text as a case-insensitive substring"},
+      "within": {"type": "string", "description": "CSS selector of the region to search in, e.g. a menu"},
+      "nth": {"type": "integer", "description": "pick the nth (0-based) of several matches"},
+      "press": {"type": "string", "enum": ["down"]},
+      "force": {"type": "boolean", "description": "only when the owner named this tab for the job"},
+      "confirm": {"type": "boolean", "description": "only for a Send control, after the person said yes"}}, ["tabId"]),
+    ("dom_fill", "Fill one input, textarea or rich-text box WITHOUT the debugger, on any web page (ours, or the owner's once named: force:true). Target by CSS selector or visible text / placeholder. Never submits, but fires input and change, so a page that autosaves will save. commit presses Enter and leaves the field; in a message box that is a send and needs confirm:true. Returns the length only, never the value.",
+     {"tabId": {"type": "integer"}, "selector": {"type": "string"}, "text": {"type": "string"}, "value": {"type": "string"},
+      "within": {"type": "string"}, "nth": {"type": "integer"}, "contains": {"type": "boolean"},
+      "commit": {"type": "boolean", "description": "press Enter and leave the field after filling, for pages that save on Enter or blur"},
+      "force": {"type": "boolean", "description": "only when the owner named this tab for the job"},
+      "confirm": {"type": "boolean", "description": "only when commit would send a message, after the person said yes"}}, ["tabId", "value"]),
+    ("dom_key", "Press a key WITHOUT the debugger: Enter, Escape, Tab, Backspace, Delete, Space, arrows, Home/End, PageUp/PageDown, or one character. On the focused element, or on a selector / text target. mods: 1 Alt, 2 Ctrl, 4 Cmd, 8 Shift. Enter in a message box sends and needs confirm:true. Synthetic: the page's own key handlers see it, the browser's defaults (typing, tabbing) do not.",
+     {"tabId": {"type": "integer"}, "key": {"type": "string"}, "mods": {"type": "integer"}, "selector": {"type": "string"}, "text": {"type": "string"},
+      "force": {"type": "boolean", "description": "only when the owner named this tab for the job"},
+      "confirm": {"type": "boolean", "description": "only when the key would send a message, after the person said yes"}}, ["tabId", "key"]),
+    ("dom_scroll", "Scroll WITHOUT the debugger, step by step: up or down by px (default 80% of a screen), or top / bottom, on the scroller around selector (or the page). steps repeats with waitMs between, so lazy lists load. Read-only. Returns scrollTop, atTop, atBottom.",
+     {"tabId": {"type": "integer"}, "selector": {"type": "string"}, "direction": {"type": "string", "enum": ["up", "down", "top", "bottom"]},
+      "px": {"type": "number"}, "steps": {"type": "integer"}, "waitMs": {"type": "integer"}}, ["tabId"]),
+    ("dom_collect", "Read a long or virtualised list in full WITHOUT the debugger: scrolls step by step and keeps every row matching selector, in page order, deduplicated. For a WhatsApp chat: selector '#main [data-pre-plain-text]', attr 'data-pre-plain-text'. Returns complete:false when the budget ran out: call again to continue (the next call starts where this one stopped; dedupe across calls by id). Rows with no text (media, stickers) are not rows of this selector. The tab must be in front: a background tab returns hidden:true. Never in a batch. Read-only.",
+     {"tabId": {"type": "integer"}, "selector": {"type": "string"}, "attr": {"type": "string", "description": "attribute kept as each row's meta"},
+      "direction": {"type": "string", "enum": ["up", "down"]}, "stepPx": {"type": "number"}, "waitMs": {"type": "integer"},
+      "maxSteps": {"type": "integer"}, "maxItems": {"type": "integer"}, "maxChars": {"type": "integer"},
+      "idAttr": {"type": "string", "description": "attribute on a row or its ancestor that names it stably; default data-id, empty string for none"},
+      "settleMs": {"type": "integer", "description": "how long the end must stay quiet before complete, default 6000"},
+      "budget": {"type": "number", "description": "seconds to walk before returning, default 40, max 240"}}, ["tabId", "selector"]),
 
     # ---- plain English (in-process, no bridge) ----
     ("plain_ask", "Do something described in English: 'click Continue', 'fill the email box with a@b.c'. A fast matcher answers first, a free model only when it cannot, and the answer is remembered per site.",
@@ -140,6 +171,29 @@ TOOLS: list[tuple[str, str, dict, list[str]]] = [
      {"fields": {"type": "object"}, "url": {"type": "string"}}, ["fields"]),
 ]
 TOOL_NAMES = {t[0] for t in TOOLS}
+
+
+def _num(v, default: float, lo: float, hi: float) -> float:
+    try:
+        n = float(v)
+    except (TypeError, ValueError):
+        return default
+    return default if n != n else max(lo, min(hi, n))
+
+
+def dom_wait_s(name: str, args: dict) -> float:
+    """How long a long dom command can run in the page, plus room for the answer to come back.
+
+    Mirrors extension/run-limits.js (collectBudgetMs, scrollSteps, scrollWaitMs): a caller that
+    gives up first loses the rows, and the bridge drops the poller (4 Dec 2026).
+    """
+    if name == "dom_collect":
+        return _num(args.get("budget"), 40, 5, 240) + 25
+    if name == "dom_scroll":
+        steps = int(_num(args.get("steps"), 1, 1, 50))
+        wait = _num(args.get("waitMs"), 600, 0, 5000) if args.get("waitMs") is not None else 600
+        return steps * wait / 1000 + 25
+    return 0.0
 
 
 def _read_token() -> str:
@@ -193,6 +247,7 @@ async def on_call_tool(ctx, params) -> types.CallToolResult:
             is_error=True,
         )
     timeout = float(args.pop("timeout", DEFAULT_TIMEOUT))
+    timeout = max(timeout, dom_wait_s(name, args))
     if name == "wait_for":
         # wait_for's own timeout is the page wait; keep it, and give the call room for it.
         args["timeout"] = timeout
@@ -268,7 +323,9 @@ def build_server() -> Server:
             "never attach a tab Jay has not named for the task. "
             "Flow: list_tabs -> attach(tabId) -> work -> detach. "
             "Never bring Dia or a tab to the front unless the owner asks: tabs open in the background. "
-            "When attach fails because another extension is in the tab, use dom_read, tab_go, dom_click and dom_fill. "
+            "When attach fails because another extension is in the tab, use the dom_* tools: dom_read (mode buttons to find a control), "
+            "dom_click (click, hover, right-click), dom_fill, dom_key, dom_scroll, dom_collect (a full chat history), tab_go. "
+            "Acts run on our tabs, or the owner's tab with force:true once he named it; a send needs confirm:true on its own call. "
             "dom_read returns 8000 characters by default; use selector or mode controls/links to read less."
         ),
         on_list_tools=on_list_tools,
