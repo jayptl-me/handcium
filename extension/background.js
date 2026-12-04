@@ -6,7 +6,7 @@
 // "which build is running" on 3 Dec 2026 and a live sweep contradicted the
 // code on disk. The `status` reply's `browser` field is the second,
 // shape-level way to tell them apart; this string is the first.
-const BUILD = '2026-12-04-start-page-sweep-p9';
+const BUILD = '2026-12-04-command-tab';
 
 // Dia Live Bridge — command channel.
 // The extension long-polls the local bridge for commands and executes them against a
@@ -33,6 +33,7 @@ import { collectBudgetMs, commandLimitMs, frozenTabRefusal, runWithLimit, scroll
 import { isEmptyShell, isWebPage, pageKind, isClosableOrphan, sweepableEmpty, tidyDecision } from './page-kind.js';
 import { loadClaimedWindows, releaseWindow } from './window-lease.js';
 import { forgetTab, recordOwner, tabsForRelease } from './owners.js';
+import { resolveCommandTab } from './command-tab.js';
 
 const BRIDGE = 'http://127.0.0.1:9777';
 // Our own pages, so a window holding one of them can be told from a person's window.
@@ -58,6 +59,11 @@ function bridgeToken() {
 const attached = new Map();  // tabId -> true
 let attachedTabId = null;
 let lastTabId = null;        // the most recently attached, for a command that names no tab
+// Which tab each agent last named on this worker (4 Dec 2026). `lastTabId` is the worker's, so a
+// command with no tab resolved to whatever the *last* caller attached - agent A read the page agent
+// B had just attached. An identified caller now resolves to its own tab, or to a refusal
+// (extension/command-tab.js). Callers with no identity keep `lastTabId`, for the probes.
+const lastTabFor = new Map();  // agent id -> tab id
 let lastDialog = null;
 let lastDrag = null;         // drag data captured from Input.dragIntercepted
 // Tabs this extension opened. Driving a tab Jay opened himself is a different
@@ -179,9 +185,16 @@ async function detachTab(tabId) {
   if (!attached.has(tabId)) return { tabId, detached: false };
   try { await chrome.debugger.detach({ tabId }); } catch (e) {}
   attached.delete(tabId);
+  forgetLastTab(tabId);
   if (lastTabId === tabId) lastTabId = attached.keys().next().value ?? null;
   if (attachedTabId === tabId) attachedTabId = lastTabId;
   return { tabId, detached: true };
+}
+
+// A tab that is gone is nobody's last tab. Called wherever a tab stops being attached, so a reused
+// tab id cannot inherit an agent's memory of the tab that had it before.
+function forgetLastTab(tabId) {
+  for (const [agent, tab] of lastTabFor) if (tab === tabId) lastTabFor.delete(agent);
 }
 
 async function detach() {
@@ -311,6 +324,7 @@ function push(entry) {
 chrome.debugger.onDetach.addListener((source, reason) => {
   if (!attached.has(source.tabId)) return;
   attached.delete(source.tabId);
+  forgetLastTab(source.tabId);
   if (lastTabId === source.tabId) lastTabId = attached.keys().next().value ?? null;
   if (attachedTabId === source.tabId) attachedTabId = lastTabId;
   post('/report', { stage: 'detached', reason });
@@ -319,6 +333,7 @@ chrome.debugger.onDetach.addListener((source, reason) => {
 chrome.tabs.onRemoved.addListener(async (tabId) => {
   await ownedReady; // a wake restore must not re-add a tab that just closed
   forgetTab(ownedTabs, owners, tabId);
+  forgetLastTab(tabId);
   saveOwned();
 });
 
@@ -634,13 +649,22 @@ async function run(cmd) {
   // other the live one), so a bare command failed about half the time with
   // "No tab with given id 489952354". A caller that names a tabId is now attached
   // to that tab here, on whichever instance answered, and the command just works.
-  // Commands that pass no tabId behave exactly as before.
   if (cmd.tabId != null && !TAB_AGNOSTIC.has(cmd.type) && !attached.has(cmd.tabId)) {
     await attach(cmd.tabId);
   }
-  // A command that names a tab is that tab's command; one that does not uses the most recent.
-  if (cmd.tabId != null) attachedTabId = cmd.tabId;
-  else if (lastTabId != null) attachedTabId = lastTabId;
+  // A command that names a tab is that tab's command; one that does not is the caller's own last
+  // tab, never another agent's - or a refusal when it has none (extension/command-tab.js).
+  const pick = resolveCommandTab({
+    tabId: cmd.tabId,
+    agent: cmd.agent,
+    tabAgnostic: TAB_AGNOSTIC.has(cmd.type),
+    lastForAgent: lastTabFor,
+    isAttached: (id) => attached.has(id),
+    legacyLast: lastTabId,
+  });
+  if (pick.record) lastTabFor.set(pick.record, pick.tabId);
+  attachedTabId = pick.tabId;
+  if (pick.refusal) throw new Error(pick.refusal);
   switch (cmd.type) {
     case 'status':
       // `browser` is diagnostics only. It used to be described as how a Dia-only rule stays
@@ -682,6 +706,9 @@ async function run(cmd) {
         saveOwned();
       }
       const r = await attach(tab.id);
+      // The tab this caller claimed is therefore its last named tab (4 Dec 2026): an unnamed
+      // command from the same agent resolves to it, and never to another agent's tab.
+      if (cmd.agent) lastTabFor.set(cmd.agent, tab.id);
       // The window is a lease, not a home (3 Dec 2026, H31): Dia parks a start page in a
       // window whose last tab closes rather than closing it, so the caller is told which
       // window it borrowed and can give it back in `release`.
@@ -903,7 +930,9 @@ async function run(cmd) {
       net.clear();
       consoleLog.length = 0;
       lastDialog = null;
-      return attach(tabId);
+      const attachedNow = await attach(tabId);
+      if (cmd.agent) lastTabFor.set(cmd.agent, tabId);
+      return attachedNow;
     }
 
     case 'create_tab': {
