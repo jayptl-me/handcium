@@ -21,6 +21,8 @@ Exit code is 0 only when every check passes.
 """
 import base64
 import json
+import pathlib
+import re
 import sys
 import time
 import urllib.error
@@ -72,7 +74,26 @@ def batch(cmds, timeout=120, tries=3):
     raise SystemExit(f"bridge refused the batch: {json.dumps(last)[:400]}")
 
 
-BUILD_WANT = "2026-11-26T12:05-human-pointer"
+def build_want(path=None):
+    """The BUILD stamp of the extension file on disk, read when the probe runs.
+
+    This was a literal - `2026-11-26T12:05-human-pointer` - and by 4 Dec 2026 that stamp had not
+    been in the file for eight days and dozens of builds, so the probe could never pass: it ended
+    at "reload the extension" every time, and the tempting repair is to type in whatever the bridge
+    prints, which turns an identity check into a rubber stamp.
+
+    Reading it from the file keeps the check's real meaning: the worker answering the bridge must
+    be the code that is on disk. No line, or no file, is NOT RUN - never a pass.
+    """
+    src = pathlib.Path(path) if path else ROOT / "extension" / "background.js"
+    try:
+        text = src.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        raise SystemExit(f"cannot read {src} for its build stamp ({exc}); NOT RUN") from None
+    found = re.search(r"^const BUILD = '([^']+)';", text, re.M)
+    if not found:
+        raise SystemExit(f"{src} carries no `const BUILD = '...';` line, so there is no build to wait for; NOT RUN")
+    return found.group(1)
 
 
 def wait_awake(tries=14, gap=9):
@@ -82,19 +103,20 @@ def wait_awake(tries=14, gap=9):
     enough: without the stamp the test can measure stale code and pass or fail
     for the wrong reason. (Bitten on 2026-11-26 during the negative control.)
     """
+    want = build_want()          # read at call time: the file is the truth, not this module
     seen = None
     for _ in range(tries):
         try:
             d = call({"type": "status"}, 10)
             got = (d.get("result") or {}) if d.get("ok") else {}
-            if got.get("build") == BUILD_WANT:
+            if got.get("build") == want:
                 return True
             seen = got.get("build")
         except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, json.JSONDecodeError):
             pass
         time.sleep(gap)
     raise SystemExit(
-        f"extension is not running build {BUILD_WANT} (saw {seen!r}). "
+        f"extension is not running build {want} (saw {seen!r}). "
         "Reload the extension in Dia, or check that the file on disk carries this stamp."
     )
 
