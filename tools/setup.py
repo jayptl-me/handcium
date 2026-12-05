@@ -198,6 +198,29 @@ def _dia_entry(path: pathlib.Path, fmt: str) -> dict | None:
     return _find_dia(data)
 
 
+def _entry_at(path: pathlib.Path, fmt: str, parent: tuple[str, ...]) -> dict | None:
+    """The `dia` entry where the harness actually reads it, or None.
+
+    `_dia_entry` searches the whole file, so a stray root-level `"dia"` counted as "already
+    registered" while the harness - which reads `mcpServers.dia` - saw nothing. That read
+    `RESULT: ok, 0 harness entry(ies) written` over an untouched file: the exact defect
+    register.py:338 names, one layer up. This answer is path-exact.
+    """
+    try:
+        data = _parse(path.read_text(encoding="utf-8", errors="replace"), fmt)
+    except (OSError, ValueError, TypeError):
+        return None
+    node: object = data
+    for key in parent:
+        if not isinstance(node, dict):
+            return None
+        node = node.get(key)
+    if not isinstance(node, dict):
+        return None
+    dia = node.get("dia")
+    return dia if isinstance(dia, dict) and ("command" in dia or "type" in dia) else None
+
+
 def _paths_in(entry: dict) -> list[str]:
     """Every path the entry names: the command (a string or a list) and the args."""
     out: list[str] = []
@@ -369,15 +392,17 @@ def _replace(key: str) -> tuple[pathlib.Path, str, str]:
     return path, old, new
 
 
-def register(dry: bool, replace: bool) -> tuple[int, list[str], int, int, bool, list[str]]:
+def register(dry: bool, replace: bool) -> tuple[int, list[str], int, int, bool, list[str], int]:
     """Write the dia entry into every harness found here.
 
-    Returns (written, names, refused, mismatched, found_any, skipped). `found_any` is False when this
-    machine has no harness config at all: then nothing could be wired, and the caller must not
-    print the success line - a run that wrote nothing is not a run that did everything.
-    `skipped` names the harnesses that WERE found and were not written because their shape is
-    unproved (Cursor, Zed, Vibe): leaving those out of the report let an unproved-only machine read
-    "RESULT: ok, 0 harness entry(ies) written" - a success line for a run that wired nothing.
+    Returns (written, names, refused, mismatched, found_any, skipped, already_wired). `found_any`
+    is False when this machine has no harness config at all: then nothing could be wired, and the
+    caller must not print the success line - a run that wrote nothing is not a run that did
+    everything. `skipped` names the harnesses that WERE found and were not written because their
+    shape is unproved (Cursor, Zed, Vibe): leaving those out of the report let an unproved-only
+    machine read "RESULT: ok, 0 harness entry(ies) written" - a success line for a run that wired
+    nothing. `already_wired` counts the ones that already hold the right entry, proved or not, so
+    a machine that is genuinely wired still reads as success.
 
     A `dia` entry that is already here but names another checkout is counted, not rewritten: a
     moved folder is the one case where "already" is the dangerous answer, so it takes --replace.
@@ -390,34 +415,52 @@ def register(dry: bool, replace: bool) -> tuple[int, list[str], int, int, bool, 
     found = [k for k in reg.HARNESSES if reg.find(k) is not None]
     if not found:
         say(3, "harness       none found on this machine - add one by hand, `register.py --list` shows the shapes")
-        return 0, [], 0, 0, False, []
+        return 0, [], 0, 0, False, [], 0
     names: list[str] = []
     written = 0
     refused = 0
     mismatched = 0
     skipped: list[str] = []
+    already_wired = 0
     for key in found:
         if key in ("hermes", "devin", "goose") or reg.HARNESSES[key][1] in ("cli", "none", "yaml"):
             continue
+        path = reg.find(key)
+        fmt = reg.HARNESSES[key][1]
+        parent = reg.HARNESSES[key][2]
+        entry = _entry_at(path, fmt, parent) if path is not None else None
         if not reg.HARNESSES[key][4]:     # unproved shape: never written automatically
+            if entry is not None and _points_here(entry):
+                # Written once with --force-unproved, and right. Saying "skipped" here told a
+                # correctly wired machine its run had done nothing.
+                already_wired += 1
+                names.append(f"{key} (already, unproved shape)")
+                continue
             skipped.append(key)
             print(f"              {key}: shape unproved ({reg.HARNESSES[key][5] or 'not run yet'}), "
                   "so nothing was written for it")
-            print(f"              to write it anyway: python3 tools/register.py --write {key} --force-unproved")
+            print(f"              to write it anyway: {PY} tools/register.py --write {key} --force-unproved")
             continue
-        path = reg.find(key)
-        entry = _dia_entry(path, reg.HARNESSES[key][1]) if path is not None else None
         if entry is not None and _points_here(entry):
+            already_wired += 1
             names.append(f"{key} (already)")
             continue
-        if entry is None and path is not None and reg.already(path):
-            # It holds an entry this reader cannot parse. A second one would duplicate the key,
-            # which is a lost setting in every reader that keeps the last one.
-            refused += 1
-            names.append(f"{key} (refused)")
-            print(f"              {key}: refusing: it already holds a dia entry that cannot be read, "
-                  "and a second one would duplicate it; nothing was written.")
-            continue
+        if entry is None and path is not None:
+            stray = _dia_entry(path, fmt)
+            if stray is not None:
+                # A readable `dia` entry somewhere the harness does not read it (the root-level
+                # "dia" register.py:338 migrates). Writing the one it does read is what makes the
+                # harness work; "already" left Claude Code with nothing while the run read ok.
+                print(f"              {key}: a `dia` entry sits where this harness does not read it; "
+                      "writing the one it does read, and not duplicating the stray one")
+            elif reg.already(path):
+                # It holds an entry this reader cannot parse. A second one would duplicate the key,
+                # which is a lost setting in every reader that keeps the last one.
+                refused += 1
+                names.append(f"{key} (refused)")
+                print(f"              {key}: refusing: it already holds a dia entry that cannot be read, "
+                      "and a second one would duplicate it; nothing was written.")
+                continue
         if entry is not None and not replace:
             mismatched += 1
             other = _other_path(entry)
@@ -439,7 +482,7 @@ def register(dry: bool, replace: bool) -> tuple[int, list[str], int, int, bool, 
             names.append(f"{key} (refused)")
             print(f"              {key}: {exc}")
     say(3, "harness       " + (", ".join(names) if names else "nothing to change"))
-    return written, names, refused, mismatched, True, skipped
+    return written, names, refused, mismatched, True, skipped, already_wired
 
 
 def bridge_state(dry: bool) -> None:
@@ -489,17 +532,22 @@ def main() -> int:
         return 1
     if not make_token(a.check):
         return 1
-    written, names, refused, mismatched, found_any, skipped = register(a.check, a.replace)
+    written, names, refused, mismatched, found_any, skipped, already_wired = register(a.check, a.replace)
     bridge_state(a.check)
     if not found_any:
         print("\nRESULT: nothing wired - this machine has no harness config, so no entry was written; "
               "`python3 tools/register.py --list` shows the shapes, add one and run this again")
         return 0
-    wired = written + sum(1 for n in names if n.endswith("(already)"))
+    # A dry run reports what WOULD happen, so "(would write)" counts as wired: a machine with a
+    # proved harness beside an unproved one read "nothing was wired" directly under the line
+    # naming the entry it would write, and blamed the wrong harness.
+    would = sum(1 for n in names if n.endswith("(would write)") or n.endswith("(would repoint)"))
+    wired = written + already_wired + would
     if skipped and not wired and not refused and not mismatched:
+        fate = "would be written" if a.check else "was wired"
         print(f"\nRESULT: 0 written - the harness(es) here ({', '.join(skipped)}) were found, but their "
-              "shape is unproved, so nothing was wired")
-        print(f"        write one anyway: python3 tools/register.py --write {skipped[0]} --force-unproved")
+              f"shape is unproved, so nothing {fate}")
+        print(f"        write one anyway: {PY} tools/register.py --write {skipped[0]} --force-unproved")
         return 0
     if not refused and not mismatched:
         human_step()

@@ -21,6 +21,10 @@ its own `HOME`, so the exit code is the one a stranger gets:
   8. only an unproved harness shape found (Cursor) -> exit 0, names it, says the shape is unproved,
      and the last line is not a success; with a proved harness beside it, that one is still
      written and the run still reads as success (the control).
+  9. --check on that mixed machine -> exit 0, says what would be written, never "nothing was wired".
+ 10. a stray root-level `dia` (the bug register.py:338 names) -> the nested entry is written, the
+     stray one is migrated rather than duplicated, and the run never reads "already".
+ 11. an unproved harness that already holds the right entry -> exit 0 and success, not "0 written".
 
 Cases 3 and 4 are the negative control: the fix for 1 and 2 must not become a bulldozer.
 
@@ -28,6 +32,7 @@ Cases 3 and 4 are the negative control: the fix for 1 and 2 must not become a bu
 """
 from __future__ import annotations
 
+import atexit
 import json
 import os
 import pathlib
@@ -43,6 +48,20 @@ SETUP = ROOT / "tools" / "setup.py"
 TOKEN = "a" * 48
 CONFIG = pathlib.Path(".gemini/config/mcp_config.json")     # antigravity: `mcpServers`, plain JSON
 failures: list[str] = []
+WORK: list[pathlib.Path] = []
+
+
+def _cleanup() -> None:
+    """Remove this run's throwaway trees, even on failure.
+
+    A run of this file left 149 of them behind and filled a 2.0G scratch disk: the checks read
+    the output they already captured, so nothing after this script needs the folders.
+    """
+    for w in WORK:
+        shutil.rmtree(w, ignore_errors=True)
+
+
+atexit.register(_cleanup)
 
 
 def check(label: str, ok: bool, detail: str = "") -> None:
@@ -53,6 +72,7 @@ def check(label: str, ok: bool, detail: str = "") -> None:
 def tree() -> pathlib.Path:
     """A copy of the repo, its own HOME, a real token pair and a venv python that imports."""
     work = pathlib.Path(tempfile.mkdtemp(prefix="dia-setup-merge-"))
+    WORK.append(work)
     repo = work / "repo"
     shutil.copytree(ROOT, repo, ignore=shutil.ignore_patterns(
         ".venv", ".git", "__pycache__", ".bridge-token", "bridge-token.txt", "*.log", "*.png",
@@ -214,8 +234,9 @@ check("already correct: says the entry is already right", "already" in r.stdout,
 # 8. only an unproved harness shape: found, not written, and never a success line ---------
 #    A machine whose only agent config is one we have not run (Cursor, Zed, Vibe) was told
 #    "RESULT: ok, 0 harness entry(ies) written" - a success line for a run that wired nothing.
-#    The control below it is the same run with one proved harness present: that one must still
-#    write and still say ok, or the fix has become a blanket refusal.
+#    8b is the control for the MAIN early-return only: it proves a proved harness beside the
+#    unproved one still writes and still reads as success. It does not guard the per-skip report
+#    line - reverting that print alone leaves 8b green, and case 8 is what bites there.
 CURSOR = pathlib.Path(".cursor/mcp.json")
 
 w = tree()
@@ -246,6 +267,68 @@ check("proved + unproved: the proved one is written", points_here(w))
 check("proved + unproved: the last line still reads as success", "RESULT: ok" in final, final)
 check("proved + unproved: the unproved one is still named as skipped",
       "cursor" in r.stdout and "unproved" in r.stdout, r.stdout[-400:])
+
+# 9. a DRY run on a mixed machine: the proved harness counts as wired ------------------------
+#    `wired` counted only real writes and "(already)", so `--check` on a machine with antigravity
+#    (would write) beside cursor (unproved) printed "0 written ... nothing was wired" under the
+#    line naming the entry it would write, and blamed cursor. It also skipped "checked only".
+w = tree()
+config_of(w).write_text("{}", encoding="utf-8")
+(w / "home" / CURSOR).parent.mkdir(parents=True)
+(w / "home" / CURSOR).write_text("{}", encoding="utf-8")
+cursor_before = (w / "home" / CURSOR).read_bytes()
+config_before = config_of(w).read_bytes()
+r = run(w, "--check")
+final = r.stdout.strip().splitlines()[-1] if r.stdout.strip() else "no output"
+check("dry mixed: exits 0", r.returncode == 0, f"exit {r.returncode}")
+check("dry mixed: names the proved one as would-write", "antigravity (would write)" in r.stdout,
+      r.stdout[-400:])
+check("dry mixed: does not claim nothing was wired", "nothing was wired" not in r.stdout,
+      r.stdout[-400:])
+check("dry mixed: the last line says checked only", "checked only" in final, final)
+check("dry mixed: wrote nothing to the proved config", config_of(w).read_bytes() == config_before)
+check("dry mixed: wrote nothing to the unproved config", (w / "home" / CURSOR).read_bytes() == cursor_before)
+
+# 10. a stray root-level `dia` is not "already": the harness reads mcpServers.dia -----------
+#     `_find_dia` searched the whole file, so a root-level `"dia"` read "(already)" -> Done. and
+#     "RESULT: ok, 0 harness entry(ies) written" over a file Claude Code could not see an entry in.
+#     This is the exact bug register.py:338 names ("Migrate, not duplicate"), one layer up.
+w = tree()
+here = {"type": "stdio", "command": str(repo_of(w) / ".venv" / "bin" / "python"),
+        "args": [str(repo_of(w) / "mcp_server.py")]}
+config_of(w).write_text(json.dumps({"dia": here}), encoding="utf-8")
+r = run(w)
+check("stray root dia: exits 0", r.returncode == 0, f"exit {r.returncode}")
+check("stray root dia: the entry the harness reads is written", points_here(w),
+      config_of(w).read_text(encoding="utf-8")[:300])
+check("stray root dia: says the stray one was found where it is not read", "does not read it" in r.stdout,
+      r.stdout[-400:])
+check("stray root dia: the entry is MIGRATED, not duplicated",
+      "dia" not in json.loads(config_of(w).read_text(encoding="utf-8")),
+      config_of(w).read_text(encoding="utf-8")[:300])
+check("stray root dia: the harness is not reported as already registered",
+      "antigravity (already" not in r.stdout, r.stdout[-400:])
+
+# 11. an unproved harness that is already wired correctly reads as success -------------------
+#     The skip branch `continue`d before any entry check, so a Cursor config holding exactly the
+#     entry line 406 told the stranger to write still printed "0 written ... nothing was wired"
+#     on every later run.
+w = tree()
+shutil.rmtree(w / "home" / ".gemini")
+(w / "home" / CURSOR).parent.mkdir(parents=True)
+(w / "home" / CURSOR).write_text(json.dumps({"mcpServers": {"dia": {
+    "command": str(repo_of(w) / ".venv" / "bin" / "python"),
+    "args": [str(repo_of(w) / "mcp_server.py")]}}}), encoding="utf-8")
+cursor_before = (w / "home" / CURSOR).read_bytes()
+r = run(w)
+final = r.stdout.strip().splitlines()[-1] if r.stdout.strip() else "no output"
+check("unproved wired: exits 0", r.returncode == 0, f"exit {r.returncode}")
+check("unproved wired: the last line reads as success", "RESULT: ok" in final, final)
+check("unproved wired: names it as already right, unproved shape",
+      "already, unproved shape" in r.stdout, r.stdout[-400:])
+check("unproved wired: does not say nothing was wired", "nothing was wired" not in r.stdout,
+      r.stdout[-400:])
+check("unproved wired: the config is byte-identical", (w / "home" / CURSOR).read_bytes() == cursor_before)
 
 if failures:
     for f in failures:
