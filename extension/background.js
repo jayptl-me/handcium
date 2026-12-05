@@ -6,7 +6,7 @@
 // "which build is running" on 3 Dec 2026 and a live sweep contradicted the
 // code on disk. The `status` reply's `browser` field is the second,
 // shape-level way to tell them apart; this string is the first.
-const BUILD = '2026-12-05-adopt-unattributed';
+const BUILD = '2026-12-05-adopted-release';
 
 // Dia Live Bridge — command channel.
 // The extension long-polls the local bridge for commands and executes them against a
@@ -111,7 +111,8 @@ const ownedReady = chrome.storage.local.get(['ownedTabs', 'ownedWindows'])
     // here, the union is not touched, a tab with a live owner is attributed and left alone, and
     // only ids already in `ownedTabs` (tabs this extension opened) can be claimed. One pass per
     // worker start - this restore chain runs once at module load, never on a command. The legacy
-    // release closes a recovered tab; an agent's release reports it and closes none.
+    // release closes a recovered tab; an agent's plain release reports it and closes none, and
+    // closes it only when the caller explicitly sends `includeRecovered` (5 Dec 2026, fix round 2).
     adoptUnattributed(ownedTabs, owners);
     saveOwned();   // a window or tab that closed while we were asleep is dropped from the list
   })
@@ -927,7 +928,10 @@ async function run(cmd) {
       // Only the tabs this caller owns (pagehands P1): a release by one agent used to close all
       // 14 servers' tabs. No agent at all keeps the legacy path, for the probes. `releaseWindow`
       // keeps its own arguments and its own guard.
-      for (const id of tabsForRelease(ownedTabs, owners, cmd.agent)) {
+      // `cmd.includeRecovered` is the one way an identified caller closes a tab a worker-start
+      // adoption re-owned (5 Dec 2026, fix round 2, finding 2): opted in by name, never implied,
+      // and it still never reaches another live agent's tab - `tabsForRelease` filters by owner.
+      for (const id of tabsForRelease(ownedTabs, owners, cmd.agent, cmd.includeRecovered === true)) {
         try { if (attachedTabId === id) await detach(); await chrome.tabs.remove(id); closed.push(id); }
         catch (e) {}
         forgetTab(ownedTabs, owners, id);

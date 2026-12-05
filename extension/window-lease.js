@@ -20,7 +20,7 @@
 // `releaseWindow`.
 
 import { isDiaStartPage, pageKind } from './page-kind.js';
-import { forgetTab } from './owners.js';
+import { forgetTab, RECOVERED_OWNER } from './owners.js';
 
 /**
  * May the window go, given what is in it? Pure, so a test can ask it without a browser:
@@ -220,8 +220,13 @@ export async function releaseWindow(chromeApi, windowId, { ownedTabs, ownedWindo
     // Still in service? A tab another agent has claimed means the shared window is somebody
     // else's workplace right now, so the claim stays (note 3). Anything else - Jay's page, a
     // leftover start page - gives the claim up so the orphan sweep can clear it (note 2).
+    // A tab a worker-start adoption re-owned (`recovered`) is NOT a live sharer (5 Dec 2026, fix
+    // round 2, finding 3): keeping the claim for it would hide the window from both sweeps and
+    // bring back the 25-shell leak. The tab is still never closed here - `isShellYours` refuses
+    // a `recovered` shell, so the P6 hazard stays shut - the claim is simply given up.
     const sharedWith = named
-      ? decision.keptTabs.filter((id) => owners.has(id) && owners.get(id) !== agent)
+      ? decision.keptTabs.filter((id) => owners.has(id)
+        && owners.get(id) !== agent && owners.get(id) !== RECOVERED_OWNER)
       : [];
     if (!sharedWith.length) ownedWindows.delete(windowId);
     return { windowRemoved: false, keptTabs: decision.keptTabs, why: decision.why,

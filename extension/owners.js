@@ -16,8 +16,9 @@
 // The map is deliberately NOT persisted. An agent id dies with its process, and a stale
 // owner stored across a reload would let a new process release a tab it never opened. The
 // reload's leftovers are re-owned at worker start instead, under the reserved `RECOVERED_OWNER`
-// (`adoptUnattributed` below) - a claim that lets a person or the legacy release close them
-// while no live agent's release ever closes a tab it did not claim.
+// (`adoptUnattributed` below) - a claim that lets a caller clear them deliberately (the legacy
+// agentless release, or an identified release that asks with `includeRecovered`) while no live
+// agent's plain release ever closes a tab it did not claim.
 
 /**
  * The agent that claimed this tab now owns it. The last claim wins: a tab id is reused by the
@@ -25,7 +26,11 @@
  * A missing or empty agent records nothing - a command with no identity cannot own a tab.
  */
 export function recordOwner(owners, tabId, agent) {
-  if (typeof agent === 'string' && agent) owners.set(tabId, agent);
+  // The reserved recovery id is not a name a caller may hold (5 Dec 2026, fix round 2): a process
+  // that could claim a tab AS `recovered` would make every leftover its own to release, and the
+  // id would stop meaning "nobody live claimed this". Adoption writes the id directly, so the
+  // one path that must set it is not the one being refused.
+  if (typeof agent === 'string' && agent && agent !== RECOVERED_OWNER) owners.set(tabId, agent);
   return owners;
 }
 
@@ -37,14 +42,23 @@ export function recordOwner(owners, tabId, agent) {
  * those is the legacy path below or a person, never another process's guess, because a wrong
  * guess closes someone's work.
  *
- * With no agent: every owned tab, exactly today's behaviour.
+ * With an agent and `includeRecovered`: also the tabs a worker-start adoption left under
+ * `RECOVERED_OWNER` (5 Dec 2026, fix round 2). Still never another agent's tab. The flag is
+ * the only way an identified caller reaches a recovered tab, so the plain release keeps the
+ * refusal property exactly. A recovered tab may belong to a process that outlived the worker
+ * restart (the owner record died with the worker, not the process), which is why this is an
+ * explicit opt-in and not part of any default flow: the caller is asking to clear the leftovers
+ * in the shared window, and the reply names every id it closed.
+ *
+ * With no agent: every owned tab, exactly today's behaviour - the flag changes nothing here.
  * LEGACY PATH, kept for probe compatibility: the live probes call `release` with no agent and
  * their proofs must keep working. `dia_release` (pagehands P2) will always send an agent.
  */
-export function tabsForRelease(ownedTabs, owners, agent) {
+export function tabsForRelease(ownedTabs, owners, agent, includeRecovered = false) {
   const all = [...ownedTabs];
   if (!(typeof agent === 'string' && agent)) return all;   // legacy path, see above
-  return all.filter((id) => owners.get(id) === agent);
+  return all.filter((id) => owners.get(id) === agent
+    || (includeRecovered === true && owners.get(id) === RECOVERED_OWNER));
 }
 
 /** Forget a tab's owner. Called wherever a tab stops being ours, or a reused id inherits it. */
@@ -59,10 +73,11 @@ export function dropOwner(owners, tabId) {
  *
  * `owners` is deliberately not persisted, so a worker restart empties it while the union is
  * restored from storage: every tab a live process claimed before the restart is ours and owned
- * by nobody. Re-owning those under this id is what lets them be released later - a person or the
- * legacy (agentless) release closes them, and a release by any live agent reports them instead
- * of closing them. No real agent should ever claim with this id: a caller that does is choosing
- * to sweep the leftovers by name, and only tabs this extension opened can be in that list.
+ * by nobody. Re-owning those under this id is what lets them be released later - the legacy
+ * (agentless) release, an identified release that explicitly passes `includeRecovered`, or a
+ * person closes them; a plain release by a live agent reports them instead of closing them. The
+ * id is not a name a caller may claim: `recordOwner` refuses it, so no process can make itself
+ * the owner of every leftover and sweep them by accident.
  */
 export const RECOVERED_OWNER = 'recovered';
 
@@ -79,8 +94,8 @@ export const RECOVERED_OWNER = 'recovered';
  * This is a *report*, never a close: the caller learns which ids it must close by name, and the
  * refusal property is untouched. A tab owned by a different agent is attributed, not unattributed,
  * and is never listed here. A `recovered` tab is listed because its owner died with the previous
- * worker: no live agent may close it (5 Dec 2026), and staying silent about it would bring the
- * measured leak straight back.
+ * worker: a plain release never closes it, and staying silent about it would bring the measured
+ * leak straight back.
  */
 export function unattributedFor(ownedTabs, owners, agent) {
   if (!(typeof agent === 'string' && agent)) return [];

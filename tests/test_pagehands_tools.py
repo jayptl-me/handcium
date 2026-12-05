@@ -92,6 +92,48 @@ def install(recorder: Recorder) -> None:
     server._call = recorder
 
 
+def test_release_surfaces_tabs_it_could_not_close():
+    """Fix round 2, finding 1: the tool dropped `unattributed`, so an agent after a worker
+    restart saw `{closed: []}` and no hint its tabs were still open - the defect the extension
+    report fixed, reintroduced one layer up at the MCP surface."""
+    rec = Recorder({"release": {"closed": [], "unattributed": [901, 902]}})
+    with Patched():
+        install(rec)
+        out = server.dia_release()
+    assert out == {"closed": [], "unattributed": [901, 902]}, out
+    # And the plain release opts into nothing: no flag on the wire.
+    assert "includeRecovered" not in rec.cmds[0], rec.cmds[0]
+    return "unattributed surfaced, plain release sends no flag"
+
+
+def test_a_refused_window_reply_carries_the_leftovers_too():
+    """The `sharedWith` branch must not swallow the leftover list (finding 1)."""
+    why = "that window holds 1 tab(s) that are not ours"
+    rec = Recorder({"release": {"closed": [], "windowRemoved": False,
+                                "why": why, "sharedWith": [77], "unattributed": [901]}})
+    with Patched():
+        install(rec)
+        server._state["window"] = 3
+        out = server.dia_release()
+    assert out.get("sharedWith") == [77], out
+    assert out.get("unattributed") == [901], out
+    return "sharedWith and unattributed both survive"
+
+
+def test_release_closes_recovered_tabs_only_when_asked():
+    """Finding 2 at the tool boundary: the flag is the only path, and it is explicit."""
+    rec = Recorder({"release": {"closed": [], "unattributed": [901]}})
+    with Patched():
+        install(rec)
+        server.dia_release()
+        plain = dict(rec.cmds[0])
+        server.dia_release(include_recovered=True)
+        asked = dict(rec.cmds[1])
+    assert "includeRecovered" not in plain, plain
+    assert asked.get("includeRecovered") is True, asked
+    return "plain sends no flag; include_recovered=True sends includeRecovered"
+
+
 # --------------------------------------------------------------- the rules
 def test_release_names_the_window_it_borrowed():
     """The window `dia_claim` borrowed is the one thing that must be named back.

@@ -237,13 +237,17 @@ test("a tab with a live owner is never re-owned by adoption", () => {
 
 test("a tab not in ownedTabs is never adopted, and adoption adds nothing to the union", () => {
   // Only tabs the extension opened are ever claimed, and adoption cannot open one: it iterates
-  // the union and never writes to it.
+  // the union and never writes to it. The map already holds a real record for 8, a tab the union
+  // does not hold (review round 2: the old row asserted on an id that appeared nowhere and could
+  // not fail) - adoption must leave that record exactly as it found it.
   const ownedTabs = new Set<number>([9]);
-  const owners = new Map<number, string>();
+  const owners = new Map<number, string>([[8, "agent-X"]]);
   const adopted = adoptUnattributed(ownedTabs, owners);
   expect(adopted).toEqual([9]);
-  expect(owners.has(8)).toBe(false);
+  expect(owners.get(8)).toBe("agent-X");        // untouched: not this worker's to rewrite
+  expect(owners.get(8)).not.toBe(RECOVERED_OWNER);
   expect([...ownedTabs]).toEqual([9]);
+  // An empty union adopts nothing, whatever the map already says.
   expect(adoptUnattributed(new Set<number>(), owners)).toEqual([]);
 });
 
@@ -264,9 +268,33 @@ test("a release by a live agent closes no recovered tab, and still reports it", 
   // (release-report.md, `A=[] B=[]`, two tabs left open).
   expect(unattributedFor(ownedTabs, owners, "agent-A")).toContain(3);
   expect(unattributedFor(ownedTabs, owners, "agent-A")).not.toContain(2);
-  // The legacy path closes every owned tab, recovered ones included: that is the release a
-  // recovered tab waits for.
-  expect(tabsForRelease(ownedTabs, owners, undefined)).toContain(3);
+});
+
+test("an explicit includeRecovered closes recovered tabs - and never another agent's", () => {
+  // "Adopted at startup so they release normally later": the report alone left the leftovers
+  // closable only by the legacy agentless path, which closed everything even before adoption
+  // (review round 2, finding 2). The flag is the one way an identified agent may close them.
+  const { ownedTabs, owners } = fixture();
+  adoptUnattributed(ownedTabs, owners);
+  // Plain: A closes 1, never 2, never 3 - byte-identical to the parent commit's behaviour.
+  expect(tabsForRelease(ownedTabs, owners, "agent-A")).toEqual([1]);
+  // Opted in: A's own tab plus the recovered leftover.
+  expect(tabsForRelease(ownedTabs, owners, "agent-A", true).sort()).toEqual([1, 3]);
+  // Still never another live agent's tab, flag or no flag.
+  expect(tabsForRelease(ownedTabs, owners, "agent-A", true)).not.toContain(2);
+  // No agent at all keeps the legacy path, flag or no flag.
+  expect(tabsForRelease(ownedTabs, owners, undefined, true).sort()).toEqual([1, 2, 3]);
+});
+
+test("the reserved id cannot be claimed: recordOwner refuses `recovered`", () => {
+  // Review round 2, finding 7: without this, any caller could claim a tab AS `recovered` and
+  // then sweep it - the id has to mean "nobody live", not "a name you can take". Adoption
+  // writes the id itself, so the refusal costs the one path that must work nothing.
+  const owners = new Map<number, string>();
+  recordOwner(owners, 4, RECOVERED_OWNER);
+  expect(owners.size).toBe(0);
+  recordOwner(owners, 4, "agent-A");
+  expect(owners.get(4)).toBe("agent-A");
 });
 
 // The restore chain that runs once when the worker loads (`const ownedReady ...`), between its
@@ -288,7 +316,11 @@ test("wiring: the worker-start restore adopts, no command path adopts, and the B
   for (const name of ["claim", "release", "create_tab", "attach", "close_tab"]) {
     expect(caseBlock(name)).not.toContain("adoptUnattributed(");
   }
-  // The behaviour change carries its own BUILD stamp (background.js:1-9): the old stamp must not
-  // survive it, or a live test cannot tell which build answered.
+  // An agent's release reaches the flag only through the command: `tabsForRelease` is handed
+  // `cmd.includeRecovered`, so a plain release can never close a recovered tab (finding 2).
+  expect(caseBlock("release")).toContain("tabsForRelease(ownedTabs, owners, cmd.agent, cmd.includeRecovered === true)");
+  // The behaviour change carries its own BUILD stamp (background.js:1-9): the last stamp must
+  // not survive it, or a live test cannot tell which build answered.
   expect(BACKGROUND).not.toContain("2026-12-05-worker-lifecycle");
+  expect(BACKGROUND).not.toContain("const BUILD = '2026-12-05-adopt-unattributed'");
 });

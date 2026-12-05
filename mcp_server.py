@@ -1373,13 +1373,22 @@ def dia_claim(tab_id: int | None = None, url: str | None = None) -> dict[str, An
 
 
 @mcp.tool
-def dia_release() -> dict[str, Any]:
+def dia_release(include_recovered: bool = False) -> dict[str, Any]:
     """Give back every page this session opened, and the window it borrowed.
 
     Only the caller's own tabs close: every command carries this process's agent id (stamped in
     `_bridge`), and the extension looks the tabs up by it (`extension/owners.js`). Another
     session's tab and a tab no one claimed are left alone.
 
+    `unattributed` names owned tabs this call could not close because no live owner holds them -
+    normally a leftover of a worker restart. It is returned whenever it is non-empty, including
+    on a refused window, so a session never reads `closed: []` as "nothing of mine is open" while
+    its tabs are still there.
+
+    `include_recovered=True` also closes the tabs a worker restart re-owned under the reserved
+    `recovered` id. It is opt-in and explicit: the default release never closes such a tab, and
+    no setting of this flag reaches another live agent's tab. Only pass it when those leftovers
+    in the shared window are the ones you mean to clear.
     The window is named too, and only one this session borrowed. Leaving it unnamed was the
     4 Dec measurement: `dia_claim` borrowed a window and nothing ever gave it back, so after the
     first session the shared window sat claimed with Dia's parked start page in it, skipped by
@@ -1398,10 +1407,17 @@ def dia_release() -> dict[str, Any]:
     _set_caller_tab(None)
     borrowed = _state.get("window")
     cmd: dict[str, Any] = {"type": "release"}
+    if include_recovered is True:
+        cmd["includeRecovered"] = True
     if borrowed is not None:
         cmd["windowId"] = int(borrowed)
     res = _call(cmd, timeout=30) or {}
     out: dict[str, Any] = {"closed": [int(i) for i in (res.get("closed") or [])]}
+    # Tabs that are ours but owned by nobody live (or only by a worker-start adoption): reported
+    # so `closed: []` is never mistaken for "nothing of mine is left open" (5 Dec 2026).
+    unattributed = [int(i) for i in (res.get("unattributed") or [])]
+    if unattributed:
+        out["unattributed"] = unattributed
     if borrowed is not None:
         shared = [int(i) for i in (res.get("sharedWith") or [])]
         out["windowRemoved"] = res.get("windowRemoved")
@@ -1423,7 +1439,8 @@ def dia_close_session() -> dict[str, Any]:
     It closes only the tabs this process opened - another session's tabs are never touched,
     because the agent id travels with every command - and then detaches so the user can open
     DevTools on the tab again. What was closed is returned. The reply is the release answer
-    itself, so the caller also sees `windowRemoved` and any refusal reason (`why`, `sharedWith`).
+    itself, so the caller also sees `windowRemoved`, any refusal reason (`why`, `sharedWith`)
+    and `unattributed` leftovers it could not close.
     """
     released = dia_release()
     detached = dia_detach()
