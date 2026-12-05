@@ -157,6 +157,18 @@ def _bridge(cmd: dict[str, Any], timeout: float | None = None) -> dict[str, Any]
         except Exception:
             body = {}
         said = str((body or {}).get("error") or "").strip() if isinstance(body, dict) else ""
+        # A refused token is the failure a stranger meets most often - a token made after the
+        # extension was loaded, or written on one side only - and the bridge's own sentence is the
+        # diagnosis with no repair in it (`forbidden: missing or bad x-bridge-token`, measured on
+        # the install path 3 Dec 2026). Name the repair once, here, where every tool call passes.
+        if e.code in (401, 403) and ("token" in said.lower() or not said):
+            plain = said or "the bridge refused the command (HTTP {})".format(e.code)
+            raise ToolError(
+                plain
+                + ". The bridge and the extension hold different tokens: write both copies with "
+                ".venv/bin/python tools/rotate-token.py --apply, then Reload the extension in "
+                "chrome://extensions; a bridge started before the token changed needs a restart."
+            ) from None
         raise ToolError(said or f"bridge refused the command (HTTP {e.code}).") from None
     except Exception as e:
         raise ToolError(

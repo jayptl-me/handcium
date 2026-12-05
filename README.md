@@ -275,7 +275,7 @@ and the word `Dia` are how "not installed yet" is told apart from "broken".
 Four ways to prove it works, cheapest first. None of them need Chrome.
 
 ```bash
-.venv/bin/python tests/test_server.py          # 15 tests, no extra dependencies
+.venv/bin/python tests/test_server.py          # 18 tests, no extra dependencies
 .venv/bin/python tests/test_server.py --live   # the same, plus two calls into the running browser
 .venv/bin/python tools/parity_test.py          # 20 checks across the chrome-devtools-mcp surface
 .venv/bin/python tools/selftest.py             # 18 checks of the bridge itself
