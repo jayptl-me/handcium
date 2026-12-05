@@ -6,7 +6,7 @@
 // "which build is running" on 3 Dec 2026 and a live sweep contradicted the
 // code on disk. The `status` reply's `browser` field is the second,
 // shape-level way to tell them apart; this string is the first.
-const BUILD = '2026-12-05-claim-follows-tabs';
+const BUILD = '2026-12-05-worker-lifecycle';
 
 // Dia Live Bridge — command channel.
 // The extension long-polls the local bridge for commands and executes them against a
@@ -685,7 +685,17 @@ async function run(cmd) {
       // a start-page shell is the URL (page-kind.js; measured 3 Dec 2026).
       return { build: BUILD, attachedTabId, attached: [...attached.keys()],
                browser: /\bDia\//i.test(navigator.userAgent || '') ? 'dia' : 'chromium',
-               network: net.size, console: consoleLog.length };
+               network: net.size, console: consoleLog.length,
+               // Lifecycle, so a reload that loses the poller can be read instead of guessed:
+               // how long THIS worker has been alive, what last woke it, and which alarms the
+               // browser still holds. Diagnostic only (row 16, 4 Dec 2026).
+               workerStartedAt: WORKER_STARTED_AT,
+               workerUptimeMs: Date.now() - WORKER_STARTED_AT,
+               wakeReason, wakingSince, polling, heartbeat: heartbeat != null,
+               alarms: await chrome.alarms.getAll().then(
+                 (list) => (list || []).map((a) => ({
+                   name: a.name, scheduledTime: a.scheduledTime, periodInMinutes: a.periodInMinutes ?? null,
+                 }))).catch(() => null) };
 
     case 'list_tabs': {
       const tabs = await chrome.tabs.query({});
@@ -1940,6 +1950,16 @@ async function run(cmd) {
 // poll the other never sees, so calls look random and time out.
 let polling = false;
 
+// What brought THIS worker back, and when it started. Measured 4 Dec 2026 (row 16): after
+// `reload_extension` the worker answered twice and then went silent with the bridge showing
+// `pollers: 0 … last_poll_seconds_ago: 209.0`, and `open -a Dia` was what recovered it. Which
+// event does that - the keepalive alarm, a window focus, a tab event, or a fresh start - was
+// never recorded, so the fix would have been a guess. These three fields are that record, read
+// from `status`; they are diagnostics only and no guard may depend on them.
+const WORKER_STARTED_AT = Date.now();
+let wakeReason = 'start';
+let wakingSince = Date.now();
+
 async function pollLoop() {
   if (polling) return;
   polling = true;
@@ -2022,7 +2042,9 @@ function startHeartbeat() {
   }, 20000);
 }
 
-function wake() {
+function wake(reason) {
+  wakeReason = reason || wakeReason;
+  wakingSince = Date.now();
   startHeartbeat();
   pollLoop();
 }
@@ -2031,13 +2053,13 @@ function wake() {
 // 0.5 minutes is below Chromium's floor, so create() throws and nothing ever wakes the
 // worker once Dia suspends it. One minute is the minimum that actually fires.
 chrome.alarms.create('keepalive', { periodInMinutes: 1 });
-chrome.alarms.onAlarm.addListener((a) => { if (a.name === 'keepalive') wake(); });
-if (chrome.action && chrome.action.onClicked) chrome.action.onClicked.addListener(() => wake());
-chrome.runtime.onMessage.addListener((m, s, reply) => { wake(); reply({ ok: true }); return true; });
-chrome.tabs.onActivated.addListener(() => wake());
-chrome.tabs.onUpdated.addListener(() => wake());
-chrome.windows.onFocusChanged.addListener(() => wake());
-chrome.runtime.onStartup.addListener(() => wake());
-chrome.runtime.onInstalled.addListener(() => wake());
+chrome.alarms.onAlarm.addListener((a) => { if (a.name === 'keepalive') wake('alarm'); });
+if (chrome.action && chrome.action.onClicked) chrome.action.onClicked.addListener(() => wake('action'));
+chrome.runtime.onMessage.addListener((m, s, reply) => { wake('message'); reply({ ok: true }); return true; });
+chrome.tabs.onActivated.addListener(() => wake('tab-activated'));
+chrome.tabs.onUpdated.addListener(() => wake('tab-updated'));
+chrome.windows.onFocusChanged.addListener(() => wake('focus'));
+chrome.runtime.onStartup.addListener(() => wake('startup'));
+chrome.runtime.onInstalled.addListener(() => wake('installed'));
 
-wake();
+wake('load');
