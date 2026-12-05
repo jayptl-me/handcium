@@ -36,7 +36,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # bridge_command.py is at the repo root
-from bridge_command import reload_refusal, touch_lease, expired_leases, bridge_opener  # noqa: E402
+from bridge_command import reload_refusal, touch_lease, expired_leases, bridge_opener, token_refusal  # noqa: E402
 
 HOST, PORT = "127.0.0.1", 9777
 BASE = f"http://{HOST}:{PORT}"
@@ -244,7 +244,7 @@ class Handler(BaseHTTPRequestHandler):
         return hmac.compare_digest(self.headers.get("x-bridge-token") or "", TOKEN)
 
     def _forbidden(self) -> None:
-        self._json(403, {"ok": False, "error": "forbidden: missing or bad x-bridge-token"})
+        self._json(403, {"ok": False, "error": token_refusal("forbidden: missing or bad x-bridge-token")})
 
     # No do_OPTIONS: cross-origin preflights fail, so malicious webpages cannot
     # reach the bridge. The extension is CORS-exempt via MV3 host_permissions.

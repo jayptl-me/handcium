@@ -32,7 +32,7 @@ from fastmcp.utilities.types import Image
 # A harness starts this file by absolute path from any directory, so the repo root is not always
 # on sys.path; bridge_command.py (the pure rules, stdlib only) sits beside it.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from bridge_command import poll_diagnosis, bridge_opener, bridge_url_refusal  # noqa: E402
+from bridge_command import poll_diagnosis, bridge_opener, bridge_url_refusal, token_refusal  # noqa: E402
 from agent_lease import AGENT_ID, stamp  # noqa: E402
 import exit_release  # noqa: E402
 
@@ -158,17 +158,12 @@ def _bridge(cmd: dict[str, Any], timeout: float | None = None) -> dict[str, Any]
             body = {}
         said = str((body or {}).get("error") or "").strip() if isinstance(body, dict) else ""
         # A refused token is the failure a stranger meets most often - a token made after the
-        # extension was loaded, or written on one side only - and the bridge's own sentence is the
-        # diagnosis with no repair in it (`forbidden: missing or bad x-bridge-token`, measured on
-        # the install path 3 Dec 2026). Name the repair once, here, where every tool call passes.
+        # extension was loaded, or written on one side only. The bridge now carries the repair
+        # itself (`bridge_command.token_refusal`); this keeps the sentence complete against a
+        # bridge started before that change, and `token_refusal` is idempotent, so the pair never
+        # doubles the same three steps.
         if e.code in (401, 403) and ("token" in said.lower() or not said):
-            plain = said or "the bridge refused the command (HTTP {})".format(e.code)
-            raise ToolError(
-                plain
-                + ". The bridge and the extension hold different tokens: write both copies with "
-                ".venv/bin/python tools/rotate-token.py --apply, then Reload the extension in "
-                "chrome://extensions; a bridge started before the token changed needs a restart."
-            ) from None
+            raise ToolError(token_refusal(said)) from None
         raise ToolError(said or f"bridge refused the command (HTTP {e.code}).") from None
     except Exception as e:
         raise ToolError(

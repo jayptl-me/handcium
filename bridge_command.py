@@ -184,3 +184,26 @@ def expired_leases(leases: dict, now: float, ttl: float = LEASE_TTL_S) -> list[s
     reproducible in a test and in a log.
     """
     return sorted((a for a, t in leases.items() if now - t > ttl), key=lambda a: leases[a])
+
+
+# --- the one refusal a stranger meets most often (5 Dec 2026) ---------------------------------
+# A token is written twice - `.bridge-token` and `extension/bridge-token.txt` - and it is made
+# after the extension may already be loaded, so "the bridge and the extension disagree" is the
+# first wall on the install path. The bridge's own sentence names the fault and no repair; the
+# repair is written once here so every surface that shows a refusal (the MCP server, the CLI,
+# the extension's own 403s) carries the same three steps instead of each inventing its own.
+TOKEN_REPAIR = (
+    "The bridge and the extension hold different tokens: write both copies with "
+    ".venv/bin/python tools/rotate-token.py --apply, then Reload the extension in "
+    "chrome://extensions; a bridge started before the token changed needs a restart."
+)
+
+
+def token_refusal(said: str = "") -> str:
+    """`said` - the bridge's own refusal - with the repair appended once. Idempotent."""
+    said = (said or "").strip()
+    if "hold different tokens" in said:
+        return said
+    if said and not said.endswith((".", "!", "?", ";")):
+        said += "."
+    return (said + " " + TOKEN_REPAIR).strip()
