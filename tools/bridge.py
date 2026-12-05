@@ -471,7 +471,29 @@ def _post(path: str, payload: dict, timeout: float = CALL_WAIT_S + 10) -> dict:
 
 
 def _call(cmd: dict, timeout: float = CALL_WAIT_S) -> dict:
-    return _post("/request", {"cmd": cmd, "timeout": timeout}, timeout + 10)
+    """One command, with the one safe re-send: a command the bridge proves never started.
+
+    Dia suspends the extension's worker whenever the app is not in front, and the one-minute
+    `keepalive` alarm brings it back. Measured 5 Dec 2026: `/health` read `pollers: 0` with
+    `last_poll_seconds_ago: 265.9`, and a command sent in that window came back as nothing but
+    `timeout waiting for extension`. A short recycle (a few seconds, which is normal) is worth
+    waiting out; four minutes is not, and is left to the caller.
+
+    The bridge publishes `started` and `withdrawn` with that timeout (`wait_result`), and
+    `started: False` with `withdrawn: True` is its proof that no poller ever took the command.
+    `enqueue` gives every request a fresh id, so the second send is a new command, not a replay
+    of a half-run one — a command that MAY have run is never sent again.
+    """
+    payload = {"cmd": cmd, "timeout": timeout}
+    res = _post("/request", payload, timeout + 10)
+    if (
+        not res.get("ok")
+        and "timeout waiting for extension" in str(res.get("error") or "")
+        and res.get("started") is False
+        and res.get("withdrawn")
+    ):
+        res = _post("/request", payload, timeout + 10)
+    return res
 
 
 def main(argv: list[str]) -> int:
