@@ -369,12 +369,15 @@ def _replace(key: str) -> tuple[pathlib.Path, str, str]:
     return path, old, new
 
 
-def register(dry: bool, replace: bool) -> tuple[int, list[str], int, int, bool]:
+def register(dry: bool, replace: bool) -> tuple[int, list[str], int, int, bool, list[str]]:
     """Write the dia entry into every harness found here.
 
-    Returns (written, names, refused, mismatched, found_any). `found_any` is False when this
+    Returns (written, names, refused, mismatched, found_any, skipped). `found_any` is False when this
     machine has no harness config at all: then nothing could be wired, and the caller must not
     print the success line - a run that wrote nothing is not a run that did everything.
+    `skipped` names the harnesses that WERE found and were not written because their shape is
+    unproved (Cursor, Zed, Vibe): leaving those out of the report let an unproved-only machine read
+    "RESULT: ok, 0 harness entry(ies) written" - a success line for a run that wired nothing.
 
     A `dia` entry that is already here but names another checkout is counted, not rewritten: a
     moved folder is the one case where "already" is the dangerous answer, so it takes --replace.
@@ -387,15 +390,20 @@ def register(dry: bool, replace: bool) -> tuple[int, list[str], int, int, bool]:
     found = [k for k in reg.HARNESSES if reg.find(k) is not None]
     if not found:
         say(3, "harness       none found on this machine - add one by hand, `register.py --list` shows the shapes")
-        return 0, [], 0, 0, False
+        return 0, [], 0, 0, False, []
     names: list[str] = []
     written = 0
     refused = 0
     mismatched = 0
+    skipped: list[str] = []
     for key in found:
         if key in ("hermes", "devin", "goose") or reg.HARNESSES[key][1] in ("cli", "none", "yaml"):
             continue
         if not reg.HARNESSES[key][4]:     # unproved shape: never written automatically
+            skipped.append(key)
+            print(f"              {key}: shape unproved ({reg.HARNESSES[key][5] or 'not run yet'}), "
+                  "so nothing was written for it")
+            print(f"              to write it anyway: python3 tools/register.py --write {key} --force-unproved")
             continue
         path = reg.find(key)
         entry = _dia_entry(path, reg.HARNESSES[key][1]) if path is not None else None
@@ -431,7 +439,7 @@ def register(dry: bool, replace: bool) -> tuple[int, list[str], int, int, bool]:
             names.append(f"{key} (refused)")
             print(f"              {key}: {exc}")
     say(3, "harness       " + (", ".join(names) if names else "nothing to change"))
-    return written, names, refused, mismatched, True
+    return written, names, refused, mismatched, True, skipped
 
 
 def bridge_state(dry: bool) -> None:
@@ -481,11 +489,17 @@ def main() -> int:
         return 1
     if not make_token(a.check):
         return 1
-    written, names, refused, mismatched, found_any = register(a.check, a.replace)
+    written, names, refused, mismatched, found_any, skipped = register(a.check, a.replace)
     bridge_state(a.check)
     if not found_any:
         print("\nRESULT: nothing wired - this machine has no harness config, so no entry was written; "
               "`python3 tools/register.py --list` shows the shapes, add one and run this again")
+        return 0
+    wired = written + sum(1 for n in names if n.endswith("(already)"))
+    if skipped and not wired and not refused and not mismatched:
+        print(f"\nRESULT: 0 written - the harness(es) here ({', '.join(skipped)}) were found, but their "
+              "shape is unproved, so nothing was wired")
+        print(f"        write one anyway: python3 tools/register.py --write {skipped[0]} --force-unproved")
         return 0
     if not refused and not mismatched:
         human_step()

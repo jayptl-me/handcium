@@ -18,6 +18,9 @@ its own `HOME`, so the exit code is the one a stranger gets:
   6. no harness config at all (a stranger's empty HOME) -> exit 0, but the last line says
      nothing was wired and names the next step; it never reads as success.
   7. a second run against an already-correct config -> exit 0 and still says the work is done.
+  8. only an unproved harness shape found (Cursor) -> exit 0, names it, says the shape is unproved,
+     and the last line is not a success; with a proved harness beside it, that one is still
+     written and the run still reads as success (the control).
 
 Cases 3 and 4 are the negative control: the fix for 1 and 2 must not become a bulldozer.
 
@@ -207,6 +210,42 @@ check("already correct: exits 0", r.returncode == 0, f"exit {r.returncode}")
 check("already correct: the last line still reads as success", "RESULT: ok" in final, final)
 check("already correct: still says the work is done", "Done." in r.stdout)
 check("already correct: says the entry is already right", "already" in r.stdout, r.stdout[-300:])
+
+# 8. only an unproved harness shape: found, not written, and never a success line ---------
+#    A machine whose only agent config is one we have not run (Cursor, Zed, Vibe) was told
+#    "RESULT: ok, 0 harness entry(ies) written" - a success line for a run that wired nothing.
+#    The control below it is the same run with one proved harness present: that one must still
+#    write and still say ok, or the fix has become a blanket refusal.
+CURSOR = pathlib.Path(".cursor/mcp.json")
+
+w = tree()
+shutil.rmtree(w / "home" / ".gemini")
+(w / "home" / CURSOR.parent).mkdir(parents=True)
+(w / "home" / CURSOR).write_text("{}", encoding="utf-8")
+before = (w / "home" / CURSOR).read_bytes()
+r = run(w)
+final = r.stdout.strip().splitlines()[-1] if r.stdout.strip() else "no output"
+check("unproved only: exits 0", r.returncode == 0, f"exit {r.returncode}")
+check("unproved only: the last line does not read as success", "RESULT: ok" not in final, final)
+check("unproved only: names the harness it skipped", "cursor" in r.stdout, r.stdout[-400:])
+check("unproved only: says the shape is unproved", "unproved" in final, final)
+check("unproved only: gives the one command that writes it anyway",
+      "--force-unproved" in r.stdout, r.stdout[-400:])
+check("unproved only: the config is byte-identical", (w / "home" / CURSOR).read_bytes() == before)
+check("unproved only: does not say Done", "Done." not in r.stdout)
+
+# 8b. the control: a proved harness beside the unproved one is still written and called ok --
+w = tree()
+(w / "home" / CURSOR).parent.mkdir(parents=True)
+(w / "home" / CURSOR).write_text("{}", encoding="utf-8")
+config_of(w).write_text("{}", encoding="utf-8")
+r = run(w)
+final = r.stdout.strip().splitlines()[-1] if r.stdout.strip() else "no output"
+check("proved + unproved: exits 0", r.returncode == 0, f"exit {r.returncode}")
+check("proved + unproved: the proved one is written", points_here(w))
+check("proved + unproved: the last line still reads as success", "RESULT: ok" in final, final)
+check("proved + unproved: the unproved one is still named as skipped",
+      "cursor" in r.stdout and "unproved" in r.stdout, r.stdout[-400:])
 
 if failures:
     for f in failures:
