@@ -6,7 +6,7 @@
 // "which build is running" on 3 Dec 2026 and a live sweep contradicted the
 // code on disk. The `status` reply's `browser` field is the second,
 // shape-level way to tell them apart; this string is the first.
-const BUILD = '2026-12-04-release-report';
+const BUILD = '2026-12-05-claim-follows-tabs';
 
 // Dia Live Bridge — command channel.
 // The extension long-polls the local bridge for commands and executes them against a
@@ -31,7 +31,7 @@ import { batchRefusal, isWhatsAppUrl, needsWhatsAppPage } from './whatsapp-guard
 import { domActRefusal, domActBatchRefusal, isActablePage, SEND_LABEL, SEND_ICON } from './dom-act-guard.js';
 import { collectBudgetMs, commandLimitMs, frozenTabRefusal, runWithLimit, scrollSteps, scrollWaitMs } from './run-limits.js';
 import { isEmptyShell, isWebPage, pageKind, isClosableOrphan, sweepableEmpty, tidyDecision } from './page-kind.js';
-import { loadClaimedWindows, releaseWindow } from './window-lease.js';
+import { loadClaimedWindows, planWindowReuse, releaseWindow } from './window-lease.js';
 import { forgetTab, recordOwner, tabsForRelease, unattributedFor } from './owners.js';
 import { resolveCommandTab } from './command-tab.js';
 
@@ -106,6 +106,18 @@ const ownedReady = chrome.storage.local.get(['ownedTabs', 'ownedWindows'])
     saveOwned();   // a window or tab that closed while we were asleep is dropped from the list
   })
   .catch(() => {});
+// The stored window ids are claims, and a claim is only true while the window still holds a tab
+// of ours: Dia parks its start page in a window whose last tab closed, so the set keeps ids that
+// stopped being leases. Asked at every place that decides something from it, with the load-time
+// rule (5 Dec 2026). One line at the call site, so there is one rule and not four.
+async function pruneStaleWindows() {
+  await ownedReady;
+  const plan = await planWindowReuse(chrome, [...ownedWindows], (id) => ownedTabs.has(id));
+  for (const id of plan.drop) ownedWindows.delete(id);
+  if (plan.drop.length) saveOwned();
+  return plan;
+}
+
 function saveOwned() {
   chrome.storage.local
     .set({ ownedTabs: [...ownedTabs], ownedWindows: [...ownedWindows] })
@@ -720,13 +732,8 @@ async function run(cmd) {
     // measurement that made a window look necessary only needs the tab to be front *once*
     // (`probe_parallel_tabs.py`: a tab shown once keeps running in the background).
     case 'ensure_window': {
-      await ownedReady;
-      for (const id of [...ownedWindows]) {
-        try {
-          const w = await chrome.windows.get(id);
-          if (w) return { windowId: id, reused: true };
-        } catch (e) { ownedWindows.delete(id); saveOwned(); }
-      }
+      const plan = await pruneStaleWindows();
+      if (plan.reuse != null) return { windowId: plan.reuse, reused: true };
       const win = await chrome.windows.create({
         url: cmd.url || SHELL_URL,
         focused: false,
@@ -751,14 +758,14 @@ async function run(cmd) {
     // the tool refusing does. force:true is for `probe_window_cap.py`'s control and for a
     // measurement Jay has asked for — never for a normal session.
     case 'new_window': {
-      await ownedReady;
-      if (ownedWindows.size >= 1 && cmd.force !== true) {
+      const plan = await pruneStaleWindows();
+      if (plan.kept.length >= 1 && cmd.force !== true) {
         return {
           refused: true,
-          reason: 'we already own a window (' + [...ownedWindows].join(',') + ')',
+          reason: 'we already own a window (' + plan.kept.join(',') + ')',
           fix: 'call ensure_window and claim a tab into it; pass force:true only for a ' +
                'measurement Jay asked for',
-          windows: [...ownedWindows],
+          windows: plan.kept,
         };
       }
       const win = await chrome.windows.create({
@@ -784,7 +791,7 @@ async function run(cmd) {
     // - in a window whose last tab closes, so the old test ("every tab is in ownedTabs") refused
     // the window for ever, and the orphan sweep below skipped it because it was still claimed.
     case 'tidy_windows': {
-      await ownedReady;
+      await pruneStaleWindows();
       const closed = [];
       for (const wid of [...ownedWindows]) {
         try {
@@ -846,7 +853,7 @@ async function run(cmd) {
 
     // Every window, with what is in it and whether it is ours. Read-only.
     case 'list_windows': {
-      await ownedReady;
+      await pruneStaleWindows();
       const wins = await chrome.windows.getAll({ populate: true });
       return wins.map((w) => {
         const tabs = (w.tabs || []).map((t) => ({

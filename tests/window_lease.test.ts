@@ -16,6 +16,7 @@ import { readFileSync } from "node:fs";
 import {
   isClaimedWindow,
   loadClaimedWindows,
+  planWindowReuse,
   releaseDecision,
   releaseWindow,
 } from "../extension/window-lease.js";
@@ -433,4 +434,45 @@ test("the decision, as a table: ours, our shell, Dia's parked start page - and n
     .toBe(false);
   expect(releaseDecision([t(80, "about:blank")], isOurs, OUR_ORIGIN).remove).toBe(false);
   expect(releaseDecision([t(81, "chrome://newtab/")], isOurs, OUR_ORIGIN).remove).toBe(false);
+});
+
+// (5 Dec 2026): a stored window id is a claim only while the window still holds a tab of
+// ours. `ensure_window` used to reuse the id on existence alone, so after a session closed its
+// last tab and Dia parked a start page in that window, the next caller was handed a window that
+// was only Jay's - and the stale id blocked `new_window` and hid the shell from the orphan
+// sweep. `planWindowReuse` is the load-time rule asked at use time: it keeps, reuses and drops.
+test("a window Dia parked its start page in is dropped, not reused", async () => {
+  const b = fakeBrowser();
+  const ownedTabs = new Set<number>();
+  const ownedWindows = new Set<number>();
+  const ours = (id: number) => ownedTabs.has(id);
+
+  // Our tab, then closed: the fake parks Dia's start page in the same window.
+  const win = await b.api.windows.create();
+  const tab = await b.api.tabs.create({ windowId: win.id, url: "https://chatgpt.com/c/1" });
+  ownedTabs.add(tab.id);
+  ownedWindows.add(win.id);
+  await b.api.tabs.remove(tab.id);
+  ownedTabs.delete(tab.id);
+
+  const plan = await planWindowReuse(b.api, [...ownedWindows], ours);
+  expect(plan.reuse).toBe(null);          // the old rule said `reused: true` here
+  expect(plan.kept).toEqual([]);
+  expect(plan.drop).toEqual([win.id]);    // and the caller is told to forget it
+});
+
+test("a window that still holds a tab of ours is reused, in stored order", async () => {
+  const b = fakeBrowser();
+  const ownedTabs = new Set<number>();
+  const ours = (id: number) => ownedTabs.has(id);
+
+  const gone = 99;                        // a stored id whose window no longer exists
+  const win = await b.api.windows.create();
+  const tab = await b.api.tabs.create({ windowId: win.id, url: "https://chatgpt.com/c/2" });
+  ownedTabs.add(tab.id);
+
+  const plan = await planWindowReuse(b.api, [gone, win.id], ours);
+  expect(plan.reuse).toBe(win.id);
+  expect(plan.kept).toEqual([win.id]);
+  expect(plan.drop).toEqual([gone]);      // gone, so a dropped claim rather than a throw
 });

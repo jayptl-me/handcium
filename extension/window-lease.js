@@ -73,17 +73,36 @@ export function isClaimedWindow(tabs, isOurs) {
  * window that is gone (that is already a dropped claim) and never closes anything.
  */
 export async function loadClaimedWindows(chromeApi, storedIds, isOurs) {
+  return (await planWindowReuse(chromeApi, storedIds, isOurs)).kept;
+}
+
+/**
+ * What to do with the stored window ids *now* - the same rule the load path applies, asked at
+ * use time: which one may be reused, and which ids are no longer claims at all.
+ *
+ * Why it has to be asked again (5 Dec 2026): the set is written when a window is made and
+ * read at worker start, but a session can lose its last tab while the worker is alive. Dia then
+ * parks its own start page in that window, and the window is only Jay's - yet `ensure_window`
+ * handed back the stored id on existence alone (`if (w) return { reused: true }`), so a caller
+ * could be leased a window full of his tabs, and the stale id blocked `new_window`'s guard and
+ * hid the shell from the orphan sweep. `kept` is in stored order, so the first is the one to
+ * reuse and the result is reproducible; `drop` is for the caller to forget.
+ */
+export async function planWindowReuse(chromeApi, storedIds, isOurs) {
   const kept = [];
+  const drop = [];
   for (const id of storedIds || []) {
     let win;
     try {
       win = await chromeApi.windows.get(id, { populate: true });
     } catch (e) {
+      drop.push(id);          // the window is gone: a dropped claim, not an error
       continue;
     }
     if (win && isClaimedWindow(win.tabs || [], isOurs)) kept.push(id);
+    else drop.push(id);
   }
-  return kept;
+  return { reuse: kept.length ? kept[0] : null, kept, drop };
 }
 
 // ~1.5 s in 250 ms steps. The live park took one second to report its start page, so 1.5 s
