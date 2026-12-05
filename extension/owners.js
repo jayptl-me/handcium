@@ -51,6 +51,24 @@ export function dropOwner(owners, tabId) {
 }
 
 /**
+ * The tabs that are ours but carry no owner, so a release by name cannot close them (4 Dec 2026).
+ *
+ * Measured: `owners` is deliberately not persisted, so an extension reload empties it while the
+ * union is restored from storage. Every tab a live `mcp_server.py` process claimed before that
+ * reload is then ours and unattributable - `release` with that agent's id closes nothing and says
+ * nothing, so the caller believes it cleaned up and two tabs stay open (measured: run 1 of
+ * `logs/read-race-ext-live.log`, `A=[] B=[]`, two tabs left).
+ *
+ * This is a *report*, never a close: the caller learns which ids it must close by name, and the
+ * refusal property is untouched. A tab owned by a different agent is attributed, not unattributed,
+ * and is never listed here.
+ */
+export function unattributedFor(ownedTabs, owners, agent) {
+  if (!(typeof agent === 'string' && agent)) return [];
+  return [...ownedTabs].filter((id) => !owners.has(id));
+}
+
+/**
  * A tab stops being ours: gone from the union AND from the owner map, in one call
  * (pagehands P2, 4 Dec 2026).
  *

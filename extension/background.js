@@ -6,7 +6,7 @@
 // "which build is running" on 3 Dec 2026 and a live sweep contradicted the
 // code on disk. The `status` reply's `browser` field is the second,
 // shape-level way to tell them apart; this string is the first.
-const BUILD = '2026-12-04-command-tab';
+const BUILD = '2026-12-04-release-report';
 
 // Dia Live Bridge — command channel.
 // The extension long-polls the local bridge for commands and executes them against a
@@ -32,7 +32,7 @@ import { domActRefusal, domActBatchRefusal, isActablePage, SEND_LABEL, SEND_ICON
 import { collectBudgetMs, commandLimitMs, frozenTabRefusal, runWithLimit, scrollSteps, scrollWaitMs } from './run-limits.js';
 import { isEmptyShell, isWebPage, pageKind, isClosableOrphan, sweepableEmpty, tidyDecision } from './page-kind.js';
 import { loadClaimedWindows, releaseWindow } from './window-lease.js';
-import { forgetTab, recordOwner, tabsForRelease } from './owners.js';
+import { forgetTab, recordOwner, tabsForRelease, unattributedFor } from './owners.js';
 import { resolveCommandTab } from './command-tab.js';
 
 const BRIDGE = 'http://127.0.0.1:9777';
@@ -905,14 +905,19 @@ async function run(cmd) {
         catch (e) {}
         forgetTab(ownedTabs, owners, id);
       }
+      // Tabs that are ours but have no owner: a reload empties `owners` while the union is
+      // restored, so a caller believes it cleaned up while two tabs stay open (measured 4 Dec,
+      // run 1 of logs/read-race-ext-live.log). Reported, never closed: another agent's tab is
+      // attributed, and an id in this list is the caller's to close by name.
+      const unattributed = unattributedFor(ownedTabs, owners, cmd.agent);
       saveOwned();
       if (attachedTabId != null) await detach();
-      if (cmd.windowId == null) return { closed };
+      if (cmd.windowId == null) return { closed, unattributed };
       const lease = await releaseWindow(chrome, cmd.windowId, {
         ownedTabs, ownedWindows, owners, ourOrigin: OUR_ORIGIN, agent: cmd.agent,
       });
       saveOwned();
-      return { closed, ...lease };
+      return { closed, unattributed, ...lease };
     }
 
     case 'attach': {

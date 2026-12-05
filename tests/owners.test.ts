@@ -20,7 +20,7 @@
 import { expect, test } from "bun:test";
 import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
-import { dropOwner, forgetTab, recordOwner, tabsForRelease } from "../extension/owners.js";
+import { dropOwner, forgetTab, recordOwner, tabsForRelease, unattributedFor } from "../extension/owners.js";
 
 const HERE = import.meta.dir;
 const BACKGROUND = readFileSync(join(HERE, "..", "extension", "background.js"), "utf8");
@@ -146,12 +146,41 @@ test("recordOwner leaves the map alone for an agent that is not a name", () => {
   expect(owners.size).toBe(0);
 });
 
+// A reload empties `owners` while the union is restored from storage, so a live process's tabs
+// become ours and unattributable: `release` with its agent closes nothing and, before this, said
+// nothing, so the caller believed it had cleaned up (measured 4 Dec, run 1 of
+// logs/read-race-ext-live.log: `A=[] B=[]`, two tabs left open).
+test("a release by A reports the owned tabs it cannot attribute, and closes none of them", () => {
+  const { ownedTabs, owners } = fixture();
+  // 3 was never claimed; it is ours and nobody's.
+  expect(unattributedFor(ownedTabs, owners, "agent-A")).toEqual([3]);
+  // Still not released by A: the report is a report, not a close.
+  expect(tabsForRelease(ownedTabs, owners, "agent-A")).toEqual([1]);
+});
+
+test("another agent's tab is attributed, so it is never reported as unattributed", () => {
+  const { ownedTabs, owners } = fixture();
+  const reported = unattributedFor(ownedTabs, owners, "agent-A");
+  expect(reported).not.toContain(2);   // B's
+  expect(reported).not.toContain(1);   // A's own
+});
+
+test("the legacy path reports nothing: it closes every owned tab already", () => {
+  const { ownedTabs, owners } = fixture();
+  expect(unattributedFor(ownedTabs, owners, undefined)).toEqual([]);
+  expect(unattributedFor(ownedTabs, owners, "")).toEqual([]);
+});
+
 test("wiring: claim records an owner, release asks tabsForRelease and forgets the tab", () => {
   expect(caseBlock("claim")).toContain("recordOwner(");
   expect(caseBlock("release")).toContain("tabsForRelease(");
   // pagehands P2: the removal goes through forgetTab, which drops the union entry AND the
   // owner in one call. A bare `dropOwner(` alone would leave the union holding the tab.
   expect(caseBlock("release")).toContain("forgetTab(");
+  // And the reply carries the tabs it could not attribute, or a caller after a reload believes
+  // it cleaned up while its tabs stay open.
+  expect(caseBlock("release")).toContain("unattributedFor(");
+  expect(caseBlock("release")).toContain("unattributed");
   // close_tab must forget the owner too, or a reused tab id inherits it.
   expect(caseBlock("close_tab")).toContain("forgetTab(");
 });

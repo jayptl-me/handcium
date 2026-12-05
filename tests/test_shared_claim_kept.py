@@ -116,8 +116,26 @@ check("a window that is already gone drops it too",
       f"found {body.count('ownedWindows.delete(windowId);')}")
 
 # 6. the wire: the caller can see why the window stayed
+# The row used to be the literal `return { closed, ...lease };`. Adding the `unattributed` report
+# (4 Dec) made that literal false, so the row now names the property it was always about: the
+# reply carries the lease fields by spread, whatever else it returns. Its control deletes the
+# spread from the same line and the row must go false - otherwise the row would pass on a reply
+# that drops `sharedWith` and the caller could not see why the window stayed.
+def reply_carries_lease(text: str) -> bool:
+    for line in text.splitlines():
+        if line.strip().startswith("return { closed,") and "lease" in line:
+            return "...lease }" in line
+    return False
+
+
 check("background.js returns the lease unchanged, so sharedWith reaches the caller",
-      "return { closed, ...lease };" in background, "")
+      reply_carries_lease(background), "")
+lease_return = next(line for line in background.splitlines()
+                    if line.strip().startswith("return { closed,") and "lease" in line)
+check("that row is not satisfied by the same reply with the lease spread deleted (control)",
+      not reply_carries_lease(background.replace(lease_return,
+                                                 lease_return.replace(", ...lease }", " }", 1), 1)),
+      "the row would pass on a reply that does not carry the lease")
 
 # 7. and the rule is not defeated by the legacy path: with no agent named, no sharing is claimed
 check("with no agent named the refusal never claims a share",
