@@ -1389,6 +1389,7 @@ def dia_release(include_recovered: bool = False) -> dict[str, Any]:
     `recovered` id. It is opt-in and explicit: the default release never closes such a tab, and
     no setting of this flag reaches another live agent's tab. Only pass it when those leftovers
     in the shared window are the ones you mean to clear.
+
     The window is named too, and only one this session borrowed. Leaving it unnamed was the
     4 Dec measurement: `dia_claim` borrowed a window and nothing ever gave it back, so after the
     first session the shared window sat claimed with Dia's parked start page in it, skipped by
