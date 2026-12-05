@@ -6,7 +6,7 @@
 // "which build is running" on 3 Dec 2026 and a live sweep contradicted the
 // code on disk. The `status` reply's `browser` field is the second,
 // shape-level way to tell them apart; this string is the first.
-const BUILD = '2026-12-05-worker-lifecycle';
+const BUILD = '2026-12-05-adopt-unattributed';
 
 // Dia Live Bridge — command channel.
 // The extension long-polls the local bridge for commands and executes them against a
@@ -32,7 +32,7 @@ import { domActRefusal, domActBatchRefusal, isActablePage, SEND_LABEL, SEND_ICON
 import { collectBudgetMs, commandLimitMs, frozenTabRefusal, runWithLimit, scrollSteps, scrollWaitMs } from './run-limits.js';
 import { isEmptyShell, isWebPage, pageKind, isClosableOrphan, sweepableEmpty, tidyDecision } from './page-kind.js';
 import { loadClaimedWindows, planWindowReuse, releaseWindow } from './window-lease.js';
-import { forgetTab, recordOwner, tabsForRelease, unattributedFor } from './owners.js';
+import { adoptUnattributed, forgetTab, recordOwner, tabsForRelease, unattributedFor } from './owners.js';
 import { resolveCommandTab } from './command-tab.js';
 
 const BRIDGE = 'http://127.0.0.1:9777';
@@ -103,6 +103,16 @@ const ownedReady = chrome.storage.local.get(['ownedTabs', 'ownedWindows'])
     // be dropped too, or one of Jay's tabs can later wear it and count as ours.
     const live = new Set((await chrome.tabs.query({})).map((t) => t.id));
     for (const id of [...ownedTabs]) if (!live.has(id)) forgetTab(ownedTabs, owners, id);
+    // Worker start adopts the tabs whose owner died with the previous worker (5 Dec 2026, Jay's
+    // pick "Adopt at startup"). `owners` is deliberately not persisted, so after any restart
+    // every tab a live process claimed before it is ours and owned by nobody: `release` by that
+    // agent closes nothing and - before the report - said nothing, and the tabs piled up in the
+    // shared window. Re-owning them under `recovered` is bookkeeping only: nothing is closed
+    // here, the union is not touched, a tab with a live owner is attributed and left alone, and
+    // only ids already in `ownedTabs` (tabs this extension opened) can be claimed. One pass per
+    // worker start - this restore chain runs once at module load, never on a command. The legacy
+    // release closes a recovered tab; an agent's release reports it and closes none.
+    adoptUnattributed(ownedTabs, owners);
     saveOwned();   // a window or tab that closed while we were asleep is dropped from the list
   })
   .catch(() => {});

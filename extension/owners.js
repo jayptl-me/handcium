@@ -14,7 +14,10 @@
 //     bun test tests/owners.test.ts
 //
 // The map is deliberately NOT persisted. An agent id dies with its process, and a stale
-// owner stored across a reload would let a new process release a tab it never opened.
+// owner stored across a reload would let a new process release a tab it never opened. The
+// reload's leftovers are re-owned at worker start instead, under the reserved `RECOVERED_OWNER`
+// (`adoptUnattributed` below) - a claim that lets a person or the legacy release close them
+// while no live agent's release ever closes a tab it did not claim.
 
 /**
  * The agent that claimed this tab now owns it. The last claim wins: a tab id is reused by the
@@ -51,7 +54,21 @@ export function dropOwner(owners, tabId) {
 }
 
 /**
- * The tabs that are ours but carry no owner, so a release by name cannot close them (4 Dec 2026).
+ * The reserved owner a worker start gives the tabs it has to re-own (5 Dec 2026, Jay's pick
+ * "Adopt at startup").
+ *
+ * `owners` is deliberately not persisted, so a worker restart empties it while the union is
+ * restored from storage: every tab a live process claimed before the restart is ours and owned
+ * by nobody. Re-owning those under this id is what lets them be released later - a person or the
+ * legacy (agentless) release closes them, and a release by any live agent reports them instead
+ * of closing them. No real agent should ever claim with this id: a caller that does is choosing
+ * to sweep the leftovers by name, and only tabs this extension opened can be in that list.
+ */
+export const RECOVERED_OWNER = 'recovered';
+
+/**
+ * The owned tabs a release by this agent cannot attribute and must not close: no owner at all,
+ * or the reserved `recovered` id left by a worker-start adoption.
  *
  * Measured: `owners` is deliberately not persisted, so an extension reload empties it while the
  * union is restored from storage. Every tab a live `mcp_server.py` process claimed before that
@@ -61,11 +78,34 @@ export function dropOwner(owners, tabId) {
  *
  * This is a *report*, never a close: the caller learns which ids it must close by name, and the
  * refusal property is untouched. A tab owned by a different agent is attributed, not unattributed,
- * and is never listed here.
+ * and is never listed here. A `recovered` tab is listed because its owner died with the previous
+ * worker: no live agent may close it (5 Dec 2026), and staying silent about it would bring the
+ * measured leak straight back.
  */
 export function unattributedFor(ownedTabs, owners, agent) {
   if (!(typeof agent === 'string' && agent)) return [];
-  return [...ownedTabs].filter((id) => !owners.has(id));
+  return [...ownedTabs].filter((id) => !owners.has(id) || owners.get(id) === RECOVERED_OWNER);
+}
+
+/**
+ * A worker start re-owns the tabs it finds owned but unattributed (5 Dec 2026, Jay's pick
+ * "Adopt at startup"). Returns the ids it adopted, which is the receipt a caller may log.
+ *
+ * A bookkeeping claim only: nothing is closed, and the union is not touched - adoption reads it
+ * and writes only the owner map. Only ids already in `ownedTabs` (tabs this extension opened)
+ * can be claimed; a tab Jay opened is never in that set, so it can never be touched here. A tab
+ * with a live owner is attributed and left alone, so a worker coming back while another agent is
+ * mid-turn adopts the leftovers and nothing of the live agent's. Idempotent: running it twice
+ * adopts nothing the second time, so one worker start is one adoption however often it is called.
+ */
+export function adoptUnattributed(ownedTabs, owners) {
+  const adopted = [];
+  for (const id of ownedTabs) {
+    if (owners.has(id)) continue;
+    recordOwner(owners, id, RECOVERED_OWNER);
+    adopted.push(id);
+  }
+  return adopted;
 }
 
 /**

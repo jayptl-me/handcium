@@ -20,7 +20,7 @@
 import { expect, test } from "bun:test";
 import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
-import { dropOwner, forgetTab, recordOwner, tabsForRelease, unattributedFor } from "../extension/owners.js";
+import { adoptUnattributed, dropOwner, forgetTab, RECOVERED_OWNER, recordOwner, tabsForRelease, unattributedFor } from "../extension/owners.js";
 
 const HERE = import.meta.dir;
 const BACKGROUND = readFileSync(join(HERE, "..", "extension", "background.js"), "utf8");
@@ -207,4 +207,88 @@ test("wiring: ensure_window records the tab it makes, and invents no window owne
   expect(block).toContain("recordOwner(");
   // P1 records tabs only; window ownership is `ownedWindows` + releaseWindow, untouched.
   expect(block).not.toContain("windowOwners");
+});
+
+// Worker-start adoption (5 Dec 2026, Jay's pick "Adopt at startup"). A restart wipes `owners`
+// while the union is restored from storage, so every tab a live process claimed before it is
+// ours and owned by nobody: `release` by that agent closes nothing and reports nothing, and the
+// tabs pile up in the shared window (the leak `release-report.md` made visible but did not fix).
+// Adoption re-owns them under the reserved `recovered` id — a bookkeeping claim only.
+
+test("worker start adopts owned-but-unattributed tabs under `recovered`", () => {
+  const { ownedTabs, owners } = fixture();
+  expect(RECOVERED_OWNER).toBe("recovered");
+  const adopted = adoptUnattributed(ownedTabs, owners);
+  // 3 is the tab with no owner; 1 and 2 belong to live agents.
+  expect(adopted).toEqual([3]);
+  expect(owners.get(3)).toBe("recovered");
+  // The union is untouched: adoption is a claim, never a close.
+  expect([...ownedTabs].sort()).toEqual([1, 2, 3]);
+});
+
+test("a tab with a live owner is never re-owned by adoption", () => {
+  const { ownedTabs, owners } = fixture();
+  const adopted = adoptUnattributed(ownedTabs, owners);
+  expect(adopted).not.toContain(1);
+  expect(adopted).not.toContain(2);
+  expect(owners.get(1)).toBe("agent-A");
+  expect(owners.get(2)).toBe("agent-B");
+});
+
+test("a tab not in ownedTabs is never adopted, and adoption adds nothing to the union", () => {
+  // Only tabs the extension opened are ever claimed, and adoption cannot open one: it iterates
+  // the union and never writes to it.
+  const ownedTabs = new Set<number>([9]);
+  const owners = new Map<number, string>();
+  const adopted = adoptUnattributed(ownedTabs, owners);
+  expect(adopted).toEqual([9]);
+  expect(owners.has(8)).toBe(false);
+  expect([...ownedTabs]).toEqual([9]);
+  expect(adoptUnattributed(new Set<number>(), owners)).toEqual([]);
+});
+
+test("adoption is one pass: a second adoption over the same map adopts nothing", () => {
+  const { ownedTabs, owners } = fixture();
+  expect(adoptUnattributed(ownedTabs, owners)).toEqual([3]);
+  expect(adoptUnattributed(ownedTabs, owners)).toEqual([]);
+  expect(owners.get(3)).toBe("recovered");
+});
+
+test("a release by a live agent closes no recovered tab, and still reports it", () => {
+  const { ownedTabs, owners } = fixture();
+  adoptUnattributed(ownedTabs, owners);
+  // The refusal property is untouched: another agent's tab - and now a recovered one - is not
+  // this caller's to close.
+  expect(tabsForRelease(ownedTabs, owners, "agent-A")).toEqual([1]);
+  // But the caller still hears about it: silence after a reload was the measured defect
+  // (release-report.md, `A=[] B=[]`, two tabs left open).
+  expect(unattributedFor(ownedTabs, owners, "agent-A")).toContain(3);
+  expect(unattributedFor(ownedTabs, owners, "agent-A")).not.toContain(2);
+  // The legacy path closes every owned tab, recovered ones included: that is the release a
+  // recovered tab waits for.
+  expect(tabsForRelease(ownedTabs, owners, undefined)).toContain(3);
+});
+
+// The restore chain that runs once when the worker loads (`const ownedReady ...`), between its
+// two anchors. That block is the one place adoption may live: it is per-worker-start, not per
+// command.
+function restoreBlock(): string {
+  const start = BACKGROUND.indexOf("const ownedReady");
+  expect(start).toBeGreaterThan(-1);
+  const end = BACKGROUND.indexOf("function saveOwned", start);
+  expect(end).toBeGreaterThan(start);
+  return BACKGROUND.slice(start, end);
+}
+
+test("wiring: the worker-start restore adopts, no command path adopts, and the BUILD moved", () => {
+  expect(restoreBlock()).toContain("adoptUnattributed(");
+  // Exactly one call in background.js: the import line carries no call, so a second match would
+  // be an adoption on a command path - every poll, instead of once per worker start.
+  expect((BACKGROUND.match(/adoptUnattributed\(/g) || []).length).toBe(1);
+  for (const name of ["claim", "release", "create_tab", "attach", "close_tab"]) {
+    expect(caseBlock(name)).not.toContain("adoptUnattributed(");
+  }
+  // The behaviour change carries its own BUILD stamp (background.js:1-9): the old stamp must not
+  // survive it, or a live test cannot tell which build answered.
+  expect(BACKGROUND).not.toContain("2026-12-05-worker-lifecycle");
 });
