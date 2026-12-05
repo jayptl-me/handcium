@@ -117,7 +117,9 @@ export function adoptUnattributed(ownedTabs, owners) {
   const adopted = [];
   for (const id of ownedTabs) {
     if (owners.has(id)) continue;
-    recordOwner(owners, id, RECOVERED_OWNER);
+    // Written directly, not through `recordOwner`: that function refuses the reserved id, which
+    // is the point (finding 7) - adoption is the one path allowed to set it.
+    owners.set(id, RECOVERED_OWNER);
     adopted.push(id);
   }
   return adopted;

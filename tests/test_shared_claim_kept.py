@@ -13,6 +13,8 @@ What is checked:
   * the claim is not dropped before the decision - the old `ownedWindows.delete(windowId)` sat
     above `let win`, so every refusal leaked the window;
   * the refusal path keeps the claim when `sharedWith` is non-empty, and gives it up otherwise;
+  * a tab a worker-start adoption re-owned (`recovered`) is not a live sharer, so a window
+    holding only one is given up - never kept and hidden from both sweeps (5 Dec 2026);
   * the close path still drops it, and so does a window that is already gone;
   * `background.js` surfaces `sharedWith`, so a caller can see why the window stayed.
 
@@ -90,8 +92,13 @@ refusal = body[refusal_start:]
 check("the refusal block was found, and the slice includes its delete",
       "if (!sharedWith.length) ownedWindows.delete(windowId);" in refusal,
       "the slice is %d chars and does not carry the conditional delete" % len(refusal))
-check("a refusal computes which kept tabs belong to another agent",
-      "owners.has(id) && owners.get(id) !== agent" in refusal, refusal.strip()[:160])
+check("a refusal computes which kept tabs belong to another live agent",
+      re.search(r"owners\.has\(id\)\s*&&\s*owners\.get\(id\) !== agent\s*&&\s*"
+                r"owners\.get\(id\) !== RECOVERED_OWNER", refusal) is not None,
+      refusal.strip()[:200])
+check("and a recovered (worker-start adopted) tab does not count as a live sharer",
+      "owners.get(id) !== RECOVERED_OWNER" in refusal,
+      "without this the claim is kept and both sweeps skip the window (5 Dec 2026, review round 2)")
 check("and keeps the claim when there are any",
       re.search(r"if \(!sharedWith\.length\) ownedWindows\.delete\(windowId\)", refusal) is not None,
       "an unconditional delete in the refusal path leaks the shared window")
