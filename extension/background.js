@@ -6,7 +6,7 @@
 // "which build is running" on 3 Dec 2026 and a live sweep contradicted the
 // code on disk. The `status` reply's `browser` field is the second,
 // shape-level way to tell them apart; this string is the first.
-const BUILD = '2026-12-05-adopted-release';
+const BUILD = '2026-12-06-create-tab-agnostic';
 
 // Dia Live Bridge — command channel.
 // The extension long-polls the local bridge for commands and executes them against a
@@ -621,10 +621,13 @@ async function perform(how, target, cmd) {
 
 // ---------- command dispatch ----------
 // Commands that own their own tab handling; everything else that names a tabId
-// is attached first (see run()).
+// is attached first (see run()). `create_tab` belongs here because it *makes* a tab: it names
+// none, and requiring one first is circular (6 Dec 2026 - `new_page` could not open a page for
+// an identified caller). It never touches an existing tab, so the refusal for a tab we did not
+// open is untouched.
 const TAB_AGNOSTIC = new Set([
   'status', 'list_tabs', 'claim', 'release', 'attach', 'detach', 'new_window',
-  'list_windows', 'close_window', 'ensure_window', 'tidy_windows',
+  'list_windows', 'close_window', 'ensure_window', 'tidy_windows', 'create_tab',
   'close_tab', 'activate_tab', 'reload_extension', 'dom_read', 'dom_open_chat',
   'dom_click', 'dom_fill', 'dom_key', 'dom_scroll', 'dom_collect', 'dom_search', 'dom_type',
   'dom_send', 'tab_go',
@@ -998,6 +1001,12 @@ async function run(cmd) {
         url: cmd.url, active: cmd.active === true, windowId,
       });
       ownedTabs.add(tab.id); saveOwned();
+      // The tab is the caller's own (6 Dec 2026): owned, so its release can close it, and its
+      // last named tab, so its next unnamed command is this one - the same rule `claim` follows.
+      // A created tab with no owner is unattributed and no identified release closes it. This is
+      // bookkeeping only: `create_tab` never names or drives an existing tab.
+      recordOwner(owners, tab.id, cmd.agent);
+      if (cmd.agent) lastTabFor.set(cmd.agent, tab.id);
       // Drop the about:blank a fresh window is born with, so it cannot keep the window alive.
       const sibs = await chrome.tabs.query({ windowId }).catch(() => []);
       for (const s of sibs) {

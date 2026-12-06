@@ -21,6 +21,7 @@ import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { resolveCommandTab } from "../extension/command-tab.js";
+import { recordOwner, tabsForRelease, unattributedFor } from "../extension/owners.js";
 
 const HERE = import.meta.dir;
 const BACKGROUND = readFileSync(join(HERE, "..", "extension", "background.js"), "utf8");
@@ -98,6 +99,84 @@ test("a caller with no identity keeps the last-attached path", () => {
   expect(got.tabId).toBe(77);
   expect(got.refusal).toBeNull();
   expect(pick({ legacyLast: null }).tabId).toBeNull();
+});
+
+// ---- the page-create path: an identified caller must be able to open its own tab ----
+//
+// Measured 6 Dec 2026: `probe/probe_mcp_parallel.py` calls `new_page`, and `create_tab` was not
+// tab-agnostic, so `run()` asked the resolver for a tab before the tab existed. An identified
+// caller with no tab was refused with the sentence below; the same command with no identity
+// worked. A command that *makes* a tab cannot need one first.
+
+// The tab-agnostic set read off the source - the exact feed `run()` gives `resolveCommandTab`.
+function tabAgnosticSet(): Set<string> {
+  const m = BACKGROUND.match(/const TAB_AGNOSTIC = new Set\(\[([\s\S]*?)\]\);/);
+  if (!m) throw new Error("background.js has no TAB_AGNOSTIC set");
+  return new Set([...m[1].matchAll(/'([a-z_]+)'/g)].map((x) => x[1]));
+}
+
+// One `case '<name>':` block, up to the next case. Same helper shape as tests/owners.test.ts.
+function caseBlock(name: string): string {
+  const start = BACKGROUND.indexOf("case '" + name + "'");
+  expect(start).toBeGreaterThan(-1);
+  const next = BACKGROUND.indexOf("case '", start + 1);
+  return BACKGROUND.slice(start, next === -1 ? BACKGROUND.length : next);
+}
+
+test("the refusal this fixes, reproduced: an identified caller with no tab cannot open a page", () => {
+  // Before the fix `create_tab` was not tab-agnostic, so this is what `run()` threw. Quoted whole
+  // so a regression reads the same failure the live probe met.
+  const got = pick({ agent: AGENT_A, tabAgnostic: false });
+  expect(got.refusal).toBe(
+    `${AGENT_A.slice(0, 8)} names no tab and has not attached to one here; name a tabId, or ` +
+      "claim a tab first. Another caller's tab is never used for it."
+  );
+});
+
+test("create_tab is tab-agnostic: the caller that makes the tab need not already have one", () => {
+  const set = tabAgnosticSet();
+  expect(set.has("create_tab")).toBe(true);
+  const got = pick({ agent: AGENT_A, tabAgnostic: set.has("create_tab") });
+  expect(got.refusal).toBeNull();
+  expect(got.tabId).toBeNull(); // it names no tab; it is about to make one
+});
+
+test("wiring: create_tab records the creator as owner and as its last named tab", () => {
+  const block = caseBlock("create_tab");
+  // Owned, or the tab is unattributed and no release closes it.
+  expect(block).toContain("recordOwner(owners, tab.id, cmd.agent)");
+  // Its next unnamed command is then this tab, the same rule `claim` follows.
+  expect(block).toContain("lastTabFor.set(cmd.agent, tab.id)");
+});
+
+test("the tab a caller creates belongs to that caller and to no one else", () => {
+  const ownedTabs = new Set<number>([55]);
+  const owners = new Map<number, string>();
+  recordOwner(owners, 55, AGENT_A);
+  // B is the worker's most recent attachment; the tab is still A's.
+  expect(tabsForRelease(ownedTabs, owners, AGENT_A)).toContain(55);
+  expect(tabsForRelease(ownedTabs, owners, AGENT_B)).not.toContain(55);
+  expect(unattributedFor(ownedTabs, owners, AGENT_A)).not.toContain(55);
+});
+
+// The property this change could break: a tab-agnostic command skips `run()`'s auto-attach, and
+// `attach` is where "refuse a tab we did not open" lives. So the set may hold only commands that
+// make their own tab (`claim`, `create_tab`, the window tools), that guard the tab themselves
+// (`attach`, `close_tab`, `tab_go`), or that touch none (`status`, `list_tabs`). A command that
+// acts on an *existing* tab (e.g. `eval`, which reads `attachedTabId`) must stay outside it, or an
+// unnamed command from one caller could drive another caller's tab without the attach refusal.
+test("negative control: the tab-agnostic set is exactly the reviewed list", () => {
+  const safe = new Set([
+    "status", "list_tabs", "claim", "release", "attach", "detach", "new_window",
+    "list_windows", "close_window", "ensure_window", "tidy_windows", "create_tab",
+    "close_tab", "activate_tab", "reload_extension", "dom_read", "dom_open_chat",
+    "dom_click", "dom_fill", "dom_key", "dom_scroll", "dom_collect", "dom_search", "dom_type",
+    "dom_send", "tab_go",
+  ]);
+  const unsafe = [...tabAgnosticSet()].filter((n) => !safe.has(n));
+  expect(unsafe).toEqual([]);
+  // Teeth: widen the set too far (add an existing-tab command) and the same check names it.
+  expect([...new Set([...tabAgnosticSet(), "eval"])].filter((n) => !safe.has(n))).toEqual(["eval"]);
 });
 
 // ---- the wiring, read off the source: background.js cannot be imported here ----
