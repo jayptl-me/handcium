@@ -24,6 +24,21 @@ func fakeBridge(t *testing.T) *httptest.Server {
 			Cmd map[string]any `json:"cmd"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&payload)
+		if payload.Cmd["type"] == "snapshot" {
+			// The real extension returns ref ("e<backendNodeId>") rows with
+			// no backendNodeId field; the parser must read the ref.
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok": true,
+				"result": map[string]any{
+					"count": 2,
+					"elements": []any{
+						map[string]any{"ref": "e22", "role": "link", "name": "Learn more"},
+						map[string]any{"ref": "e5", "role": "button", "name": "Continue"},
+					},
+				},
+			})
+			return
+		}
 		if payload.Cmd["type"] == "list_tabs" {
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"ok": true,
@@ -92,5 +107,27 @@ func TestToolsListAndListPages(t *testing.T) {
 	}
 	if !strings.Contains(tc.Text, "1: Example (https://example.com)") {
 		t.Fatalf("list_pages = %q", tc.Text)
+	}
+
+	snap, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "take_snapshot",
+		Arguments: map[string]any{"pageId": 1},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap.IsError {
+		t.Fatalf("take_snapshot returned tool error: %+v", snap.Content)
+	}
+	stc, ok := snap.Content[0].(*mcp.TextContent)
+	if !ok {
+		t.Fatalf("take_snapshot content is %T, want TextContent", snap.Content[0])
+	}
+	if !strings.Contains(stc.Text, `uid=1_1 link "Learn more"`) ||
+		!strings.Contains(stc.Text, `uid=1_2 button "Continue"`) {
+		t.Fatalf("take_snapshot = %q", stc.Text)
+	}
+	if s.uids["1_1"] != 22 || s.uids["1_2"] != 5 {
+		t.Fatalf("uid registry = %v, want ref backend ids 22 and 5", s.uids)
 	}
 }

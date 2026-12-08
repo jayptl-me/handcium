@@ -62,6 +62,7 @@ type Server struct {
 	uids        map[string]int64           // "page_uid" -> backendNodeId
 	netIDs      map[int64][]string         // pageId -> requestIds in full-list order
 	consoleIDs  map[int64][]map[string]any // pageId -> entries
+	activated   map[int64]bool             // tabIds activated once (unfocused) by this process
 	bridgeTried bool
 	spawnBridge func() // overridable in tests; spawns `handcium bridge serve`
 }
@@ -86,6 +87,7 @@ func New() *Server {
 		uids:        map[string]int64{},
 		netIDs:      map[int64][]string{},
 		consoleIDs:  map[int64][]map[string]any{},
+		activated:   map[int64]bool{},
 	}
 	s.spawnBridge = s.defaultSpawnBridge
 	return s
@@ -451,8 +453,15 @@ func (s *Server) usePage(pageID *int64) (int64, error) {
 		s.attachedTab = &tabID
 	}
 	s.attachedTab = &tabID
-	if _, err := s.cdp("Page.bringToFront", nil, 15); err != nil {
-		return 0, err
+	// Background rule: a tab only needs to be shown once to keep running
+	// unfocused (measured in the extension's parallel-tab probe), so activate
+	// it exactly once, without raising its window, and never again. The old
+	// Page.bringToFront on every call stole Jay's screen and selection.
+	if !s.activated[tabID] {
+		if _, err := s.call(map[string]any{"type": "activate_tab", "tabId": tabID, "focus": false}, 15); err != nil {
+			return 0, err
+		}
+		s.activated[tabID] = true
 	}
 	s.current = &pid
 	return pid, nil
@@ -670,7 +679,14 @@ func (s *Server) snapshotText(pageID int64) (string, error) {
 		el, _ := elAny.(map[string]any)
 		backend, has := numVal(el["backendNodeId"])
 		if !has {
-			continue
+			// The extension's snapshot rows carry ref ("e<backendNodeId>")
+			// and no backendNodeId field; the ref IS the backend id.
+			ref := strAny(el["ref"])
+			n, err := strconv.ParseInt(strings.TrimPrefix(ref, "e"), 10, 64)
+			if err != nil {
+				continue
+			}
+			backend, has = float64(n), true
 		}
 		index++
 		uid := fmt.Sprintf("%d_%d", pageID, index)

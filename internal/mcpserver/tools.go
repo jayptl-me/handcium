@@ -410,6 +410,7 @@ func (s *Server) closePage(pageID int64) (string, error) {
 	}
 	delete(s.tabToPage, tabID)
 	delete(s.pages, pageID)
+	delete(s.activated, tabID)
 	return s.pagesText()
 }
 
