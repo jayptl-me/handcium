@@ -796,7 +796,9 @@ func (s *Server) waitFor(in waitIn) (string, error) {
 		timeoutMs = 30000
 	}
 	needle, _ := json.Marshal(in.Text)
-	expr := fmt.Sprintf("(() => { const t = %s; const body = document.body ? document.body.innerText : ''; "+
+	// textContent, not innerText: innerText needs rendered layout, which a
+	// background tab may not have; textContent reads the same words anywhere.
+	expr := fmt.Sprintf("(() => { const t = %s; const body = document.body ? document.body.textContent : ''; "+
 		"return t.find(s => body.includes(s)) || null; })()", needle)
 	deadline := time.Now().Add(time.Duration(timeoutMs) * time.Millisecond)
 	for time.Now().Before(deadline) {

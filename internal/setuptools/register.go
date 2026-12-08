@@ -117,7 +117,8 @@ func (c Config) withDefaults() Config {
 
 func pickBinary(c Config) string {
 	cand := filepath.Join(c.Root, "handcium")
-	if _, err := os.Stat(cand); err == nil {
+	// The repo root also holds the handcium/ source directory; only a file counts.
+	if info, err := os.Stat(cand); err == nil && !info.IsDir() {
 		return cand
 	}
 	if exe, err := os.Executable(); err == nil {
