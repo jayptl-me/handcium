@@ -18,10 +18,10 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/damnitjoshua/handcium/handcium/hands"
-	"github.com/damnitjoshua/handcium/internal/bridge"
-	"github.com/damnitjoshua/handcium/internal/mcpserver"
-	"github.com/damnitjoshua/handcium/internal/setuptools"
+	"github.com/jayptl-me/handcium/handcium/hands"
+	"github.com/jayptl-me/handcium/internal/bridge"
+	"github.com/jayptl-me/handcium/internal/mcpserver"
+	"github.com/jayptl-me/handcium/internal/setuptools"
 )
 
 var subcommands = map[string]bool{

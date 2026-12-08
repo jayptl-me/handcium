@@ -23,9 +23,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/damnitjoshua/handcium/handcium/loop"
-	"github.com/damnitjoshua/handcium/handcium/sites"
-	"github.com/damnitjoshua/handcium/handcium/turn"
+	"github.com/jayptl-me/handcium/handcium/loop"
+	"github.com/jayptl-me/handcium/handcium/sites"
+	"github.com/jayptl-me/handcium/handcium/turn"
 )
 
 // Session is one T3 thread's in-process state.

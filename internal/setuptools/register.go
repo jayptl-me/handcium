@@ -17,7 +17,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/damnitjoshua/handcium/internal/bridgecommand"
+	"github.com/jayptl-me/handcium/internal/bridgecommand"
 )
 
 // Config controls every setuptool. Zero fields take local defaults:

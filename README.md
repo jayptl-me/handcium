@@ -123,4 +123,4 @@ probe chats afterwards.
 
 ## Licence
 
-MIT. Author: Joshua Chew Jay Han. Repo: https://github.com/damnitjoshua/handcium
+MIT. Author: Joshua Chew Jay Han. Repo: https://github.com/jayptl-me/handcium

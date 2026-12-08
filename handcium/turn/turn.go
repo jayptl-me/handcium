@@ -17,7 +17,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/damnitjoshua/handcium/handcium/sites"
+	"github.com/jayptl-me/handcium/handcium/sites"
 )
 
 // Timing knobs, measured on the live page (27 Nov 2026). A site may carry

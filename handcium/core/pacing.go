@@ -7,7 +7,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/damnitjoshua/handcium/handcium/sites"
+	"github.com/jayptl-me/handcium/handcium/sites"
 )
 
 // PacingLogPath (pacing.jsonl, one line per request) and PacingStatePath

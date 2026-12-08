@@ -1,4 +1,4 @@
-module github.com/damnitjoshua/handcium
+module github.com/jayptl-me/handcium
 
 go 1.26
 

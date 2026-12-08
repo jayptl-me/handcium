@@ -11,7 +11,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/damnitjoshua/handcium/handcium/sites"
+	"github.com/jayptl-me/handcium/handcium/sites"
 )
 
 // Lanes: more than one web chat at once, each with its own tab and receipt.

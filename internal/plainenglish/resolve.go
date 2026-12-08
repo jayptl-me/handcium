@@ -12,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/damnitjoshua/handcium/internal/bridgecommand"
+	"github.com/jayptl-me/handcium/internal/bridgecommand"
 )
 
 // ModelAnswer is a model's pick, normalized to ref/role/name.

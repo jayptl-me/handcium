@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/damnitjoshua/handcium/handcium/sites"
+	"github.com/jayptl-me/handcium/handcium/sites"
 )
 
 // fakeTab serves queued sample/record replies by script marker. The test

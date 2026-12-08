@@ -13,7 +13,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/damnitjoshua/handcium/internal/bridgecommand"
+	"github.com/jayptl-me/handcium/internal/bridgecommand"
 )
 
 // Poster sends one JSON payload to a bridge path and returns the decoded

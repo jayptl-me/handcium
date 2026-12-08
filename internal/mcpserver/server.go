@@ -27,8 +27,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/damnitjoshua/handcium/internal/bridgecommand"
-	"github.com/damnitjoshua/handcium/internal/lease"
+	"github.com/jayptl-me/handcium/internal/bridgecommand"
+	"github.com/jayptl-me/handcium/internal/lease"
 )
 
 const serverName = "dia-mcp"
