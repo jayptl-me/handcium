@@ -1,0 +1,464 @@
+package core
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+// Scratch dirs for every file-backed var; restored after each test.
+
+func scratch(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	oldLog, oldState := PacingLogPath, PacingStatePath
+	oldRec := RecoveriesDir
+	oldReq, oldHere := RequestsDir, HereDir
+	oldLanes := LanesStatePath
+	oldGame := GameDir
+	oldOpen := OpenConversationFunc
+	PacingLogPath = filepath.Join(dir, "pacing.jsonl")
+	PacingStatePath = filepath.Join(dir, "pacing.json")
+	RecoveriesDir = filepath.Join(dir, "recoveries")
+	RequestsDir = filepath.Join(dir, "requests")
+	HereDir = dir
+	LanesStatePath = filepath.Join(dir, "state.json")
+	GameDir = filepath.Join(dir, "game")
+	OpenConversationFunc = nil
+	t.Cleanup(func() {
+		PacingLogPath, PacingStatePath = oldLog, oldState
+		RecoveriesDir = oldRec
+		RequestsDir, HereDir = oldReq, oldHere
+		LanesStatePath = oldLanes
+		GameDir = oldGame
+		OpenConversationFunc = oldOpen
+	})
+	if err := os.MkdirAll(RequestsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(GameDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+func TestPacingCountsAndCooldown(t *testing.T) {
+	scratch(t)
+	counts := Record("turn", "")
+	if counts["hour"] != 1 || counts["day"] != 1 {
+		t.Fatalf("counts after one record: %v", counts)
+	}
+	if counts["warn"] != nil {
+		t.Fatalf("warn after one request: %v", counts["warn"])
+	}
+	// A claude record does not inflate the chatgpt pot (and vice versa).
+	// No-site counts include every line, as Python's _recent(None) does.
+	Record("turn", "claude")
+	if got := Counts("chatgpt")["hour"]; got != 1 {
+		t.Fatalf("chatgpt hour = %v want 1", got)
+	}
+	if got := Counts("")["hour"]; got != 2 {
+		t.Fatalf("all-sites hour = %v want 2", got)
+	}
+	if got := Counts("claude")["hour"]; got != 1 {
+		t.Fatalf("claude hour = %v want 1", got)
+	}
+
+	until, hit := NoteLimit("You have reached your usage limit. Try again in 2 hours.", "")
+	if !hit {
+		t.Fatal("limit text must hit")
+	}
+	now := float64(nowFunc().UnixNano()) / 1e9
+	if until-now < 7100 || until-now > 7300 {
+		t.Fatalf("cooldown wait = %v want ~7200", until-now)
+	}
+	if _, hit := NoteLimit("all quiet here", ""); hit {
+		t.Fatal("quiet text must not start a cooldown")
+	}
+	blocked := Blocked("")
+	if !strings.Contains(blocked, "being throttled") || !strings.Contains(blocked, "minute(s)") {
+		t.Fatalf("blocked = %q", blocked)
+	}
+	// The chatgpt cooldown never refuses a claude turn.
+	if got := Blocked("claude"); got != "" {
+		t.Fatalf("claude blocked by chatgpt cooldown: %q", got)
+	}
+	// Site wording comes from the site table.
+	if pats := PatternsFor("mistral"); len(pats) == 0 || pats[0] != `out of (?:messages|credits)` {
+		t.Fatalf("mistral patterns = %v", pats)
+	}
+}
+
+func TestPacingMinutes(t *testing.T) {
+	scratch(t)
+	until, hit := NoteLimit("rate limit — try again in 30 minutes", "")
+	if !hit {
+		t.Fatal("minutes text must hit")
+	}
+	now := float64(nowFunc().UnixNano()) / 1e9
+	if until-now < 1700 || until-now > 1900 {
+		t.Fatalf("wait = %v want ~1800", until-now)
+	}
+}
+
+func TestStuckLifecycle(t *testing.T) {
+	scratch(t)
+	if got := Row("sess1")["status"]; got != "none" {
+		t.Fatalf("fresh row = %v", got)
+	}
+	data := Note("sess1", "reload", true, "")
+	if data["attempts"] != 1 || data["status"] != "recovering" {
+		t.Fatalf("after note: %v", data)
+	}
+	Note("sess1", "cdp reload", false, "froze")
+	data = GiveUp("sess1", "tab gone")
+	if data["status"] != "stuck" || data["attempts"] != 2 {
+		t.Fatalf("give up: %v", data)
+	}
+	text := Text(Row("sess1"))
+	if !strings.HasPrefix(text, "STOPPED") || !strings.Contains(text, "reload") ||
+		!strings.Contains(text, "tab gone") || !strings.Contains(text, "failed") {
+		t.Fatalf("text = %q", text)
+	}
+	// Clear keeps a stuck row as done, with its reason still readable.
+	Clear("sess1")
+	data = Row("sess1")
+	if data["status"] != "done" {
+		t.Fatalf("after clear = %v want done kept", data["status"])
+	}
+	if Text(map[string]any{"status": "none"}) != "No recovery was needed." {
+		t.Fatal("none text wrong")
+	}
+	// A non-stuck row is removed; the session name is sanitised.
+	Note("a/b c", "reload", true, "")
+	Clear("a/b c")
+	if got := Row("a/b c")["status"]; got != "none" {
+		t.Fatalf("cleared row = %v want none (file removed)", got)
+	}
+}
+
+func TestCommands(t *testing.T) {
+	name, rest, ok := Parse("  /Plan  do x ")
+	if !ok || name != "/plan" || rest != "do x" {
+		t.Fatalf("parse = %q %q %v", name, rest, ok)
+	}
+	if _, _, ok := Parse("hello"); ok {
+		t.Fatal("plain text must not parse as a command")
+	}
+	if _, _, ok := Parse("/"); ok {
+		t.Fatal("bare slash must not parse")
+	}
+
+	switched := ""
+	got := HandleSlash("/read", HandleOptions{SwitchMode: func(m string) { switched = m }})
+	if got == nil || switched != "read" || !strings.Contains(got.Reply, "Read only") {
+		t.Fatalf("/read: %+v switched=%q", got, switched)
+	}
+	got = HandleSlash("/read later", HandleOptions{})
+	if got == nil || !strings.Contains(got.Reply, "takes no arguments") {
+		t.Fatalf("/read with args: %+v", got)
+	}
+	got = HandleSlash("/plan write the thing", HandleOptions{})
+	if got == nil || !strings.HasPrefix(got.Prompt, "Produce a plan") ||
+		!strings.HasSuffix(got.Prompt, "write the thing") {
+		t.Fatalf("/plan: %+v", got)
+	}
+	got = HandleSlash("/plan", HandleOptions{})
+	if got == nil || !strings.Contains(got.Reply, "tell me what to plan") {
+		t.Fatalf("/plan empty: %+v", got)
+	}
+	goal := "ship it"
+	got = HandleSlash("/goal", HandleOptions{GoalText: goal})
+	if got == nil || !strings.Contains(got.Reply, "ship it") {
+		t.Fatalf("/goal show: %+v", got)
+	}
+	set := "unset"
+	got = HandleSlash("/goal clear", HandleOptions{GoalText: goal,
+		SetGoal: func(g string) { set = g }})
+	if got == nil || set != "" || !strings.Contains(got.Reply, "goal cleared") {
+		t.Fatalf("/goal clear: %+v set=%q", got, set)
+	}
+	got = HandleSlash("/status", HandleOptions{
+		StatusText: func() string { return "_(mode build)_" }, GoalText: "ship it"})
+	if got == nil || !strings.Contains(got.Reply, "goal: ship it") {
+		t.Fatalf("/status with goal: %+v", got)
+	}
+	got = HandleSlash("/help", HandleOptions{})
+	if got == nil || !strings.Contains(got.Reply, "/plan") || !strings.Contains(got.Reply, "/compact") {
+		t.Fatalf("/help: %+v", got)
+	}
+	got = HandleSlash("/compact", HandleOptions{})
+	if got == nil || got.Action != "compact" {
+		t.Fatalf("/compact: %+v", got)
+	}
+	// Unknown commands pass through to the brain untouched.
+	if got := HandleSlash("/frobnicate x", HandleOptions{}); got != nil {
+		t.Fatalf("unknown command handled locally: %+v", got)
+	}
+	if len(Available()) != 7 {
+		t.Fatalf("available = %d want 7", len(Available()))
+	}
+}
+
+func TestNativeRoutingAndFallback(t *testing.T) {
+	calls := []string{}
+	fake := func(method string, params map[string]any, limit time.Duration) (any, error) {
+		calls = append(calls, method)
+		switch method {
+		case FSRead:
+			return map[string]any{"content": "one\ntwo\nthree\n"}, nil
+		case FSWrite:
+			return map[string]any{"result": map[string]any{}}, nil
+		case TermCreate:
+			return map[string]any{"terminalId": "t1"}, nil
+		case TermWait:
+			return map[string]any{"exitCode": 0}, nil
+		case TermOutput:
+			return map[string]any{"output": "done\n", "truncated": false}, nil
+		case TermRelease:
+			return map[string]any{}, nil
+		}
+		return nil, nil
+	}
+	caps := map[string]any{
+		"fs":       map[string]any{"readTextFile": true, "writeTextFile": true},
+		"terminal": true,
+	}
+	n := NewNative(fake, caps, "s1", "/work", nil)
+	got := n.ReadFile("a.txt", 2, 1)
+	if got == nil || got["content"] != "two" || got["total_lines"] != 3 || got["path"] != "/work/a.txt" {
+		t.Fatalf("read routed: %v", got)
+	}
+	got = n.WriteFile("b.txt", "hello")
+	if got == nil || got["ok"] != true || got["bytes"] != 5 {
+		t.Fatalf("write routed: %v", got)
+	}
+	// Python counts str(content) bytes; Go counts bytes of the string.
+	got = n.RunCommand("make tea", 5)
+	if got == nil || got["ok"] != true || got["stdout"] != "done\n" || got["routed"] != "client terminal" {
+		t.Fatalf("run routed: %v", got)
+	}
+	if n.Routed != 3 || n.FellBack != 0 {
+		t.Fatalf("routed=%d fell=%d", n.Routed, n.FellBack)
+	}
+	if !strings.Contains(n.Summary(), "3 call(s) through the client") {
+		t.Fatalf("summary = %q", n.Summary())
+	}
+	// Unknown tool passes through.
+	if v := n.Call("search", map[string]any{}); v != nil {
+		t.Fatalf("search must not route: %v", v)
+	}
+
+	// A client that cannot serve fs: nil, and no calls made.
+	blind := NewNative(fake, map[string]any{}, "s1", "/work", nil)
+	calls = nil
+	if v := blind.ReadFile("a.txt", 1, 10); v != nil {
+		t.Fatalf("blind read = %v want nil fallback", v)
+	}
+	if len(calls) != 0 {
+		t.Fatalf("blind client was called: %v", calls)
+	}
+	// A client that errors: fell back, counted.
+	broken := NewNative(func(string, map[string]any, time.Duration) (any, error) {
+		return nil, errFake
+	}, caps, "s1", "/work", nil)
+	if v := broken.ReadFile("a.txt", 1, 10); v != nil || broken.FellBack != 1 {
+		t.Fatalf("broken read = %v fell=%d", v, broken.FellBack)
+	}
+}
+
+var errFake = &fakeError{"refused"}
+
+type fakeError struct{ s string }
+
+func (e *fakeError) Error() string { return e.s }
+
+func TestBuildGuard(t *testing.T) {
+	dir := t.TempDir()
+	good := filepath.Join(dir, "background.js")
+	if err := os.WriteFile(good, []byte("const BUILD = '2026-12-09-test';\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := BuildOnDisk(good); got != "2026-12-09-test" {
+		t.Fatalf("on disk = %q", got)
+	}
+	ok, detail := BuildCheck("2026-12-09-test", "", good)
+	if !ok || detail != "2026-12-09-test" {
+		t.Fatalf("match: %v %q", ok, detail)
+	}
+	ok, detail = BuildCheck("2026-12-03-stale", "", good)
+	if ok || !strings.Contains(detail, "reload the extension") {
+		t.Fatalf("stale: %v %q", ok, detail)
+	}
+	ok, detail = BuildCheck("", "", good)
+	if ok || !strings.Contains(detail, "answered no build") {
+		t.Fatalf("empty live: %v %q", ok, detail)
+	}
+	ok, _ = BuildCheck("2026-12-09-test", "2026-12-09-named", good)
+	if ok {
+		t.Fatal("named mismatch must fail")
+	}
+	if got := BuildOnDisk(filepath.Join(dir, "missing.js")); got != "" {
+		t.Fatalf("missing file = %q want empty", got)
+	}
+	ok, detail = BuildCheck("anything", "", filepath.Join(dir, "missing.js"))
+	if ok || !strings.Contains(detail, "nothing can be proved") {
+		t.Fatalf("unreadable: %v %q", ok, detail)
+	}
+}
+
+func TestStatusPieces(t *testing.T) {
+	dir := scratch(t)
+	// ago rendering
+	if Ago(30) != "30s ago" || Ago(300) != "5m ago" || Ago(7200) != "2.0h ago" {
+		t.Fatalf("ago: %q %q %q", Ago(30), Ago(300), Ago(7200))
+	}
+	// answered-by-content mapping
+	ledger := "| 2026-12-01 10:00 | outgoing-a.md | 42 chars | sha256 abc | answers req-1.json |\nnoise\n"
+	if err := os.WriteFile(filepath.Join(RequestsDir, "OUTGOING.md"), []byte(ledger), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rows := AnsweredRequests()
+	if rows["req-1.json"] != "outgoing-a.md" {
+		t.Fatalf("answered = %v", rows)
+	}
+	// verdict branches
+	if got := StatusVerdict(10, 100, 50, "outgoing-a.md", true); !strings.HasPrefix(got, "WORKING — it has written since our reply") {
+		t.Fatalf("working-after-reply = %q", got)
+	}
+	if got := StatusVerdict(5000, 100, 50, "outgoing-a.md", true); !strings.HasPrefix(got, "WAITING ON IT") {
+		t.Fatalf("waiting-on-it = %q", got)
+	}
+	if got := StatusVerdict(5000, 5000, 5000, "", true); !strings.HasPrefix(got, "IDLE") {
+		t.Fatalf("idle = %q", got)
+	}
+	if got := StatusVerdict(10, 100, 5000, "", true); !strings.HasPrefix(got, "WORKING — it has written since its last request") {
+		t.Fatalf("working = %q", got)
+	}
+	if got := StatusVerdict(100, 10, 5000, "", true); !strings.HasPrefix(got, "WAITING ON US") {
+		t.Fatalf("waiting-on-us = %q", got)
+	}
+	// report runs against the scratch dirs without panicking
+	_ = dir
+	report := StatusReport(false)
+	if !strings.Contains(report, "IDLE") && !strings.Contains(report, "WORKING") &&
+		!strings.Contains(report, "WAITING") {
+		t.Fatalf("report = %q", report)
+	}
+}
+
+func TestSayArchivesAndRefuses(t *testing.T) {
+	dir := scratch(t)
+	if err := os.WriteFile(filepath.Join(RequestsDir, "req-1.json"), []byte(`{"what":"help"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	msgPath := filepath.Join(dir, "encounter.md")
+	if err := os.WriteFile(msgPath, []byte("the answer is 7\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var out strings.Builder
+	if code := SayMain([]string{msgPath, "--answers", "req-1.json"}, &out); code != 0 {
+		t.Fatalf("say code=%d out=%q", code, out.String())
+	}
+	if !strings.Contains(out.String(), "ARCHIVED, not delivered") {
+		t.Fatalf("say out = %q", out.String())
+	}
+	dst := filepath.Join(RequestsDir, "outgoing-encounter.md")
+	if _, err := os.Stat(dst); err != nil {
+		t.Fatalf("archive missing: %v", err)
+	}
+	ledger, _ := os.ReadFile(filepath.Join(RequestsDir, "OUTGOING.md"))
+	if !strings.Contains(string(ledger), "answers req-1.json") ||
+		!strings.Contains(string(ledger), "outgoing-encounter.md") {
+		t.Fatalf("ledger = %q", ledger)
+	}
+	// Refusals: no --answers, unknown request, missing file.
+	out.Reset()
+	if code := SayMain([]string{msgPath}, &out); code != 1 || !strings.Contains(out.String(), "REFUSED no --answers") {
+		t.Fatalf("no-answers refusal: code=%d out=%q", code, out.String())
+	}
+	out.Reset()
+	if code := SayMain([]string{msgPath, "--answers", "ghost.json"}, &out); code != 1 {
+		t.Fatalf("ghost refusal: code=%d out=%q", code, out.String())
+	}
+	if got := NewestRequestName(); got != "req-1.json" {
+		t.Fatalf("newest request name = %q", got)
+	}
+}
+
+func TestNotifyScrubAndDryRun(t *testing.T) {
+	secretShape := "1234567890:" + strings.Repeat("A", 35)
+	if got := Scrub("link https://api.telegram.org/bot" + secretShape + "/sendMessage end"); strings.Contains(got, secretShape) {
+		t.Fatalf("scrub leaked: %q", got)
+	}
+	t.Setenv("TELEGRAM_BOT_TOKEN", "111:222")
+	t.Setenv("TELEGRAM_HOME_CHANNEL", "424242")
+	t.Setenv("TELEGRAM_HOME_CHANNEL_THREAD_ID", "")
+	if ready := Ready(); !ready.OK || !ready.HasToken || !ready.HasChat {
+		t.Fatalf("ready = %+v", ready)
+	}
+	res := Send("  done: green  ", SendOptions{DryRun: true})
+	if !res.OK || res.Sent || !res.DryRun || res.WouldSend != "done: green" || res.Chat != "424242" {
+		t.Fatalf("dry run = %+v", res)
+	}
+	if res.Error != "" {
+		t.Fatalf("dry run error = %q", res.Error)
+	}
+	res = Send("   ", SendOptions{DryRun: true})
+	if res.OK || !strings.Contains(res.Error, "nothing to say") {
+		t.Fatalf("empty send = %+v", res)
+	}
+	if got := Link("@somebot"); got != "https://t.me/somebot" {
+		t.Fatalf("link = %q", got)
+	}
+}
+
+type fakeConv struct{ answer string }
+
+func (f *fakeConv) Ask(text string, limitS float64) (map[string]any, error) {
+	return map[string]any{"text": f.answer, "outcome": "record", "source": "page"}, nil
+}
+func (f *fakeConv) Close() error { return nil }
+func (f *fakeConv) TabID() any   { return 42 }
+
+func TestLaneLifecycle(t *testing.T) {
+	scratch(t)
+	OpenConversationFunc = func(siteID, sessionID string) (Conversation, error) {
+		if siteID != "chatgpt" {
+			t.Fatalf("opener site = %q", siteID)
+		}
+		if !strings.HasPrefix(sessionID, "lane_") {
+			t.Fatalf("opener session = %q", sessionID)
+		}
+		return &fakeConv{answer: "the answer is 7\nsecond line"}, nil
+	}
+	if got := Spawn("   ", "", ""); got["ok"] != false {
+		t.Fatalf("empty spawn = %v", got)
+	}
+	started := Spawn("what is seven?", "", "math")
+	if started["ok"] != true {
+		t.Fatalf("spawn = %v", started)
+	}
+	laneID, _ := started["lane"].(string)
+	waited := LaneWait(laneID, 10)
+	if waited["ok"] != true || waited["status"] != "done" {
+		t.Fatalf("wait = %v", waited)
+	}
+	read := LaneRead(laneID)
+	if read["ok"] != true || !strings.Contains(read["answer"].(string), "the answer is 7") {
+		t.Fatalf("read = %v", read)
+	}
+	list := LanesList()
+	if list["running"] != 0 || list["cap"] != MaxLanes {
+		t.Fatalf("list = %v", list)
+	}
+	lanes, _ := list["lanes"].([]map[string]any)
+	if len(lanes) != 1 || lanes[0]["line"] != "the answer is 7" {
+		t.Fatalf("list lanes = %v", list["lanes"])
+	}
+	if got := LaneRead("lane_nope"); got["ok"] != false {
+		t.Fatalf("missing lane read = %v", got)
+	}
+}

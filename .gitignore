@@ -1,11 +1,8 @@
 # macOS
 .DS_Store
 
-# Python
-__pycache__/
-*.py[cod]
-.venv/
-venv/
+# Go build output
+bin/
 
 # bridge runtime output
 *.log
