@@ -13,7 +13,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/damnitjoshua/dia-mcp/internal/bridgecommand"
+	"github.com/damnitjoshua/handcium/internal/bridgecommand"
 )
 
 // Checks is one name per self-test row, in run order: 18, like the tally.

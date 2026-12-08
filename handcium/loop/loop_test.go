@@ -7,8 +7,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/damnitjoshua/dia-mcp/handcium/hands"
-	"github.com/damnitjoshua/dia-mcp/handcium/turn"
+	"github.com/damnitjoshua/handcium/handcium/hands"
+	"github.com/damnitjoshua/handcium/handcium/turn"
 )
 
 type fakeConv struct {

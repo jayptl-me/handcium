@@ -1,4 +1,4 @@
-module github.com/damnitjoshua/dia-mcp
+module github.com/damnitjoshua/handcium
 
 go 1.26
 

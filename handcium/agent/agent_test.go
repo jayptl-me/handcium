@@ -9,9 +9,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/damnitjoshua/dia-mcp/handcium/loop"
-	"github.com/damnitjoshua/dia-mcp/handcium/sites"
-	"github.com/damnitjoshua/dia-mcp/handcium/turn"
+	"github.com/damnitjoshua/handcium/handcium/loop"
+	"github.com/damnitjoshua/handcium/handcium/sites"
+	"github.com/damnitjoshua/handcium/handcium/turn"
 )
 
 // fakeTab is the stubbed turn: sample/record answers by marker, no page.

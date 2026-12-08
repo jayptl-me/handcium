@@ -13,7 +13,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/damnitjoshua/dia-mcp/internal/bridgecommand"
+	"github.com/damnitjoshua/handcium/internal/bridgecommand"
 )
 
 // Poster sends one JSON payload to a bridge path and returns the decoded

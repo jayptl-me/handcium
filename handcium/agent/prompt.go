@@ -11,9 +11,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/damnitjoshua/dia-mcp/handcium/hands"
-	"github.com/damnitjoshua/dia-mcp/handcium/loop"
-	"github.com/damnitjoshua/dia-mcp/handcium/turn"
+	"github.com/damnitjoshua/handcium/handcium/hands"
+	"github.com/damnitjoshua/handcium/handcium/loop"
+	"github.com/damnitjoshua/handcium/handcium/turn"
 )
 
 // T3 wraps every user message in <user_request>…</user_request> carrying

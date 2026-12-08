@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/damnitjoshua/dia-mcp/handcium/tabdriver"
+	"github.com/damnitjoshua/handcium/handcium/tabdriver"
 )
 
 // Read scripts: one expression per read of what the page's own picker shows.

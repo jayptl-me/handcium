@@ -34,7 +34,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/damnitjoshua/dia-mcp/internal/bridgecommand"
+	"github.com/damnitjoshua/handcium/internal/bridgecommand"
 )
 
 const (

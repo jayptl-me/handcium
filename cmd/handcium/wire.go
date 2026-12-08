@@ -12,13 +12,13 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/damnitjoshua/dia-mcp/handcium/agent"
-	"github.com/damnitjoshua/dia-mcp/handcium/core"
-	"github.com/damnitjoshua/dia-mcp/handcium/loop"
-	"github.com/damnitjoshua/dia-mcp/handcium/mcpclient"
-	"github.com/damnitjoshua/dia-mcp/handcium/models"
-	"github.com/damnitjoshua/dia-mcp/handcium/tabdriver"
-	"github.com/damnitjoshua/dia-mcp/handcium/turn"
+	"github.com/damnitjoshua/handcium/handcium/agent"
+	"github.com/damnitjoshua/handcium/handcium/core"
+	"github.com/damnitjoshua/handcium/handcium/loop"
+	"github.com/damnitjoshua/handcium/handcium/mcpclient"
+	"github.com/damnitjoshua/handcium/handcium/models"
+	"github.com/damnitjoshua/handcium/handcium/tabdriver"
+	"github.com/damnitjoshua/handcium/handcium/turn"
 )
 
 func init() {

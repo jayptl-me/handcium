@@ -17,7 +17,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/damnitjoshua/dia-mcp/internal/bridgecommand"
+	"github.com/damnitjoshua/handcium/internal/bridgecommand"
 )
 
 // NewAgentID mints a short opaque name for one process: 12 hex characters.
