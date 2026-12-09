@@ -460,9 +460,8 @@ func slugify(name string) string {
 
 // mergeCatalog serves a site's cache over its built-in list: the page's
 // order first, the catalog's curated name and line for any row it already
-// knows, then every built-in row the menu did not show. The list is a
-// union on purpose: a fresh page, a plan gate or a half-open submenu can
-// hide a row, and hiding it here would remove a model Jay may still pick.
+// knows, and — on a partial read — every built-in row the menu did not
+// show. A complete read is the page's own list.
 func mergeCatalog(site string, static []Entry, c SiteCache) []Entry {
 	known := make(map[string]Entry, len(static))
 	for _, e := range static {
@@ -481,10 +480,12 @@ func mergeCatalog(site string, static []Entry, c SiteCache) []Entry {
 		}
 		out = append(out, Entry{Value: ce.Value, Name: ce.Name, Description: ce.Description})
 	}
-	for _, st := range static {
-		if !seen[st.Value] {
-			seen[st.Value] = true
-			out = append(out, st)
+	if !c.Complete {
+		for _, st := range static {
+			if !seen[st.Value] {
+				seen[st.Value] = true
+				out = append(out, st)
+			}
 		}
 	}
 	if def := DefaultModelFor(site); !seen[def] {
