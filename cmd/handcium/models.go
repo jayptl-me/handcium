@@ -60,6 +60,11 @@ func runModels(args []string) int {
 			results = append(results, refreshResult{Site: site, Error: err.Error()})
 			continue
 		}
+		// Show the tab before reading: a tab that Dia parks in the
+		// background does not render its picker (the same wake the turn
+		// flow does after Open). Closing it right after keeps Jay's
+		// browser as it was, apart from the second it takes to read.
+		_, _ = tabdriver.Call("activate_tab", map[string]any{"tabId": tab.ID})
 		entries, complete, err := models.RefreshSite(tab, site)
 		tab.Release()
 		tab.Close()

@@ -322,6 +322,37 @@ func TestRefreshSiteGivesUpOnASilentPage(t *testing.T) {
 	}
 }
 
+func TestMenuRowsDropActionRowsWhenRadioRowsExist(t *testing.T) {
+	tab := &menuTab{
+		first: `{"ok":true,"items":[
+			{"text":"Hydrogen","role":"menuitemradio","lines":["Hydrogen","Everyday help"]},
+			{"text":"Upload files","role":"menuitem","lines":["Upload files"]},
+			{"text":"Add from Drive","role":"menuitem","lines":["Add from Drive"]}]}`,
+	}
+	rows, dropped, err := menuRows(tab, "gemini")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 || rows[0] != "Hydrogen\nEveryday help" {
+		t.Fatalf("rows = %q", rows)
+	}
+	if len(dropped) != 2 {
+		t.Fatalf("dropped = %q", dropped)
+	}
+}
+
+func TestMenuRowsKeepPlainRowsWhenNoRadio(t *testing.T) {
+	tab := &menuTab{first: `{"ok":true,"items":[
+		{"text":"Think","lines":["Think","Complex tasks"]}]}`}
+	rows, dropped, err := menuRows(tab, "mistral")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 || len(dropped) != 0 {
+		t.Fatalf("rows=%q dropped=%q", rows, dropped)
+	}
+}
+
 func TestRefreshSiteRefusesNoPicker(t *testing.T) {
 	SwitchSleep = func(time.Duration) {}
 	tab := &menuTab{first: `{"ok":true,"items":[]}`}

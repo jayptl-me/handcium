@@ -41,8 +41,9 @@ const (
 })()`
 
 	// The open picker's entries and where they are. Read only. `lines` keeps
-	// the row's own line breaks: the first line is the model name, the rest
-	// is the page's description (refresh parses them separately).
+	// the row's own line breaks (the first line is the model name, the rest
+	// is the page's description), and `role` tells a model's radio row from
+	// an action row ("Upload files") that happens to share the popup.
 	Menu = `(() => {
   const norm = t => (t || '').replace(/\s+/g, ' ').trim();
   const items = [...document.querySelectorAll(
@@ -51,7 +52,7 @@ const (
     .map(e => {
       const raw = (e.innerText || e.textContent || '').trim();
       const r = e.getBoundingClientRect();
-      return {text: norm(raw),
+      return {text: norm(raw), role: e.getAttribute('role') || '',
               lines: raw.split('\n').map(s => s.trim()).filter(Boolean),
               x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2)};
     });

@@ -170,8 +170,7 @@ func RefreshSite(tab Tab, site string) (entries []Entry, complete bool, err erro
 	if err := click(tab, x, y); err != nil {
 		return nil, false, err
 	}
-	SwitchSleep(600 * time.Millisecond)
-	rows, err := menuRows(tab, site)
+	rows, dropped, err := awaitMenu(tab, site)
 	if err != nil {
 		dismiss(tab)
 		return nil, false, err
@@ -181,7 +180,7 @@ func RefreshSite(tab Tab, site string) (entries []Entry, complete bool, err erro
 		opened := false
 		if _, err := jsString(tab, SubmenuExpand); err == nil {
 			SwitchSleep(700 * time.Millisecond)
-			if more, err2 := menuRows(tab, site); err2 == nil && len(more) > 0 {
+			if more, _, err2 := awaitMenu(tab, site); err2 == nil && len(more) > 0 {
 				rows = append(rows, more...)
 				opened = true
 			}
@@ -191,9 +190,45 @@ func RefreshSite(tab Tab, site string) (entries []Entry, complete bool, err erro
 	dismiss(tab)
 	entries = ParseMenu(site, rows)
 	if len(entries) == 0 {
-		return nil, complete, fmt.Errorf("the page's menu showed no models")
+		seen := append(append([]string{}, rows...), dropped...)
+		why := "the page's menu showed no models"
+		if len(seen) > 0 {
+			why += "; it showed only: " + previewRows(seen, 4)
+		}
+		return nil, complete, fmt.Errorf("%s", why)
 	}
 	return entries, complete, nil
+}
+
+// MenuWait is how long a clicked picker may take to render its rows.
+var MenuWait = 12 * time.Second
+
+// awaitMenu polls the open popup until it shows rows. The page animates its
+// menu open, so a fixed sleep either races it or wastes time.
+func awaitMenu(tab Tab, site string) (rows, dropped []string, err error) {
+	deadline := time.Now().Add(MenuWait)
+	for {
+		rows, dropped, err = menuRows(tab, site)
+		if err != nil {
+			return nil, nil, err
+		}
+		if len(rows) > 0 || time.Now().After(deadline) {
+			return rows, dropped, nil
+		}
+		SwitchSleep(400 * time.Millisecond)
+	}
+}
+
+// previewRows joins a few row texts for an error line.
+func previewRows(rows []string, n int) string {
+	if len(rows) > n {
+		rows = rows[:n]
+	}
+	out := make([]string, len(rows))
+	for i, r := range rows {
+		out[i] = strings.SplitN(strings.TrimSpace(r), "\n", 2)[0]
+	}
+	return strings.Join(out, ", ")
 }
 
 // PickerWait is how long a freshly claimed tab may take to show its model
@@ -222,35 +257,51 @@ func awaitPicker(tab Tab, site string) (map[string]any, error) {
 }
 
 // menuRows reads the open menu and returns one string per row, its lines
-// joined by newlines.
-func menuRows(tab Tab, site string) ([]string, error) {
+// joined by newlines. When the popup carries radio rows (the model rows on
+// every site today), plain action rows that share it ("Upload files") are
+// dropped into `dropped`; a menu that offers no radio row at all keeps its
+// rows, so a site whose model rows are plain menuitems still reads.
+func menuRows(tab Tab, site string) (rows, dropped []string, err error) {
 	script := Menus[site]
 	if script == "" {
 		script = Menu
 	}
 	raw, err := jsString(tab, script)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	var doc struct {
 		Items []struct {
 			Text  string   `json:"text"`
+			Role  string   `json:"role"`
 			Lines []string `json:"lines"`
 		} `json:"items"`
 	}
 	if err := json.Unmarshal([]byte(rawOrEmpty(raw)), &doc); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	out := make([]string, 0, len(doc.Items))
+	hasRadio := false
 	for _, it := range doc.Items {
-		switch {
-		case len(it.Lines) > 0:
-			out = append(out, strings.Join(it.Lines, "\n"))
-		case it.Text != "":
-			out = append(out, it.Text)
+		if it.Role == "menuitemradio" || it.Role == "option" {
+			hasRadio = true
+			break
 		}
 	}
-	return out, nil
+	for _, it := range doc.Items {
+		text := it.Text
+		if len(it.Lines) > 0 {
+			text = strings.Join(it.Lines, "\n")
+		}
+		if text == "" {
+			continue
+		}
+		if hasRadio && it.Role != "menuitemradio" && it.Role != "option" {
+			dropped = append(dropped, text)
+			continue
+		}
+		rows = append(rows, text)
+	}
+	return rows, dropped, nil
 }
 
 // ParseMenu turns page rows into catalog entries: known rows keep the
