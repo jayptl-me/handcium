@@ -82,12 +82,25 @@ var Catalogs = map[string][]Entry{
 	"gemini":  GeminiCatalog,
 }
 
-// Catalog returns a site's catalog, falling back to chatgpt's.
-func Catalog(site string) []Entry {
+// staticCatalog returns a site's built-in catalog, falling back to
+// chatgpt's.
+func staticCatalog(site string) []Entry {
 	if c, ok := Catalogs[site]; ok {
 		return c
 	}
 	return ChatGPTCatalog
+}
+
+// Catalog returns a site's catalog with the dated refresh cache served
+// over it (Jay's pick, 9 Dec 2026: "Refresh + cache"). A missing,
+// unreadable or empty cache leaves the built-in list exactly as it was.
+func Catalog(site string) []Entry {
+	static := staticCatalog(site)
+	c, ok := servedCache().Sites[site]
+	if !ok || len(c.Entries) == 0 {
+		return static
+	}
+	return mergeCatalog(site, static, c)
 }
 
 var defaults = map[string]string{

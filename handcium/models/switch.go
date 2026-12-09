@@ -40,18 +40,36 @@ const (
   });
 })()`
 
-	// The open picker's entries and where they are. Read only.
+	// The open picker's entries and where they are. Read only. `lines` keeps
+	// the row's own line breaks: the first line is the model name, the rest
+	// is the page's description (refresh parses them separately).
 	Menu = `(() => {
   const norm = t => (t || '').replace(/\s+/g, ' ').trim();
   const items = [...document.querySelectorAll(
     '[role="menuitemradio"], [role="menuitem"], [role="option"]')]
     .filter(e => e.getBoundingClientRect().width > 0)
     .map(e => {
+      const raw = (e.innerText || e.textContent || '').trim();
       const r = e.getBoundingClientRect();
-      return {text: norm(e.innerText || e.textContent),
+      return {text: norm(raw),
+              lines: raw.split('\n').map(s => s.trim()).filter(Boolean),
               x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2)};
     });
   return JSON.stringify({ok: items.length > 0, items: items});
+})()`
+
+	// A row that opens a second menu ("More models" on Claude, "Older
+	// models" on ChatGPT). Focus + ArrowRight opens it; see ClaudeExpand.
+	SubmenuExpand = `(() => {
+  const e = [...document.querySelectorAll('[role="menuitemradio"], [role="menuitem"], [role="option"]')]
+    .find(x => {
+      const t = (x.innerText || '').trim().toLowerCase();
+      return t.startsWith('more models') || t.startsWith('older models');
+    });
+  if (!e) return JSON.stringify({ok: false});
+  e.focus();
+  e.dispatchEvent(new KeyboardEvent('keydown', {key: 'ArrowRight', code: 'ArrowRight', bubbles: true}));
+  return JSON.stringify({ok: true});
 })()`
 
 	// Claude: testid'd trigger; aria-label carries "Model: Sonnet 5.5 Medium".

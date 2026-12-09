@@ -26,7 +26,8 @@ import (
 
 var subcommands = map[string]bool{
 	"serve": true, "bridge": true, "agent": true, "hands": true,
-	"setup": true, "register": true, "rotate-token": true, "selftest": true,
+	"models": true,
+	"setup":  true, "register": true, "rotate-token": true, "selftest": true,
 }
 
 func main() {
@@ -75,6 +76,8 @@ func run(argv []string) int {
 			return 1
 		}
 		return 0
+	case "models":
+		return runModels(args)
 	case "setup":
 		return setuptools.RunSetup(args)
 	case "register":
