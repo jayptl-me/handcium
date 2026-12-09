@@ -21,6 +21,7 @@ const (
   const shown = e => !!e && e.getBoundingClientRect().width > 0;
   const first = list => list.find(shown) || null;
   const el = first([
+    document.querySelector('button[aria-label="Select ChatGPT model"][aria-haspopup="menu"]'),
     document.querySelector('button[data-testid="model-switcher-dropdown-button"]'),
     ...document.querySelectorAll(
       '[data-composer-transition-slot="trailing"] button[aria-haspopup="menu"]'),

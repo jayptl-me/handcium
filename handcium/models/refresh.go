@@ -176,7 +176,7 @@ func RefreshSite(tab Tab, site string) (entries []Entry, complete bool, err erro
 		return nil, false, err
 	}
 	complete = true
-	if hasSubmenuRow(rows) {
+	if hasSubmenuRow(rows) || hasSubmenuRow(dropped) {
 		opened := false
 		if _, err := jsString(tab, SubmenuExpand); err == nil {
 			SwitchSleep(700 * time.Millisecond)
@@ -233,7 +233,7 @@ func previewRows(rows []string, n int) string {
 
 // PickerWait is how long a freshly claimed tab may take to show its model
 // picker. Test stubs shorten it; a real cold page loads in seconds.
-var PickerWait = 40 * time.Second
+var PickerWait = 20 * time.Second
 
 // awaitPicker polls the page until its model picker is on screen. A tab
 // claimed a moment ago is still loading; reading it at once is the bug
@@ -253,6 +253,26 @@ func awaitPicker(tab Tab, site string) (map[string]any, error) {
 			return nil, fmt.Errorf("%s after %s", why, PickerWait)
 		}
 		SwitchSleep(500 * time.Millisecond)
+	}
+}
+
+// AwaitComposer polls a freshly claimed tab until the site's composer is
+// on screen, or the limit passes. The model pill lives beside the
+// composer, so a page still loading its chat UI has no picker to read.
+func AwaitComposer(tab Tab, selector string, limit time.Duration) bool {
+	if strings.TrimSpace(selector) == "" {
+		return true
+	}
+	script := "(() => { const c = " + selector + "; return JSON.stringify({ok: !!c}); })()"
+	deadline := time.Now().Add(limit)
+	for {
+		if raw, err := jsString(tab, script); err == nil && strings.Contains(raw, `"ok":true`) {
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		SwitchSleep(400 * time.Millisecond)
 	}
 }
 
@@ -316,10 +336,16 @@ func ParseMenu(site string, rows []string) []Entry {
 			continue
 		}
 		full := strings.Join(lines, " ")
-		if pseudoMenuRow(full) {
+		if pseudoMenuRow(full) || junkMenuRow(full) {
 			continue
 		}
-		name := cleanModelName(lines[0])
+		// Gemini's rows read description first, name last ("everyday
+		// help" over "Hydrogen"); every other site names the row first.
+		nameLine := 0
+		if site == "gemini" && len(lines) > 1 {
+			nameLine = len(lines) - 1
+		}
+		name := cleanModelName(lines[nameLine])
 		if name == "" {
 			continue
 		}
@@ -345,8 +371,9 @@ func ParseMenu(site string, rows []string) []Entry {
 		}
 		seen[value] = true
 		desc := ""
-		if len(lines) > 1 {
-			desc = strings.Join(lines[1:], " ")
+		rest := append(append([]string{}, lines[:nameLine]...), lines[nameLine+1:]...)
+		if len(rest) > 0 {
+			desc = strings.Join(rest, " ")
 		}
 		desc = strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(desc), " Upgrade"))
 		if Locked(full) && !strings.Contains(strings.ToLower(desc), "locked") {
@@ -374,6 +401,15 @@ func rowLines(row string) []string {
 func pseudoMenuRow(text string) bool {
 	key := Normalize(text)
 	return strings.HasPrefix(key, "moremodels") || strings.HasPrefix(key, "oldermodels")
+}
+
+// junkMenuRow is a popup footer or link shaped like a row but never a
+// model ("Managed by Mistral").
+func junkMenuRow(text string) bool {
+	key := Normalize(text)
+	return strings.HasPrefix(key, "managedby") ||
+		strings.HasPrefix(key, "poweredby") ||
+		strings.HasPrefix(key, "termsof")
 }
 
 func hasSubmenuRow(rows []string) bool {
@@ -424,8 +460,9 @@ func slugify(name string) string {
 
 // mergeCatalog serves a site's cache over its built-in list: the page's
 // order first, the catalog's curated name and line for any row it already
-// knows, and — on a partial read — every built-in row the menu did not
-// show. A complete read is the page's own list.
+// knows, then every built-in row the menu did not show. The list is a
+// union on purpose: a fresh page, a plan gate or a half-open submenu can
+// hide a row, and hiding it here would remove a model Jay may still pick.
 func mergeCatalog(site string, static []Entry, c SiteCache) []Entry {
 	known := make(map[string]Entry, len(static))
 	for _, e := range static {
@@ -444,12 +481,10 @@ func mergeCatalog(site string, static []Entry, c SiteCache) []Entry {
 		}
 		out = append(out, Entry{Value: ce.Value, Name: ce.Name, Description: ce.Description})
 	}
-	if !c.Complete {
-		for _, st := range static {
-			if !seen[st.Value] {
-				seen[st.Value] = true
-				out = append(out, st)
-			}
+	for _, st := range static {
+		if !seen[st.Value] {
+			seen[st.Value] = true
+			out = append(out, st)
 		}
 	}
 	if def := DefaultModelFor(site); !seen[def] {

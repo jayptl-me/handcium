@@ -353,6 +353,67 @@ func TestMenuRowsKeepPlainRowsWhenNoRadio(t *testing.T) {
 	}
 }
 
+// composerTab answers the composer probe: not yet, then ready.
+type composerTab struct {
+	*menuTab
+	notYet int
+}
+
+func (c *composerTab) JS(script string) (any, error) {
+	if strings.Contains(script, "const c =") {
+		if c.notYet > 0 {
+			c.notYet--
+			return `{"ok":false}`, nil
+		}
+		return `{"ok":true}`, nil
+	}
+	return c.menuTab.JS(script)
+}
+
+func TestAwaitComposerWaitsForThePage(t *testing.T) {
+	SwitchSleep = func(time.Duration) {}
+	tab := &composerTab{menuTab: &menuTab{}, notYet: 3}
+	if !AwaitComposer(tab, "document.querySelector('#prompt-textarea')", time.Second) {
+		t.Fatal("a loading page must come good inside the limit")
+	}
+	if tab.notYet != 0 {
+		t.Fatalf("composer wait stopped early: %d probes left", tab.notYet)
+	}
+}
+
+func TestAwaitComposerGivesUp(t *testing.T) {
+	SwitchSleep = func(time.Duration) {}
+	tab := &composerTab{menuTab: &menuTab{}, notYet: 1000000}
+	if AwaitComposer(tab, "document.querySelector('#prompt-textarea')", 30*time.Millisecond) {
+		t.Fatal("a page that never loads must not read as ready")
+	}
+}
+
+func TestAwaitComposerWithoutASelectorIsInstant(t *testing.T) {
+	if !AwaitComposer(&composerTab{menuTab: &menuTab{}, notYet: 1}, "", time.Second) {
+		t.Fatal("a site without a composer selector must not wait")
+	}
+}
+
+func TestRefreshSiteOpensASubmenuWhoseTriggerWasDropped(t *testing.T) {
+	SwitchSleep = func(time.Duration) {}
+	tab := &menuTab{
+		label: "Instant",
+		first: `{"ok":true,"items":[
+			{"text":"Default","role":"menuitemradio","lines":["Default"]},
+			{"text":"Older models","role":"menuitem","lines":["Older models"]}]}`,
+		after: `{"ok":true,"items":[
+			{"text":"GPT-5.5 Legacy","role":"menuitemradio","lines":["GPT-5.5 Legacy"]}]}`,
+	}
+	entries, complete, err := RefreshSite(tab, "chatgpt")
+	if err != nil || !complete {
+		t.Fatalf("refresh: %v complete=%v", err, complete)
+	}
+	if len(entries) != 2 || entries[1].Value != "gpt-5-5-legacy" {
+		t.Fatalf("older models behind the dropped trigger were lost: %+v", entries)
+	}
+}
+
 func TestRefreshSiteRefusesNoPicker(t *testing.T) {
 	SwitchSleep = func(time.Duration) {}
 	tab := &menuTab{first: `{"ok":true,"items":[]}`}

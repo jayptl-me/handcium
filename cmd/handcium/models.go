@@ -65,6 +65,7 @@ func runModels(args []string) int {
 		// flow does after Open). Closing it right after keeps Jay's
 		// browser as it was, apart from the second it takes to read.
 		_, _ = tabdriver.Call("activate_tab", map[string]any{"tabId": tab.ID})
+		models.AwaitComposer(tab, desc.Composer, models.PickerWait)
 		entries, complete, err := models.RefreshSite(tab, site)
 		tab.Release()
 		tab.Close()
