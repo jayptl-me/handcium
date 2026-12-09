@@ -62,6 +62,7 @@ func runModels(args []string) int {
 		}
 		entries, complete, err := models.RefreshSite(tab, site)
 		tab.Release()
+		tab.Close()
 		if err != nil {
 			results = append(results, refreshResult{Site: site, Error: err.Error()})
 			continue

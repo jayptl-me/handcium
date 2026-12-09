@@ -32,11 +32,17 @@ Branch: agent/handcium-go (lane). Research:
   repointed main-checkout path -> lane binary path; bridge restarted via
   launchctl kickstart.
 - `handcium/models/refresh.go` (new): read each site's menu with the existing
-  `Reads`/`Menus`/`ClaudeExpand` scripts, parse labels, write a dated cache
-  beside `state.json` (`HANDCIUM_MODELS_CACHE` override for tests).
-- `handcium/agent/state.go`: `catalogFor` merges cache rows over the static
-  catalog; cache wins per slug, static fills gaps; absent or unreadable cache
-  falls back to the static list.
+  `Reads`/`Menus` scripts plus `SubmenuExpand` (More/Older models), parse the
+  row's own lines into name + description, write a dated cache beside
+  `state.json` (`HANDCIUM_MODELS_CACHE` override for tests).
+- `handcium/models/models.go`: `Catalog` serves the cache over the built-in
+  list (page order first; curated copy kept for rows the build knows; a
+  partial read unions the untouched built-ins; the site default always
+  stays selectable); absent or unreadable cache falls back to the built-in
+  list entirely.
+- `cmd/handcium/models.go`: `handcium models refresh [--json]`, one tab per
+  site via the bridge, tab released after each read; exit 1 when any site
+  failed or read nothing.
 
 ## Tests-first / verification
 
