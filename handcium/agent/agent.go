@@ -582,14 +582,22 @@ func (s *Server) resumeSession(rid json.RawMessage, params map[string]any) {
 		s.errorResp(rid, -32602, "session/resume needs a sessionId")
 		return
 	}
+	// SessionSite locks s.mu itself; computing the adopted default
+	// under the lock deadlocks the first resume in a fresh process.
 	s.mu.Lock()
 	adopted := s.sessions[sessionID] == nil
+	s.mu.Unlock()
+	model := ""
 	if adopted {
+		model = s.defaultModelFor(s.SessionSite(sessionID, nil))
+	}
+	s.mu.Lock()
+	if adopted && s.sessions[sessionID] == nil {
 		sess := &Session{ID: sessionID, CWD: strField(params, "cwd")}
 		if servers, ok := params["mcpServers"].([]any); ok {
 			sess.MCPServers = servers
 		}
-		sess.Model = s.defaultModelFor(s.SessionSite(sessionID, nil))
+		sess.Model = model
 		s.sessions[sessionID] = sess
 	}
 	s.mu.Unlock()

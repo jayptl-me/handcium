@@ -387,6 +387,26 @@ func TestSetModelOptionCrossSiteAndLegacy(t *testing.T) {
 		t.Fatalf("sessionMode after process reset = %q want read", got)
 	}
 
+	// Adopted resume in a fresh server over the same state file must
+	// answer (it deadlocked on s.mu) and keep the stored mode.
+	var bufB bytes.Buffer
+	srvB := NewServer(&bufB)
+	srvB.StatePath = srv.StatePath
+	srvB.Catalog = srv.Catalog
+	srvB.DefaultModel = srv.DefaultModel
+	resumeLine, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0", "id": 20, "method": "session/resume",
+		"params": map[string]any{"sessionId": sessID, "cwd": "/tmp/proj"},
+	})
+	srvB.HandleLine(string(resumeLine))
+	mB := findID(decodeLines(t, &bufB), 20)
+	if mB == nil || mB.Error != nil {
+		t.Fatalf("adopted resume reply = %+v", mB)
+	}
+	if got := srvB.sessionMode(sessID); got != "read" {
+		t.Fatalf("adopted sessionMode = %q want read", got)
+	}
+
 	// Bare legacy value on a fresh (chatgpt) session still works.
 	srv2, buf2 := stubServer(t)
 	srv2.HandleLine(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}}`)
