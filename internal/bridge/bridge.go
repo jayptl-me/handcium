@@ -1,0 +1,990 @@
+// Package bridge is the local half of the Dia bridge: an HTTP server on
+// 127.0.0.1:9777 between the extension's long-poll and local callers.
+//
+//	GET  /health          no token needed; names pollers, inflight and leases
+//	GET  /cmd?ack=1       extension long-poll (token required)
+//	POST /ack             extension confirms it started a handed-out command
+//	POST /result          extension answers a command
+//	POST /report          extension event note
+//	POST /request         caller sends a command and blocks for its result
+//	GET  /events          recent /report payloads (token required)
+//
+// Every command path requires the x-bridge-token header matching the
+// .bridge-token file; no CORS headers are sent. One ticker goroutine owns
+// the stale checks (unacked re-queue and the lease sweep); callers never
+// spawn watchers of their own.
+package bridge
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"math"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/jayptl-me/handcium/internal/bridgecommand"
+)
+
+const (
+	Host       = "127.0.0.1"
+	Port       = 9777
+	Base       = "http://127.0.0.1:9777"
+	QueueWait  = 25 * time.Second
+	AckWait    = 3 * time.Second
+	CallWait   = 90 * time.Second
+	ResultTTL  = 120 * time.Second
+	SweepEvery = 30 * time.Second
+)
+
+// Config controls a Server. Zero durations take the constants above.
+type Config struct {
+	Token     string // else read from TokenPath (fails closed when empty)
+	TokenPath string // else $DIA_BRIDGE_TOKEN_PATH, else .bridge-token in the cwd
+	Addr      string // listen address, default 127.0.0.1:9777
+	BaseURL   string // client/already-serving base, default http://127.0.0.1:9777
+
+	QueueWait  time.Duration
+	AckWait    time.Duration
+	CallWait   time.Duration
+	ResultTTL  time.Duration
+	SweepEvery time.Duration
+
+	Out        io.Writer // serve and event logs, default os.Stdout
+	HTTPClient *http.Client
+	Poster     func(path string, payload map[string]any, timeout time.Duration) map[string]any
+	OnEvent    func(payload map[string]any)
+}
+
+type inflightEntry struct {
+	conn net.Conn
+	at   time.Time
+}
+
+type unackedEntry struct {
+	at    time.Time
+	cmd   map[string]any
+	lease int64
+}
+
+type connKey struct{}
+
+// Server holds all bridge state for one instance.
+type Server struct {
+	cfg Config
+
+	mu           sync.Mutex
+	notify       chan struct{}
+	queue        []map[string]any
+	results      map[string]map[string]any
+	resultAt     map[string]time.Time
+	events       []map[string]any
+	inflight     map[string]inflightEntry
+	unacked      map[string]unackedEntry
+	acked        map[string]bool
+	leases       map[string]float64
+	pollerConns  map[net.Conn]struct{}
+	lastPollAt   time.Time
+	lastPollSet  bool
+	pollCount    int
+	pollOpen     int
+	refusedCount int
+	refusedAt    time.Time
+	refusedSet   bool
+	leaseSeq     int64
+
+	tickOnce  sync.Once
+	tickStop  chan struct{}
+	tickDone  chan struct{}
+	closeOnce sync.Once
+}
+
+// DefaultTokenPath is where the token lives without an override: the
+// checkout's .bridge-token, found by walking up from the cwd (then the
+// executable's directory), else .bridge-token in the cwd.
+func DefaultTokenPath() string {
+	if p := os.Getenv("DIA_BRIDGE_TOKEN_PATH"); p != "" {
+		return p
+	}
+	if cwd, err := os.Getwd(); err == nil {
+		if found, ok := walkUpFor(cwd, ".bridge-token"); ok {
+			return found
+		}
+	}
+	if exe, err := os.Executable(); err == nil {
+		if found, ok := walkUpFor(filepath.Dir(exe), ".bridge-token"); ok {
+			return found
+		}
+	}
+	abs, err := filepath.Abs(".bridge-token")
+	if err != nil {
+		return ".bridge-token"
+	}
+	return abs
+}
+
+func walkUpFor(start, name string) (string, bool) {
+	dir := start
+	if abs, err := filepath.Abs(dir); err == nil {
+		dir = abs
+	}
+	for {
+		cand := filepath.Join(dir, name)
+		if _, err := os.Stat(cand); err == nil {
+			return cand, true
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return "", false
+		}
+		dir = parent
+	}
+}
+
+// LoadToken reads and trims the token at path, failing closed when empty.
+func LoadToken(path string) (string, error) {
+	data, err := os.ReadFile(path)
+	tok := ""
+	if err == nil {
+		tok = strings.TrimSpace(string(data))
+	}
+	if tok == "" {
+		return "", fmt.Errorf("bridge token missing or empty: %s "+
+			"(create both copies with: python3 tools/rotate-token.py --apply)", path)
+	}
+	return tok, nil
+}
+
+func resolveToken(cfg Config) (string, string, error) {
+	if cfg.Token != "" {
+		return cfg.Token, cfg.TokenPath, nil
+	}
+	path := cfg.TokenPath
+	if path == "" {
+		path = DefaultTokenPath()
+	}
+	tok, err := LoadToken(path)
+	return tok, path, err
+}
+
+func (c Config) withDefaults() Config {
+	if c.Addr == "" {
+		c.Addr = Host + ":9777"
+	}
+	if c.BaseURL == "" {
+		c.BaseURL = Base
+	}
+	if c.QueueWait == 0 {
+		c.QueueWait = QueueWait
+	}
+	if c.AckWait == 0 {
+		c.AckWait = AckWait
+	}
+	if c.CallWait == 0 {
+		c.CallWait = CallWait
+	}
+	if c.ResultTTL == 0 {
+		c.ResultTTL = ResultTTL
+	}
+	if c.SweepEvery == 0 {
+		c.SweepEvery = SweepEvery
+	}
+	if c.Out == nil {
+		c.Out = os.Stdout
+	}
+	return c
+}
+
+// New builds a Server, reading the bridge token (fail closed when missing).
+func New(cfg Config) (*Server, error) {
+	tok, path, err := resolveToken(cfg)
+	if err != nil {
+		return nil, err
+	}
+	cfg = cfg.withDefaults()
+	cfg.Token = tok
+	cfg.TokenPath = path
+	return &Server{
+		cfg:         cfg,
+		notify:      make(chan struct{}),
+		results:     map[string]map[string]any{},
+		resultAt:    map[string]time.Time{},
+		inflight:    map[string]inflightEntry{},
+		unacked:     map[string]unackedEntry{},
+		acked:       map[string]bool{},
+		leases:      map[string]float64{},
+		pollerConns: map[net.Conn]struct{}{},
+	}, nil
+}
+
+// Config returns the resolved configuration.
+func (s *Server) Config() Config { return s.cfg }
+
+// ConnContext remembers each connection so a poll handler can tell a dead
+// poller from a parked one and close stalled pollers.
+func (s *Server) ConnContext(ctx context.Context, c net.Conn) context.Context {
+	return context.WithValue(ctx, connKey{}, c)
+}
+
+func connFrom(r *http.Request) net.Conn {
+	c, _ := r.Context().Value(connKey{}).(net.Conn)
+	return c
+}
+
+// Handler is the bridge HTTP handler. It starts the one ticker goroutine.
+func (s *Server) Handler() http.Handler {
+	s.startTicker()
+	return http.HandlerFunc(s.serveHTTP)
+}
+
+// HTTPServer is a ready http.Server with connection tracking wired in.
+func (s *Server) HTTPServer() *http.Server {
+	return &http.Server{Addr: s.cfg.Addr, Handler: s.Handler(), ConnContext: s.ConnContext}
+}
+
+// Close stops the ticker goroutine.
+func (s *Server) Close() {
+	s.closeOnce.Do(func() {
+		if s.tickStop != nil {
+			close(s.tickStop)
+			<-s.tickDone
+		}
+	})
+}
+
+func (s *Server) startTicker() {
+	s.tickOnce.Do(func() {
+		s.tickStop = make(chan struct{})
+		s.tickDone = make(chan struct{})
+		go s.tickLoop()
+	})
+}
+
+// tickLoop is the single stale-check goroutine: unacked commands go back on
+// the queue once AckWait passes, and quiet leases are swept on schedule.
+func (s *Server) tickLoop() {
+	defer close(s.tickDone)
+	interval := 250 * time.Millisecond
+	if half := s.cfg.AckWait / 2; half > 0 && half < interval {
+		interval = half
+	}
+	if interval < 10*time.Millisecond {
+		interval = 10 * time.Millisecond
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	lastSweep := time.Now()
+	for {
+		select {
+		case <-s.tickStop:
+			return
+		case now := <-ticker.C:
+			conns, _ := s.requeueAll(now)
+			dropConns(conns)
+			if s.cfg.SweepEvery > 0 && now.Sub(lastSweep) >= s.cfg.SweepEvery {
+				lastSweep = now
+				s.Sweep()
+			}
+		}
+	}
+}
+
+func (s *Server) broadcastLocked() {
+	close(s.notify)
+	s.notify = make(chan struct{})
+}
+
+func newID() string {
+	var b [6]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return fmt.Sprintf("%012x", time.Now().UnixNano()&0xffffffffffff)
+	}
+	return hex.EncodeToString(b[:])
+}
+
+// Enqueue queues cmd under a fresh id and returns the id. A caller-chosen
+// id is always overwritten: it could match an old result or a live command.
+func (s *Server) Enqueue(cmd map[string]any) string {
+	cid := newID()
+	cmd["id"] = cid
+	s.mu.Lock()
+	s.queue = append(s.queue, cmd)
+	s.broadcastLocked()
+	s.mu.Unlock()
+	return cid
+}
+
+// QueueSnapshot copies the queued commands, oldest first.
+func (s *Server) QueueSnapshot() []map[string]any {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]map[string]any, len(s.queue))
+	copy(out, s.queue)
+	return out
+}
+
+// TouchLease records that agent was heard from at time at (unix seconds
+// when at is zero). An empty agent is not a lease.
+func (s *Server) TouchLease(agent string, at time.Time) {
+	if agent == "" {
+		return
+	}
+	ts := float64(at.UnixNano()) / 1e9
+	if at.IsZero() {
+		ts = float64(time.Now().UnixNano()) / 1e9
+	}
+	s.mu.Lock()
+	bridgecommand.TouchLease(s.leases, agent, ts)
+	s.mu.Unlock()
+}
+
+// LeasesSnapshot copies the lease book (agent to last-heard unix seconds).
+func (s *Server) LeasesSnapshot() map[string]float64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make(map[string]float64, len(s.leases))
+	for k, v := range s.leases {
+		out[k] = v
+	}
+	return out
+}
+
+// Sweep releases the leases nobody has touched, enqueueing the same
+// {"type":"release","agent":id} an agent sends on its way out.
+func (s *Server) Sweep() []string {
+	now := float64(time.Now().UnixNano()) / 1e9
+	s.mu.Lock()
+	gone := bridgecommand.ExpiredLeases(s.leases, now)
+	for _, agent := range gone {
+		delete(s.leases, agent)
+	}
+	s.mu.Unlock()
+	for _, agent := range gone {
+		s.Enqueue(map[string]any{
+			"type":  "release",
+			"agent": agent,
+			"why":   "lease expired: no command from this server for 10 minutes",
+		})
+		fmt.Fprintf(s.cfg.Out, "[sweep] released the lease of %s (silent for over 10 minutes)\n", agent)
+	}
+	return gone
+}
+
+// requeueAll puts back every unacked command whose AckWait has passed.
+// The returned connections belong to the dead pollers and must be closed
+// after unlocking.
+func (s *Server) requeueAll(now time.Time) ([]net.Conn, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var expired []string
+	for cid, e := range s.unacked {
+		if now.Sub(e.at) >= s.cfg.AckWait {
+			expired = append(expired, cid)
+		}
+	}
+	if len(expired) == 0 {
+		return nil, false
+	}
+	sort.Slice(expired, func(i, j int) bool { return s.unacked[expired[i]].at.Before(s.unacked[expired[j]].at) })
+	var conns []net.Conn
+	front := make([]map[string]any, 0, len(expired))
+	for _, cid := range expired {
+		entry := s.unacked[cid]
+		delete(s.unacked, cid)
+		if dead, ok := s.inflight[cid]; ok {
+			delete(s.inflight, cid)
+			conns = append(conns, dead.conn)
+		}
+		front = append(front, entry.cmd)
+	}
+	s.queue = append(front, s.queue...)
+	s.broadcastLocked()
+	return conns, true
+}
+
+// requeueOne is requeueAll for a single caller-waited command.
+func (s *Server) requeueOne(cid string, now time.Time) (net.Conn, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entry, ok := s.unacked[cid]
+	if !ok || now.Sub(entry.at) < s.cfg.AckWait {
+		return nil, false
+	}
+	delete(s.unacked, cid)
+	var conn net.Conn
+	if dead, ok := s.inflight[cid]; ok {
+		delete(s.inflight, cid)
+		conn = dead.conn
+	}
+	s.queue = append([]map[string]any{entry.cmd}, s.queue...)
+	s.broadcastLocked()
+	return conn, true
+}
+
+func dropConns(conns []net.Conn) int {
+	n := 0
+	for _, c := range conns {
+		if c == nil {
+			continue
+		}
+		if err := c.Close(); err == nil {
+			n++
+		}
+	}
+	return n
+}
+
+// dropStalled closes the connection that swallowed cid, plus every waiting poller.
+func (s *Server) dropStalled(cid string) int {
+	s.mu.Lock()
+	var conns []net.Conn
+	if cid != "" {
+		if dead, ok := s.inflight[cid]; ok {
+			delete(s.inflight, cid)
+			conns = append(conns, dead.conn)
+		}
+	}
+	for c := range s.pollerConns {
+		conns = append(conns, c)
+	}
+	s.pollerConns = map[net.Conn]struct{}{}
+	s.mu.Unlock()
+	return dropConns(conns)
+}
+
+// WaitResult blocks until cid's result arrives or timeout passes. On
+// timeout the command is withdrawn when it never started, and the stalled
+// pollers are dropped so the extension re-polls. Commands are never replayed.
+func (s *Server) WaitResult(cid string, timeout time.Duration) map[string]any {
+	deadline := time.Now().Add(timeout)
+	for {
+		s.mu.Lock()
+		if res, ok := s.results[cid]; ok {
+			delete(s.results, cid)
+			delete(s.resultAt, cid)
+			s.mu.Unlock()
+			return res
+		}
+		ch := s.notify
+		left := time.Until(deadline)
+		s.mu.Unlock()
+
+		conn, _ := s.requeueOne(cid, time.Now())
+		if conn != nil {
+			dropConns([]net.Conn{conn})
+		}
+
+		if left <= 0 {
+			s.mu.Lock()
+			if res, ok := s.results[cid]; ok {
+				delete(s.results, cid)
+				delete(s.resultAt, cid)
+				s.mu.Unlock()
+				return res
+			}
+			withdrawn := false
+			for i, c := range s.queue {
+				if asString(c["id"]) == cid {
+					s.queue = append(s.queue[:i], s.queue[i+1:]...)
+					withdrawn = true
+					break
+				}
+			}
+			started := s.acked[cid]
+			delete(s.acked, cid)
+			if _, ok := s.unacked[cid]; ok {
+				delete(s.unacked, cid)
+				withdrawn = true
+			}
+			s.mu.Unlock()
+			return map[string]any{
+				"ok":              false,
+				"error":           "timeout waiting for extension",
+				"dropped_pollers": s.dropStalled(cid),
+				"started":         started,
+				"withdrawn":       withdrawn,
+			}
+		}
+		wait := left
+		if wait > 500*time.Millisecond {
+			wait = 500 * time.Millisecond
+		}
+		select {
+		case <-ch:
+		case <-time.After(wait):
+		}
+	}
+}
+
+// connAlive reports whether the client is still there. A long-poll client
+// sends nothing more until answered, so a zero-deadline read either times
+// out (alive) or returns EOF (gone); a byte read here can only be a client
+// that is already talking, which is alive by definition.
+func connAlive(c net.Conn) bool {
+	if c == nil {
+		return true
+	}
+	// A deadline already in the past can report timeout before the poller
+	// notices a FIN that has already arrived, so give the read a few ms:
+	// a closed peer answers EOF at once, a live one times out.
+	_ = c.SetReadDeadline(time.Now().Add(25 * time.Millisecond))
+	var b [1]byte
+	n, err := c.Read(b[:])
+	_ = c.SetReadDeadline(time.Time{})
+	if n > 0 {
+		return true
+	}
+	if err != nil {
+		if ne, ok := err.(net.Error); ok && ne.Timeout() {
+			return true
+		}
+		return false
+	}
+	return true
+}
+
+func asString(v any) string {
+	switch t := v.(type) {
+	case nil:
+		return ""
+	case string:
+		return t
+	case json.Number:
+		return t.String()
+	default:
+		return fmt.Sprint(t)
+	}
+}
+
+func asFloat(v any) (float64, bool) {
+	switch t := v.(type) {
+	case float64:
+		return t, true
+	case json.Number:
+		f, err := t.Float64()
+		return f, err == nil
+	case int64:
+		return float64(t), true
+	case int:
+		return float64(t), true
+	}
+	return 0, false
+}
+
+func round1(f float64) float64 { return math.Round(f*10) / 10 }
+
+func marshalJSON(v any) []byte {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return []byte("{}")
+	}
+	return bytes.TrimRight(buf.Bytes(), "\n")
+}
+
+func readJSONObject(r *http.Request) map[string]any {
+	var m map[string]any
+	if r.ContentLength == 0 {
+		return map[string]any{}
+	}
+	dec := json.NewDecoder(io.LimitReader(r.Body, 1<<22))
+	dec.UseNumber()
+	if err := dec.Decode(&m); err != nil || m == nil {
+		return map[string]any{}
+	}
+	return m
+}
+
+func writeJSON(w http.ResponseWriter, code int, payload any) {
+	body := marshalJSON(payload)
+	w.Header().Set("content-type", "application/json")
+	w.Header().Set("content-length", fmt.Sprint(len(body)))
+	w.WriteHeader(code)
+	_, _ = w.Write(body)
+}
+
+func (s *Server) authed(r *http.Request) bool {
+	got := r.Header.Get("x-bridge-token")
+	return subtle.ConstantTimeCompare([]byte(got), []byte(s.cfg.Token)) == 1
+}
+
+func (s *Server) forbidden(w http.ResponseWriter) {
+	writeJSON(w, http.StatusForbidden, map[string]any{
+		"ok":    false,
+		"error": bridgecommand.TokenRefusal("forbidden: missing or bad x-bridge-token"),
+	})
+}
+
+// serveHTTP mirrors the Python handler: GET health/events/cmd, POST
+// ack/result/report/request, everything else 404, other methods 501 (which
+// is also what refuses cross-origin preflights).
+func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		s.doGet(w, r)
+	case http.MethodPost:
+		s.doPost(w, r)
+	default:
+		w.WriteHeader(http.StatusNotImplemented)
+	}
+}
+
+func (s *Server) doGet(w http.ResponseWriter, r *http.Request) {
+	path := r.URL.Path
+	if strings.HasPrefix(path, "/health") {
+		s.mu.Lock()
+		now := time.Now()
+		var age, rage, oldestAge, leasedAge any
+		if s.lastPollSet {
+			age = round1(now.Sub(s.lastPollAt).Seconds())
+		}
+		if s.refusedSet {
+			rage = round1(now.Sub(s.refusedAt).Seconds())
+		}
+		var oldest *time.Time
+		for _, e := range s.inflight {
+			if oldest == nil || e.at.Before(*oldest) {
+				t := e.at
+				oldest = &t
+			}
+		}
+		if oldest != nil {
+			oldestAge = round1(now.Sub(*oldest).Seconds())
+		}
+		if len(s.leases) > 0 {
+			min := math.Inf(1)
+			for _, t := range s.leases {
+				if t < min {
+					min = t
+				}
+			}
+			leasedAge = round1(float64(now.UnixNano())/1e9 - min)
+		}
+		lastPollUnix := 0.0
+		if s.lastPollSet {
+			lastPollUnix = float64(s.lastPollAt.UnixNano()) / 1e9
+		}
+		refusedUnix := 0.0
+		if s.refusedSet {
+			refusedUnix = float64(s.refusedAt.UnixNano()) / 1e9
+		}
+		payload := map[string]any{
+			"ok":                       true,
+			"queued":                   len(s.queue),
+			"pollers":                  s.pollOpen,
+			"polls":                    s.pollCount,
+			"last_poll_seconds_ago":    age,
+			"inflight":                 len(s.inflight),
+			"inflight_oldest_seconds":  oldestAge,
+			"leases":                   len(s.leases),
+			"leased_oldest_seconds":    leasedAge,
+			"refused_polls":            s.refusedCount,
+			"last_refused_seconds_ago": rage,
+			"refused_since_poll":       s.refusedSet && refusedUnix > lastPollUnix,
+		}
+		s.mu.Unlock()
+		writeJSON(w, http.StatusOK, payload)
+		return
+	}
+	if strings.HasPrefix(path, "/events") {
+		if !s.authed(r) {
+			s.forbidden(w)
+			return
+		}
+		s.mu.Lock()
+		ev := s.events
+		if len(ev) > 50 {
+			ev = ev[len(ev)-50:]
+		}
+		out := make([]map[string]any, len(ev))
+		copy(out, ev)
+		s.mu.Unlock()
+		writeJSON(w, http.StatusOK, map[string]any{"events": out})
+		return
+	}
+	if strings.HasPrefix(path, "/cmd") {
+		s.doCmd(w, r)
+		return
+	}
+	writeJSON(w, http.StatusNotFound, map[string]any{"error": "not found"})
+}
+
+// doCmd is the extension's long-poll: hand it one command, or 204 after
+// QueueWait. A poller whose connection is gone never takes a command; a
+// confirming poller (ack=1) must POST /ack before running what it took.
+func (s *Server) doCmd(w http.ResponseWriter, r *http.Request) {
+	if !s.authed(r) {
+		// Only a request that carried a header counts as the extension being
+		// refused: a bare GET is not the extension, and nothing local may
+		// fake the stale-token state /health reports.
+		if r.Header.Get("x-bridge-token") != "" {
+			s.mu.Lock()
+			s.refusedCount++
+			s.refusedAt = time.Now()
+			s.refusedSet = true
+			s.mu.Unlock()
+		}
+		s.forbidden(w)
+		return
+	}
+	conn := connFrom(r)
+	s.mu.Lock()
+	s.lastPollAt = time.Now()
+	s.lastPollSet = true
+	s.pollCount++
+	s.pollOpen++
+	if conn != nil {
+		s.pollerConns[conn] = struct{}{}
+	}
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		s.pollOpen--
+		if conn != nil {
+			delete(s.pollerConns, conn)
+		}
+		s.mu.Unlock()
+	}()
+
+	deadline := time.Now().Add(s.cfg.QueueWait)
+	acks := strings.Contains(r.URL.RawQuery, "ack=1")
+	for {
+		s.mu.Lock()
+		ch := s.notify
+		if !connAlive(conn) {
+			s.mu.Unlock()
+			return // client gone: write nothing, take nothing
+		}
+		if len(s.queue) > 0 {
+			cmd := s.queue[0]
+			s.queue = s.queue[1:]
+			cid := asString(cmd["id"])
+			now := time.Now()
+			s.inflight[cid] = inflightEntry{conn: conn, at: now}
+			out := cmd
+			if acks {
+				s.leaseSeq++
+				out = make(map[string]any, len(cmd)+1)
+				for k, v := range cmd {
+					out[k] = v
+				}
+				out["lease"] = s.leaseSeq
+				stored := make(map[string]any, len(cmd))
+				for k, v := range cmd {
+					if k != "lease" {
+						stored[k] = v
+					}
+				}
+				s.unacked[cid] = unackedEntry{at: now, cmd: stored, lease: s.leaseSeq}
+			}
+			s.mu.Unlock()
+			writeJSON(w, http.StatusOK, out)
+			return
+		}
+		left := time.Until(deadline)
+		s.mu.Unlock()
+		if left <= 0 {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		wait := left
+		if wait > 500*time.Millisecond {
+			wait = 500 * time.Millisecond
+		}
+		select {
+		case <-ch:
+		case <-time.After(wait):
+		}
+	}
+}
+
+func (s *Server) doPost(w http.ResponseWriter, r *http.Request) {
+	path := r.URL.Path
+	for _, p := range []string{"/result", "/report", "/request", "/ack"} {
+		if strings.HasPrefix(path, p) && !s.authed(r) {
+			s.forbidden(w)
+			return
+		}
+	}
+	payload := readJSONObject(r)
+
+	if strings.HasPrefix(path, "/ack") {
+		cid := asString(payload["id"])
+		if cid == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "ack needs an id"})
+			return
+		}
+		lease, hasLease := asFloat(payload["lease"])
+		s.mu.Lock()
+		entry, ok := s.unacked[cid]
+		if !ok || !hasLease || float64(entry.lease) != lease {
+			s.mu.Unlock()
+			writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "error": "lease is no longer live"})
+			return
+		}
+		delete(s.unacked, cid)
+		s.acked[cid] = true
+		s.mu.Unlock()
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		return
+	}
+	if strings.HasPrefix(path, "/result") {
+		cid := asString(payload["id"])
+		s.mu.Lock()
+		delete(s.inflight, cid)
+		delete(s.unacked, cid)
+		delete(s.acked, cid)
+		now := time.Now()
+		for old, t := range s.resultAt {
+			if now.Sub(t) > s.cfg.ResultTTL {
+				delete(s.resultAt, old)
+				delete(s.results, old)
+				delete(s.acked, old)
+			}
+		}
+		s.results[cid] = payload
+		s.resultAt[cid] = now
+		s.broadcastLocked()
+		s.mu.Unlock()
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		return
+	}
+	if strings.HasPrefix(path, "/report") {
+		s.mu.Lock()
+		s.events = append(s.events, payload)
+		s.mu.Unlock()
+		if s.cfg.OnEvent != nil {
+			s.cfg.OnEvent(payload)
+		} else {
+			text := string(marshalJSON(payload))
+			if len(text) > 200 {
+				text = text[:200]
+			}
+			fmt.Fprintf(s.cfg.Out, "[event] %s\n", text)
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		return
+	}
+	if strings.HasPrefix(path, "/request") {
+		cmd, _ := payload["cmd"].(map[string]any)
+		if cmd == nil {
+			cmd = map[string]any{}
+		}
+		s.mu.Lock()
+		inflightN := len(s.inflight)
+		// The heartbeat is the command itself: still asking means alive.
+		bridgecommand.TouchLease(s.leases, asString(cmd["agent"]), float64(time.Now().UnixNano())/1e9)
+		s.mu.Unlock()
+		force, _ := cmd["force"].(bool)
+		if refusal := bridgecommand.ReloadRefusal(cmd, inflightN, force); refusal != "" {
+			writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "error": refusal})
+			return
+		}
+		timeout := s.cfg.CallWait
+		if f, ok := asFloat(payload["timeout"]); ok && f != 0 {
+			timeout = time.Duration(f * float64(time.Second))
+		}
+		cid := s.Enqueue(cmd)
+		res := s.WaitResult(cid, timeout)
+		if _, ok := res["id"]; !ok {
+			res["id"] = cid
+		}
+		writeJSON(w, http.StatusOK, res)
+		return
+	}
+	writeJSON(w, http.StatusNotFound, map[string]any{"error": "not found"})
+}
+
+func (s *Server) alreadyServing() bool {
+	client := s.httpClient()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(s.cfg.BaseURL, "/")+"/health", nil)
+	if err != nil {
+		return false
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	var m map[string]any
+	if json.NewDecoder(resp.Body).Decode(&m) != nil {
+		return false
+	}
+	ok, _ := m["ok"].(bool)
+	return ok
+}
+
+// Serve runs the bridge until killed. A healthy bridge already on the port
+// makes this a quiet no-op; a bind failure is reported, not panicked.
+func (s *Server) Serve() error { return s.ServeContext(context.Background()) }
+
+// ServeContext is Serve with cancellation: ctx done shuts the server down.
+func (s *Server) ServeContext(ctx context.Context) error {
+	s.startTicker()
+	defer s.Close()
+	if s.alreadyServing() {
+		fmt.Fprintf(s.cfg.Out, "bridge already running on %s — nothing to do\n", s.cfg.BaseURL)
+		return nil
+	}
+	ln, err := net.Listen("tcp", s.cfg.Addr)
+	if err != nil {
+		fmt.Fprintf(s.cfg.Out, "bridge could not bind %s: %v (is another copy running? check %s/health)\n",
+			s.cfg.BaseURL, err, s.cfg.BaseURL)
+		return err
+	}
+	fmt.Fprintf(s.cfg.Out, "bridge on %s  (extension must be loaded in Dia)\n", s.cfg.BaseURL)
+	srv := s.HTTPServer()
+	if done := ctx.Done(); done != nil {
+		go func() {
+			<-done
+			_ = srv.Close()
+		}()
+	}
+	err = srv.Serve(ln)
+	if err != nil && ctx.Err() != nil {
+		return nil
+	}
+	return err
+}
+
+// Serve is the cmd/handcium entry point: `bridge [serve|cmd|shot|eval ...]`.
+// With no mode (or "serve") it runs the bridge server until ctx is done.
+func Serve(ctx context.Context, args []string) error {
+	mode := "serve"
+	if len(args) > 0 {
+		mode = args[0]
+	}
+	if mode == "serve" {
+		srv, err := New(Config{})
+		if err != nil {
+			return err
+		}
+		return srv.ServeContext(ctx)
+	}
+	code := Main(append([]string{"bridge"}, args...), Config{}, os.Stdout, os.Stderr)
+	if code == 0 {
+		return nil
+	}
+	return fmt.Errorf("bridge %s exited with code %d", mode, code)
+}
+
+func (s *Server) httpClient() *http.Client {
+	if s.cfg.HTTPClient != nil {
+		return s.cfg.HTTPClient
+	}
+	return bridgecommand.Client()
+}

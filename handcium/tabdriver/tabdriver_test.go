@@ -1,0 +1,239 @@
+package tabdriver
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+)
+
+// Ported from dia-agent/tests/test_tabdriver_suspend_retry.py and the
+// health_state rows of test_probe_sites.py.
+
+const timeoutText = "timeout waiting for extension"
+
+func notStarted() map[string]any {
+	return map[string]any{"ok": false, "error": timeoutText, "started": false, "withdrawn": true}
+}
+
+func mayHaveRun() map[string]any {
+	return map[string]any{"ok": false, "error": timeoutText, "started": true, "withdrawn": false}
+}
+
+func withSend(t *testing.T, answers []map[string]any) *int {
+	t.Helper()
+	calls := new(int)
+	old := sendFunc
+	sendFunc = func(body []byte, timeout time.Duration) (map[string]any, error) {
+		i := *calls
+		*calls += 1
+		if i >= len(answers) {
+			i = len(answers) - 1
+		}
+		return answers[i], nil
+	}
+	oldHealth := healthFunc
+	healthFunc = func() any { return map[string]any{"pollers": 0} }
+	t.Cleanup(func() { sendFunc = old; healthFunc = oldHealth })
+	return calls
+}
+
+func TestNeverStartedIsResentOnce(t *testing.T) {
+	calls := withSend(t, []map[string]any{
+		notStarted(),
+		{"ok": true, "result": map[string]any{"value": 7}},
+	})
+	result, err := Call("eval", map[string]any{"expression": "1"})
+	if err != nil {
+		t.Fatalf("call: %v", err)
+	}
+	if *calls != 2 {
+		t.Fatalf("send calls = %d want 2 (never-started resent once)", *calls)
+	}
+	if m, isMap := result.(map[string]any); !isMap || m["value"] != 7 {
+		t.Fatalf("result = %v", result)
+	}
+}
+
+func TestMayHaveRunIsNeverResent(t *testing.T) {
+	calls := withSend(t, []map[string]any{mayHaveRun()})
+	_, err := Call("click", nil)
+	if *calls != 1 {
+		t.Fatalf("send calls = %d want exactly 1 (a second click is a second click)", *calls)
+	}
+	bu, isBU := err.(*BridgeUnavailable)
+	if !isBU {
+		t.Fatalf("error = %T %v want BridgeUnavailable", err, err)
+	}
+	if !strings.Contains(bu.Msg, timeoutText) {
+		t.Fatalf("message lacks raw timeout: %q", bu.Msg)
+	}
+}
+
+func TestPlainFailureIsNotRetried(t *testing.T) {
+	calls := withSend(t, []map[string]any{
+		{"ok": false, "error": "boom"},
+		{"ok": true, "result": map[string]any{}},
+	})
+	_, err := Call("eval", nil)
+	if err == nil || *calls != 1 {
+		t.Fatalf("err=%v calls=%d want 1 call and an error", err, *calls)
+	}
+}
+
+func TestAsleepNote(t *testing.T) {
+	old := healthFunc
+	t.Cleanup(func() { healthFunc = old })
+
+	healthFunc = func() any {
+		return map[string]any{"pollers": 0, "last_poll_seconds_ago": 266}
+	}
+	note := AsleepNote()
+	if !strings.Contains(note, "background worker is asleep") || !strings.Contains(note, "last poll 266s ago") {
+		t.Fatalf("asleep note = %q", note)
+	}
+
+	healthFunc = func() any { return map[string]any{"pollers": 2} }
+	if note := AsleepNote(); note != "" {
+		t.Fatalf("awake note = %q want empty", note)
+	}
+
+	// Unreadable is never dressed up as a nap.
+	for _, junk := range []any{
+		map[string]any{"pollers": "n/a"},
+		map[string]any{"pollers": "0"},
+		map[string]any{},
+		Unreadable,
+	} {
+		healthFunc = func() any { return junk }
+		note := AsleepNote()
+		if !strings.Contains(note, "not in a readable form") || strings.Contains(note, "asleep") {
+			t.Fatalf("junk %v note = %q want squatter sentence, never asleep", junk, note)
+		}
+	}
+
+	healthFunc = func() any { return NoAnswer }
+	if note := AsleepNote(); note != "" {
+		t.Fatalf("no-answer note = %q want empty", note)
+	}
+}
+
+func TestHealthStateRows(t *testing.T) {
+	cases := []struct {
+		label string
+		in    any
+		want  string
+	}{
+		{"pollers 0 asleep", map[string]any{"pollers": 0}, "asleep"},
+		{"pollers 2 awake", map[string]any{"pollers": 2}, "awake"},
+		{"junk string unreadable", map[string]any{"pollers": "n/a"}, "unreadable"},
+		{"numeric string unreadable", map[string]any{"pollers": "0"}, "unreadable"},
+		{"non-dict unreadable", []any{"ok"}, "unreadable"},
+		{"nil no answer", nil, "no answer"},
+		{"marker no answer", NoAnswer, "no answer"},
+		{"marker unreadable", Unreadable, "unreadable"},
+		{"bool pollers unreadable", map[string]any{"pollers": true}, "unreadable"},
+	}
+	for _, tc := range cases {
+		if got := HealthState(tc.in); got != tc.want {
+			t.Fatalf("%s: HealthState = %q want %q", tc.label, got, tc.want)
+		}
+	}
+	if got := NotAwakeNote("unreadable"); !strings.Contains(got, "readable form") {
+		t.Fatalf("notAwake unreadable = %q", got)
+	}
+	if got := NotAwakeNote("asleep"); !strings.Contains(got, "nothing is polling") {
+		t.Fatalf("notAwake asleep = %q", got)
+	}
+	if got := NotAwakeNote("no answer"); got != "the bridge is not answering" {
+		t.Fatalf("notAwake no answer = %q", got)
+	}
+}
+
+func TestBridgeURLLoopbackOnly(t *testing.T) {
+	t.Setenv("DIA_BRIDGE", "https://example.com")
+	if _, err := BridgeURL(); err == nil || !strings.Contains(err.Error(), "loopback") {
+		t.Fatalf("https bridge err = %v", err)
+	}
+	t.Setenv("DIA_BRIDGE", "http://192.168.1.9:9777")
+	if _, err := BridgeURL(); err == nil {
+		t.Fatal("non-loopback http must be refused: the token would leak")
+	}
+	t.Setenv("DIA_BRIDGE", "http://localhost:9777/")
+	got, err := BridgeURL()
+	if err != nil || got != "http://localhost:9777" {
+		t.Fatalf("localhost bridge = %q %v", got, err)
+	}
+	t.Setenv("DIA_BRIDGE", "")
+	got, err = BridgeURL()
+	if err != nil || got != "http://127.0.0.1:9777" {
+		t.Fatalf("default bridge = %q %v", got, err)
+	}
+}
+
+func TestHealthAgainstRealServer(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"ok":true,"pollers":0}`)
+	})
+	server := httptest.NewServer(mux)
+	defer server.Close()
+	t.Setenv("DIA_BRIDGE", server.URL)
+
+	old := healthFunc
+	healthFunc = fetchHealth
+	defer func() { healthFunc = old }()
+	h := Health()
+	if HealthState(h) != "asleep" {
+		t.Fatalf("real health state = %q (%v)", HealthState(h), h)
+	}
+	if _, isMap := h.(map[string]any); !isMap {
+		t.Fatalf("health type = %T", h)
+	}
+}
+
+func TestHealthJunkBodiesAreUnreadable(t *testing.T) {
+	bodies := map[string]string{
+		"html 404":     "<html>404</html>",
+		"empty":        "",
+		"json array":   `[1,2]`,
+		"invalid json": `{nope`,
+	}
+	for name, body := range bodies {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			fmt.Fprint(w, body)
+		}))
+		t.Setenv("DIA_BRIDGE", server.URL)
+		if got := fetchHealth(); got != Unreadable {
+			t.Fatalf("%s: fetchHealth = %v want Unreadable", name, got)
+		}
+		server.Close()
+	}
+	// A non-200 answer with a body is still something answered.
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+		fmt.Fprint(w, `{"ok":true,"pollers":3}`)
+	}))
+	defer server.Close()
+	t.Setenv("DIA_BRIDGE", server.URL)
+	if got := fetchHealth(); got != Unreadable {
+		t.Fatalf("404 health = %v want Unreadable", got)
+	}
+}
+
+func TestCountShapes(t *testing.T) {
+	if v, ok := Count(3); !ok || v != 3 {
+		t.Fatalf("int count %v %v", v, ok)
+	}
+	if v, ok := Count(json.Number("4")); !ok || v != 4 {
+		t.Fatalf("number count %v %v", v, ok)
+	}
+	for _, junk := range []any{"0", true, nil, 1.5, map[string]any{}} {
+		if v, ok := Count(junk); ok {
+			t.Fatalf("junk %v counted as %v", junk, v)
+		}
+	}
+}

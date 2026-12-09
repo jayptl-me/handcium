@@ -6,7 +6,7 @@
 // "which build is running" on 3 Dec 2026 and a live sweep contradicted the
 // code on disk. The `status` reply's `browser` field is the second,
 // shape-level way to tell them apart; this string is the first.
-const BUILD = '2026-12-05-worker-lifecycle';
+const BUILD = '2026-12-06-create-tab-agnostic';
 
 // Dia Live Bridge — command channel.
 // The extension long-polls the local bridge for commands and executes them against a
@@ -32,7 +32,7 @@ import { domActRefusal, domActBatchRefusal, isActablePage, SEND_LABEL, SEND_ICON
 import { collectBudgetMs, commandLimitMs, frozenTabRefusal, runWithLimit, scrollSteps, scrollWaitMs } from './run-limits.js';
 import { isEmptyShell, isWebPage, pageKind, isClosableOrphan, sweepableEmpty, tidyDecision } from './page-kind.js';
 import { loadClaimedWindows, planWindowReuse, releaseWindow } from './window-lease.js';
-import { forgetTab, recordOwner, tabsForRelease, unattributedFor } from './owners.js';
+import { adoptUnattributed, forgetTab, recordOwner, tabsForRelease, unattributedFor } from './owners.js';
 import { resolveCommandTab } from './command-tab.js';
 
 const BRIDGE = 'http://127.0.0.1:9777';
@@ -103,6 +103,17 @@ const ownedReady = chrome.storage.local.get(['ownedTabs', 'ownedWindows'])
     // be dropped too, or one of Jay's tabs can later wear it and count as ours.
     const live = new Set((await chrome.tabs.query({})).map((t) => t.id));
     for (const id of [...ownedTabs]) if (!live.has(id)) forgetTab(ownedTabs, owners, id);
+    // Worker start adopts the tabs whose owner died with the previous worker (5 Dec 2026, Jay's
+    // pick "Adopt at startup"). `owners` is deliberately not persisted, so after any restart
+    // every tab a live process claimed before it is ours and owned by nobody: `release` by that
+    // agent closes nothing and - before the report - said nothing, and the tabs piled up in the
+    // shared window. Re-owning them under `recovered` is bookkeeping only: nothing is closed
+    // here, the union is not touched, a tab with a live owner is attributed and left alone, and
+    // only ids already in `ownedTabs` (tabs this extension opened) can be claimed. One pass per
+    // worker start - this restore chain runs once at module load, never on a command. The legacy
+    // release closes a recovered tab; an agent's plain release reports it and closes none, and
+    // closes it only when the caller explicitly sends `includeRecovered` (5 Dec 2026, fix round 2).
+    adoptUnattributed(ownedTabs, owners);
     saveOwned();   // a window or tab that closed while we were asleep is dropped from the list
   })
   .catch(() => {});
@@ -610,10 +621,13 @@ async function perform(how, target, cmd) {
 
 // ---------- command dispatch ----------
 // Commands that own their own tab handling; everything else that names a tabId
-// is attached first (see run()).
+// is attached first (see run()). `create_tab` belongs here because it *makes* a tab: it names
+// none, and requiring one first is circular (6 Dec 2026 - `new_page` could not open a page for
+// an identified caller). It never touches an existing tab, so the refusal for a tab we did not
+// open is untouched.
 const TAB_AGNOSTIC = new Set([
   'status', 'list_tabs', 'claim', 'release', 'attach', 'detach', 'new_window',
-  'list_windows', 'close_window', 'ensure_window', 'tidy_windows',
+  'list_windows', 'close_window', 'ensure_window', 'tidy_windows', 'create_tab',
   'close_tab', 'activate_tab', 'reload_extension', 'dom_read', 'dom_open_chat',
   'dom_click', 'dom_fill', 'dom_key', 'dom_scroll', 'dom_collect', 'dom_search', 'dom_type',
   'dom_send', 'tab_go',
@@ -917,7 +931,10 @@ async function run(cmd) {
       // Only the tabs this caller owns (pagehands P1): a release by one agent used to close all
       // 14 servers' tabs. No agent at all keeps the legacy path, for the probes. `releaseWindow`
       // keeps its own arguments and its own guard.
-      for (const id of tabsForRelease(ownedTabs, owners, cmd.agent)) {
+      // `cmd.includeRecovered` is the one way an identified caller closes a tab a worker-start
+      // adoption re-owned (5 Dec 2026, fix round 2, finding 2): opted in by name, never implied,
+      // and it still never reaches another live agent's tab - `tabsForRelease` filters by owner.
+      for (const id of tabsForRelease(ownedTabs, owners, cmd.agent, cmd.includeRecovered === true)) {
         try { if (attachedTabId === id) await detach(); await chrome.tabs.remove(id); closed.push(id); }
         catch (e) {}
         forgetTab(ownedTabs, owners, id);
@@ -984,6 +1001,12 @@ async function run(cmd) {
         url: cmd.url, active: cmd.active === true, windowId,
       });
       ownedTabs.add(tab.id); saveOwned();
+      // The tab is the caller's own (6 Dec 2026): owned, so its release can close it, and its
+      // last named tab, so its next unnamed command is this one - the same rule `claim` follows.
+      // A created tab with no owner is unattributed and no identified release closes it. This is
+      // bookkeeping only: `create_tab` never names or drives an existing tab.
+      recordOwner(owners, tab.id, cmd.agent);
+      if (cmd.agent) lastTabFor.set(cmd.agent, tab.id);
       // Drop the about:blank a fresh window is born with, so it cannot keep the window alive.
       const sibs = await chrome.tabs.query({ windowId }).catch(() => []);
       for (const s of sibs) {

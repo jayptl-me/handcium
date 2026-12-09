@@ -289,6 +289,30 @@ test("a refused release keeps the claim while another agent is still in the wind
   expect(b.wins.get(win.id)!.map((t) => t.id)).toEqual([betaTab.id]);
 });
 
+// 5 Dec 2026, worker-start adoption (fix round 2, finding 3): after a restart every restored tab
+// carries an owner, a shell.html placeholder included. `isShellYours` must still treat a
+// `recovered` shell as NOT this caller's shell to close (P6: in another worker a live agent may
+// have claimed it and not navigated yet), so the window is refused. But a recovered owner is not
+// a live sharer, so the claim MUST be dropped - otherwise `sharedWith` keeps the claim, the
+// orphan sweep skips the window, and the 25-shell leak returns invisible to both sweeps.
+test("a recovered shell is still refused, and the claim is dropped so the sweep can see it", async () => {
+  const b = fakeBrowser();
+  const win = await b.api.windows.create();
+  const ownedWindows = new Set<number>([win.id]);
+
+  const shell = await b.api.tabs.create({ windowId: win.id, url: OUR_ORIGIN + "shell.html" });
+  const ownedTabs = new Set([shell.id]);
+  const owners = new Map([[shell.id, "recovered"]]);   // what adoption leaves behind
+
+  const lease = await release(b, win.id, ownedTabs, ownedWindows, owners, "alpha");
+
+  expect(lease.windowRemoved).toBe(false);
+  expect(lease.keptTabs).toEqual([shell.id]);          // P6: never closed as a shell
+  expect(lease.sharedWith).toBeUndefined();            // a recovered owner is not a live sharer
+  expect(ownedWindows.has(win.id)).toBe(false);        // the claim is gone
+  expect(b.wins.has(win.id)).toBe(true);               // and nothing was closed
+});
+
 test("and the last agent out still gives the window back", async () => {
   const b = fakeBrowser();
   const win = await b.api.windows.create();

@@ -1,0 +1,470 @@
+package setuptools
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"testing"
+)
+
+const setupTestToken = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" // 48 hex
+
+var antigravityRel = filepath.Join(".gemini", "config", "mcp_config.json")
+var cursorRel = filepath.Join(".cursor", "mcp.json")
+
+// setupCfg is a throwaway checkout: real binary file, valid token pair, and
+// a Health stub so bridgeState never touches the network.
+func setupCfg(t *testing.T) (Config, string, string) {
+	t.Helper()
+	cfg, root, home := testConfig(t)
+	writeFile(t, filepath.Join(root, ".bridge-token"), setupTestToken+"\n")
+	writeFile(t, filepath.Join(root, "extension", "bridge-token.txt"), setupTestToken+"\n")
+	cfg.Health = func() (map[string]any, error) { return nil, errors.New("down") }
+	return cfg, root, home
+}
+
+func outText(cfg Config) string { return cfg.Out.(*bytes.Buffer).String() }
+
+func resetOut(cfg Config) Config {
+	cfg.Out = &bytes.Buffer{}
+	cfg.Err = &bytes.Buffer{}
+	return cfg
+}
+
+func backupsOf(configPath string) []string {
+	matches, _ := filepath.Glob(configPath + ".bak-dia-*")
+	return matches
+}
+
+func antigravityEntry(t *testing.T, home string) map[string]any {
+	t.Helper()
+	var data map[string]any
+	if err := json.Unmarshal([]byte(mustRead(t, filepath.Join(home, antigravityRel))), &data); err != nil {
+		t.Fatal(err)
+	}
+	servers, _ := data["mcpServers"].(map[string]any)
+	dia, _ := servers["dia"].(map[string]any)
+	return dia
+}
+
+func pointsHereDot(cfg Config, entry map[string]any) bool { return pointsHere(cfg, entry) }
+
+func TestSetupEmptyObjectWritten(t *testing.T) {
+	cfg, _, home := setupCfg(t)
+	configPath := filepath.Join(home, antigravityRel)
+	writeFile(t, configPath, "{}")
+	if rc := SetupMain(nil, cfg); rc != 0 {
+		t.Fatalf("empty {}: exit %d\n%s", rc, outText(cfg))
+	}
+	if entry := antigravityEntry(t, home); !pointsHereDot(cfg, entry) {
+		t.Fatalf("empty {}: entry must name this checkout: %v", entry)
+	}
+	found := false
+	for _, b := range backupsOf(configPath) {
+		if mustRead(t, b) == "{}" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("empty {}: a backup must hold the original, got %v", backupsOf(configPath))
+	}
+	out := outText(cfg)
+	if !strings.Contains(out, "ok, 1 harness entry(ies) written") || !strings.Contains(out, "Done.") {
+		t.Fatalf("empty {}: must end in success and say Done:\n%s", out)
+	}
+	if strings.Contains(out, "refused") {
+		t.Fatalf("empty {}: must not say refused:\n%s", out)
+	}
+}
+
+func TestSetupKeepsExistingKeys(t *testing.T) {
+	cfg, _, home := setupCfg(t)
+	writeFile(t, filepath.Join(home, antigravityRel), `{"theme": "dark", "other": {"keep": 1}}`)
+	if rc := SetupMain(nil, cfg); rc != 0 {
+		t.Fatalf("exit %d\n%s", rc, outText(cfg))
+	}
+	var kept map[string]any
+	if err := json.Unmarshal([]byte(mustRead(t, filepath.Join(home, antigravityRel))), &kept); err != nil {
+		t.Fatal(err)
+	}
+	if kept["theme"] != "dark" {
+		t.Fatalf("theme lost: %v", kept)
+	}
+	other, _ := kept["other"].(map[string]any)
+	if other["keep"] != float64(1) {
+		t.Fatalf("other lost: %v", kept)
+	}
+}
+
+func TestSetupRefusesNonJSONByteIdentical(t *testing.T) {
+	cfg, _, home := setupCfg(t)
+	configPath := filepath.Join(home, antigravityRel)
+	raw := []byte("# my notes\nmcpServers = nothing here\n")
+	writeFile(t, configPath, string(raw))
+	if rc := SetupMain(nil, cfg); rc != 1 {
+		t.Fatalf("not JSON: exit %d, want 1", rc)
+	}
+	if got := mustRead(t, configPath); got != string(raw) {
+		t.Fatalf("not JSON: file changed:\n%q", got)
+	}
+	if b := backupsOf(configPath); len(b) != 0 {
+		t.Fatalf("not JSON: no backup may be written, got %v", b)
+	}
+	out := outText(cfg)
+	if !strings.Contains(out, "refusing:") || !strings.Contains(out, "nothing was written") {
+		t.Fatalf("not JSON: must say refusing and nothing written:\n%s", out)
+	}
+	if strings.Contains(out, "Done.") {
+		t.Fatal("not JSON: must not say Done")
+	}
+}
+
+func TestSetupRefusesNonObjectServersByteIdentical(t *testing.T) {
+	cfg, _, home := setupCfg(t)
+	configPath := filepath.Join(home, antigravityRel)
+	raw := `{"mcpServers": "nope", "theme": "dark"}`
+	writeFile(t, configPath, raw)
+	if rc := SetupMain(nil, cfg); rc != 1 {
+		t.Fatalf("mcpServers string: exit %d, want 1", rc)
+	}
+	if got := mustRead(t, configPath); got != raw {
+		t.Fatalf("file changed:\n%q", got)
+	}
+	if b := backupsOf(configPath); len(b) != 0 {
+		t.Fatalf("no backup may be written, got %v", b)
+	}
+	if !regexp.MustCompile(`RESULT: 0 written, 1 refused and left untouched`).MatchString(outText(cfg)) {
+		t.Fatalf("RESULT wording:\n%s", outText(cfg))
+	}
+}
+
+func TestSetupMovedEntryAndReplace(t *testing.T) {
+	cfg, _, home := setupCfg(t)
+	configPath := filepath.Join(home, antigravityRel)
+	oldPy, oldServer := "/old/clone/.venv/bin/python", "/old/clone/mcp_server.py"
+	initial := `{"mcpServers": {"dia": {"type": "stdio", "command": "` + oldPy +
+		`", "args": ["` + oldServer + `"], "env": {"KEEP": "me"}}}}`
+	writeFile(t, configPath, initial)
+	if rc := SetupMain(nil, cfg); rc != 1 {
+		t.Fatalf("moved folder: exit %d, want 1\n%s", rc, outText(cfg))
+	}
+	out := outText(cfg)
+	if !strings.Contains(out, "already, but it points at "+oldServer) {
+		t.Fatalf("must say where it points:\n%s", out)
+	}
+	if !strings.Contains(out, "setup --replace") {
+		t.Fatalf("must name the one command that repoints it:\n%s", out)
+	}
+	if got := mustRead(t, configPath); got != initial {
+		t.Fatal("moved folder: file must be byte-identical")
+	}
+	if b := backupsOf(configPath); len(b) != 0 {
+		t.Fatalf("moved folder: no backup, got %v", b)
+	}
+	if strings.Contains(out, "Done.") {
+		t.Fatal("moved folder: must not say Done")
+	}
+
+	cfg = resetOut(cfg)
+	if rc := SetupMain([]string{"--replace"}, cfg); rc != 0 {
+		t.Fatalf("--replace: exit %d\n%s", rc, outText(cfg))
+	}
+	entry := antigravityEntry(t, home)
+	if !pointsHereDot(cfg, entry) {
+		t.Fatalf("--replace: entry must name this checkout: %v", entry)
+	}
+	env, _ := entry["env"].(map[string]any)
+	if env["KEEP"] != "me" {
+		t.Fatalf("--replace: the rest of the entry survives: %v", entry)
+	}
+	baks := backupsOf(configPath)
+	if len(baks) != 1 || !strings.Contains(mustRead(t, baks[0]), oldServer) {
+		t.Fatalf("--replace: one backup holding the old entry, got %v", baks)
+	}
+	replaced := mustRead(t, configPath)
+
+	cfg = resetOut(cfg)
+	if rc := SetupMain([]string{"--replace"}, cfg); rc != 0 {
+		t.Fatalf("--replace twice: exit %d", rc)
+	}
+	if got := mustRead(t, configPath); got != replaced {
+		t.Fatal("--replace twice: file must be unchanged")
+	}
+	if b := backupsOf(configPath); len(b) != 1 {
+		t.Fatalf("--replace twice: no second backup, got %v", b)
+	}
+	if !strings.Contains(outText(cfg), "already") {
+		t.Fatalf("--replace twice: must say already right:\n%s", outText(cfg))
+	}
+}
+
+func TestSetupNoHarnessNothingWired(t *testing.T) {
+	cfg, _, home := setupCfg(t) // HOME has no harness config at all
+	if rc := SetupMain(nil, cfg); rc != 0 {
+		t.Fatalf("no harness: exit %d\n%s", rc, outText(cfg))
+	}
+	lines := strings.Split(strings.TrimSpace(outText(cfg)), "\n")
+	final := lines[len(lines)-1]
+	if strings.Contains(final, "RESULT: ok") || !strings.Contains(final, "nothing wired") {
+		t.Fatalf("last line must not read as success: %s", final)
+	}
+	if !strings.Contains(final, "register --list") {
+		t.Fatalf("last line keeps the register --list pointer: %s", final)
+	}
+	if strings.Contains(outText(cfg), "Done.") {
+		t.Fatal("no harness: must not say Done")
+	}
+	var left []string
+	_ = filepath.Walk(home, func(p string, info os.FileInfo, err error) error {
+		if err == nil && !info.IsDir() {
+			left = append(left, p)
+		}
+		return nil
+	})
+	if len(left) != 0 {
+		t.Fatalf("no harness: wrote into HOME: %v", left)
+	}
+}
+
+func TestSetupSecondRunAlreadyCorrect(t *testing.T) {
+	cfg, _, home := setupCfg(t)
+	writeFile(t, filepath.Join(home, antigravityRel), "{}")
+	if rc := SetupMain(nil, cfg); rc != 0 {
+		t.Fatalf("first run exit %d", rc)
+	}
+	cfg = resetOut(cfg)
+	if rc := SetupMain(nil, cfg); rc != 0 {
+		t.Fatalf("second run exit %d\n%s", rc, outText(cfg))
+	}
+	out := outText(cfg)
+	if !strings.Contains(out, "RESULT: ok") || !strings.Contains(out, "Done.") || !strings.Contains(out, "already") {
+		t.Fatalf("second run must still read as done:\n%s", out)
+	}
+}
+
+func TestSetupUnprovedOnly(t *testing.T) {
+	cfg, _, home := setupCfg(t)
+	cursorPath := filepath.Join(home, cursorRel)
+	writeFile(t, cursorPath, "{}")
+	before := mustRead(t, cursorPath)
+	if rc := SetupMain(nil, cfg); rc != 0 {
+		t.Fatalf("unproved only: exit %d\n%s", rc, outText(cfg))
+	}
+	out := outText(cfg)
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	final := lines[len(lines)-1]
+	if strings.Contains(final, "RESULT: ok") {
+		t.Fatalf("last line must not read as success: %s", final)
+	}
+	if !strings.Contains(out, "cursor") || !strings.Contains(final, "unproved") ||
+		!strings.Contains(out, "--force-unproved") {
+		t.Fatalf("must name cursor, unproved shape and the write command:\n%s", out)
+	}
+	if got := mustRead(t, cursorPath); got != before {
+		t.Fatal("unproved only: config must be byte-identical")
+	}
+	if strings.Contains(out, "Done.") {
+		t.Fatal("unproved only: must not say Done")
+	}
+}
+
+func TestSetupProvedBesideUnproved(t *testing.T) {
+	cfg, _, home := setupCfg(t)
+	writeFile(t, filepath.Join(home, cursorRel), "{}")
+	writeFile(t, filepath.Join(home, antigravityRel), "{}")
+	if rc := SetupMain(nil, cfg); rc != 0 {
+		t.Fatalf("exit %d\n%s", rc, outText(cfg))
+	}
+	out := outText(cfg)
+	if entry := antigravityEntry(t, home); !pointsHereDot(cfg, entry) {
+		t.Fatalf("the proved one is written: %v", entry)
+	}
+	if !strings.Contains(out, "RESULT: ok") {
+		t.Fatalf("last line still reads as success:\n%s", out)
+	}
+	if !strings.Contains(out, "cursor") || !strings.Contains(out, "unproved") {
+		t.Fatalf("unproved one still named as skipped:\n%s", out)
+	}
+}
+
+func TestSetupDryMixedMachine(t *testing.T) {
+	cfg, _, home := setupCfg(t)
+	antiPath := filepath.Join(home, antigravityRel)
+	cursorPath := filepath.Join(home, cursorRel)
+	writeFile(t, antiPath, "{}")
+	writeFile(t, cursorPath, "{}")
+	antiBefore, cursorBefore := mustRead(t, antiPath), mustRead(t, cursorPath)
+	if rc := SetupMain([]string{"--check"}, cfg); rc != 0 {
+		t.Fatalf("dry mixed: exit %d\n%s", rc, outText(cfg))
+	}
+	out := outText(cfg)
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	final := lines[len(lines)-1]
+	if !strings.Contains(out, "antigravity (would write)") {
+		t.Fatalf("names the proved one as would-write:\n%s", out)
+	}
+	if strings.Contains(out, "nothing was wired") {
+		t.Fatalf("must not claim nothing was wired:\n%s", out)
+	}
+	if !strings.Contains(final, "checked only") {
+		t.Fatalf("last line says checked only: %s", final)
+	}
+	if mustRead(t, antiPath) != antiBefore || mustRead(t, cursorPath) != cursorBefore {
+		t.Fatal("dry run wrote something")
+	}
+}
+
+func TestSetupStrayRootDiaMigrated(t *testing.T) {
+	cfg, root, home := setupCfg(t)
+	here := map[string]any{"type": "stdio", "command": cfg.Binary, "args": []any{"serve"}}
+	writeFile(t, filepath.Join(home, antigravityRel),
+		marshalNoEscape(map[string]any{"dia": here}))
+	_ = root
+	if rc := SetupMain(nil, cfg); rc != 0 {
+		t.Fatalf("stray root dia: exit %d\n%s", rc, outText(cfg))
+	}
+	out := outText(cfg)
+	if entry := antigravityEntry(t, home); !pointsHereDot(cfg, entry) {
+		t.Fatalf("the entry the harness reads is written: %v", entry)
+	}
+	if !strings.Contains(out, "does not read it") {
+		t.Fatalf("says the stray one was found where it is not read:\n%s", out)
+	}
+	var data map[string]any
+	if err := json.Unmarshal([]byte(mustRead(t, filepath.Join(home, antigravityRel))), &data); err != nil {
+		t.Fatal(err)
+	}
+	if _, root := data["dia"]; root {
+		t.Fatal("the entry is MIGRATED, not duplicated")
+	}
+	if strings.Contains(out, "antigravity (already") {
+		t.Fatalf("must not report already:\n%s", out)
+	}
+}
+
+func TestSetupUnprovedAlreadyWired(t *testing.T) {
+	cfg, _, home := setupCfg(t)
+	cursorPath := filepath.Join(home, cursorRel)
+	writeFile(t, cursorPath, marshalNoEscape(map[string]any{
+		"mcpServers": map[string]any{"dia": map[string]any{
+			"command": cfg.Binary, "args": []any{"serve"}}}}))
+	before := mustRead(t, cursorPath)
+	if rc := SetupMain(nil, cfg); rc != 0 {
+		t.Fatalf("exit %d\n%s", rc, outText(cfg))
+	}
+	out := outText(cfg)
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	final := lines[len(lines)-1]
+	if !strings.Contains(final, "RESULT: ok") {
+		t.Fatalf("last line reads as success: %s", final)
+	}
+	if !strings.Contains(out, "already, unproved shape") || strings.Contains(out, "nothing was wired") {
+		t.Fatalf("names it as already right, unproved shape:\n%s", out)
+	}
+	if got := mustRead(t, cursorPath); got != before {
+		t.Fatal("config must be byte-identical")
+	}
+}
+
+var hex48TestRe = regexp.MustCompile(`^[0-9a-f]{48}$`)
+
+func readTokenFile(path string) string {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(data))
+}
+
+func assertTokenPair(t *testing.T, root, label string) {
+	t.Helper()
+	repo := readTokenFile(filepath.Join(root, ".bridge-token"))
+	ext := readTokenFile(filepath.Join(root, "extension", "bridge-token.txt"))
+	if !hex48TestRe.MatchString(repo) || !hex48TestRe.MatchString(ext) {
+		t.Fatalf("%s: both copies must be 48-hex: %q %q", label, repo, ext)
+	}
+	if repo != ext || repo == "" {
+		t.Fatalf("%s: the two files must hold the same value", label)
+	}
+}
+
+func tokenCfg(t *testing.T) (Config, string) {
+	t.Helper()
+	cfg, root, _ := setupCfg(t)
+	// Start from no pair; each case writes what it needs.
+	_ = os.Remove(filepath.Join(root, ".bridge-token"))
+	_ = os.Remove(filepath.Join(root, "extension", "bridge-token.txt"))
+	cfg = resetOut(cfg)
+	return cfg, root
+}
+
+func TestTokenStepStubReplaced(t *testing.T) {
+	cfg, root := tokenCfg(t)
+	writeFile(t, filepath.Join(root, ".bridge-token"), "test-token\n")
+	if !TokenStep(cfg, false) {
+		t.Fatalf("stub: step must report success:\n%s", outText(cfg))
+	}
+	assertTokenPair(t, root, "stub")
+	out := outText(cfg)
+	if !strings.Contains(out, "writing both copies") {
+		t.Fatalf("stub: run says it replaced something:\n%s", out)
+	}
+	if strings.Contains(out, readTokenFile(filepath.Join(root, ".bridge-token"))) &&
+		readTokenFile(filepath.Join(root, ".bridge-token")) != "" {
+		t.Fatal("stub: the run must never print the value")
+	}
+}
+
+func TestTokenStepDryOnStub(t *testing.T) {
+	cfg, root := tokenCfg(t)
+	writeFile(t, filepath.Join(root, ".bridge-token"), "test-token\n")
+	if !TokenStep(cfg, true) {
+		t.Fatal("dry on a stub: must report success")
+	}
+	if got := readTokenFile(filepath.Join(root, ".bridge-token")); got != "test-token" {
+		t.Fatalf("dry on a stub: changed %q", got)
+	}
+	if !strings.Contains(outText(cfg), "would create both copies") {
+		t.Fatalf("dry on a stub: says it would write both:\n%s", outText(cfg))
+	}
+}
+
+func TestTokenStepCleanAndGoodPairAndDrifted(t *testing.T) {
+	cfg, root := tokenCfg(t)
+	if !TokenStep(cfg, false) {
+		t.Fatal("clean: step must report success")
+	}
+	assertTokenPair(t, root, "clean")
+
+	good := strings.Repeat("b", 48)
+	writeFile(t, filepath.Join(root, ".bridge-token"), good+"\n")
+	writeFile(t, filepath.Join(root, "extension", "bridge-token.txt"), good+"\n")
+	path := filepath.Join(root, ".bridge-token")
+	info1, _ := os.Stat(path)
+	cfg = resetOut(cfg)
+	if !TokenStep(cfg, false) {
+		t.Fatal("good pair: step must report success")
+	}
+	info2, _ := os.Stat(path)
+	if got := readTokenFile(path); got != good {
+		t.Fatalf("good pair: value touched: %q", got)
+	}
+	if !info1.ModTime().Equal(info2.ModTime()) {
+		t.Fatal("good pair: file must not be rewritten")
+	}
+	if !strings.Contains(outText(cfg), "already there") {
+		t.Fatalf("good pair: run says already there:\n%s", outText(cfg))
+	}
+
+	writeFile(t, filepath.Join(root, ".bridge-token"), strings.Repeat("c", 48)+"\n")
+	writeFile(t, filepath.Join(root, "extension", "bridge-token.txt"), strings.Repeat("d", 48)+"\n")
+	cfg = resetOut(cfg)
+	if !TokenStep(cfg, false) {
+		t.Fatal("drifted pair: step must report success")
+	}
+	assertTokenPair(t, root, "drifted")
+}

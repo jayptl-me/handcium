@@ -1,0 +1,425 @@
+package models
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/jayptl-me/handcium/handcium/tabdriver"
+)
+
+// Read scripts: one expression per read of what the page's own picker shows.
+const (
+	// ChatGPT: legacy header picker first, then the composer pill.
+	Read = `(() => {
+  const norm = t => (t || '').replace(/\s+/g, ' ').trim();
+  const shown = e => !!e && e.getBoundingClientRect().width > 0;
+  const first = list => list.find(shown) || null;
+  const el = first([
+    document.querySelector('button[aria-label="Select ChatGPT model"][aria-haspopup="menu"]'),
+    document.querySelector('button[data-testid="model-switcher-dropdown-button"]'),
+    ...document.querySelectorAll(
+      '[data-composer-transition-slot="trailing"] button[aria-haspopup="menu"]'),
+    ...document.querySelectorAll('button.__composer-pill[aria-haspopup="menu"]'),
+    ...document.querySelectorAll('form button[aria-haspopup="menu"][data-tone="neutral"]'),
+  ]);
+  const labels = [...document.querySelectorAll(
+    '[class*="TriggerModelLabel"], [class*="TriggerChatSelectionLabel"]')]
+    .filter(shown).map(e => norm(e.textContent)).filter(Boolean);
+  const r = el ? el.getBoundingClientRect() : null;
+  return JSON.stringify({
+    ok: !!el,
+    label: el ? norm(el.innerText || el.textContent) : (labels[0] || ''),
+    labels: labels,
+    x: r ? Math.round(r.left + r.width / 2) : 0,
+    y: r ? Math.round(r.top + r.height / 2) : 0
+  });
+})()`
+
+	// The open picker's entries and where they are. Read only. `lines` keeps
+	// the row's own line breaks (the first line is the model name, the rest
+	// is the page's description), and `role` tells a model's radio row from
+	// an action row ("Upload files") that happens to share the popup.
+	Menu = `(() => {
+  const norm = t => (t || '').replace(/\s+/g, ' ').trim();
+  const items = [...document.querySelectorAll(
+    '[role="menuitemradio"], [role="menuitem"], [role="option"]')]
+    .filter(e => e.getBoundingClientRect().width > 0)
+    .map(e => {
+      const raw = (e.innerText || e.textContent || '').trim();
+      const r = e.getBoundingClientRect();
+      return {text: norm(raw), role: e.getAttribute('role') || '',
+              lines: raw.split('\n').map(s => s.trim()).filter(Boolean),
+              x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2)};
+    });
+  return JSON.stringify({ok: items.length > 0, items: items});
+})()`
+
+	// A row that opens a second menu ("More models" on Claude, "Older
+	// models" on ChatGPT). Focus + ArrowRight opens it; see ClaudeExpand.
+	SubmenuExpand = `(() => {
+  const e = [...document.querySelectorAll('[role="menuitemradio"], [role="menuitem"], [role="option"]')]
+    .find(x => {
+      const t = (x.innerText || '').trim().toLowerCase();
+      return t.startsWith('more models') || t.startsWith('older models');
+    });
+  if (!e) return JSON.stringify({ok: false});
+  e.focus();
+  e.dispatchEvent(new KeyboardEvent('keydown', {key: 'ArrowRight', code: 'ArrowRight', bubbles: true}));
+  return JSON.stringify({ok: true});
+})()`
+
+	// Claude: testid'd trigger; aria-label carries "Model: Sonnet 5.5 Medium".
+	ClaudeRead = `(() => {
+  const norm = t => (t || '').replace(/\s+/g, ' ').trim();
+  const b = document.querySelector('button[data-testid="model-selector-dropdown"]');
+  if (!b) return JSON.stringify({ok: false, label: '', x: 0, y: 0});
+  const r = b.getBoundingClientRect();
+  const lab = (b.getAttribute('aria-label') || '').replace(/^Model:\s*/, '');
+  return JSON.stringify({ok: r.width > 0, label: norm(lab),
+    x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2)});
+})()`
+
+	// Mistral Work: one "Choose model" button whose text is the current mode.
+	MistralRead = `(() => {
+  const norm = t => (t || '').replace(/\s+/g, ' ').trim();
+  const b = [...document.querySelectorAll('button')]
+    .find(e => (e.getAttribute('aria-label') || '') === 'Choose model');
+  if (!b) return JSON.stringify({ok: false, label: '', x: 0, y: 0});
+  const r = b.getBoundingClientRect();
+  return JSON.stringify({ok: r.width > 0, label: norm(b.innerText || b.textContent),
+    x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2)});
+})()`
+
+	// Gemini: mode picker; aria-label "Open mode picker, currently Hydrogen".
+	GeminiRead = `(() => {
+  const norm = t => (t || '').replace(/\s+/g, ' ').trim();
+  const b = document.querySelector('button[aria-label^="Open mode picker"]');
+  if (!b) return JSON.stringify({ok: false, label: '', x: 0, y: 0});
+  const r = b.getBoundingClientRect();
+  return JSON.stringify({ok: r.width > 0, label: norm(b.innerText || b.textContent),
+    x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2)});
+})()`
+
+	// Claude hides older models behind "More models": focus + ArrowRight
+	// opens it; a plain click dismisses the whole menu.
+	ClaudeExpand = `(() => {
+  const e = [...document.querySelectorAll('[role="menuitemradio"], [role="menuitem"], [role="option"]')]
+    .find(x => (x.innerText || '').trim().startsWith('More models'));
+  if (!e) return JSON.stringify({ok: false});
+  e.focus();
+  e.dispatchEvent(new KeyboardEvent('keydown', {key: 'ArrowRight', code: 'ArrowRight', bubbles: true}));
+  return JSON.stringify({ok: true});
+})()`
+)
+
+// Reads maps site to its picker-read script.
+var Reads = map[string]string{
+	"chatgpt": Read, "claude": ClaudeRead, "mistral": MistralRead, "gemini": GeminiRead,
+}
+
+// Menus maps site to its open-menu script (the same menu everywhere today).
+var Menus = map[string]string{
+	"chatgpt": Menu, "claude": Menu, "mistral": Menu, "gemini": Menu,
+}
+
+// Tab is what Switch needs of a tab: evaluate a script, and drive CDP.
+// tabdriver.Tab satisfies it.
+type Tab interface {
+	JS(expression string) (any, error)
+	CDP(method string, params map[string]any) (any, error)
+}
+
+// BridgeHealth is the bridge health URL (DIA_BRIDGE_HEALTH wins).
+var BridgeHealth = bridgeHealthURL()
+
+func bridgeHealthURL() string {
+	if v := os.Getenv("DIA_BRIDGE_HEALTH"); v != "" {
+		return v
+	}
+	return "http://127.0.0.1:9777/health"
+}
+
+// BridgeReady asks whether an extension is actually polling the bridge. A
+// dead bridge must not hang a picker.
+func BridgeReady(timeout time.Duration) bool {
+	if timeout <= 0 {
+		timeout = 500 * time.Millisecond
+	}
+	client := &http.Client{Transport: &http.Transport{Proxy: nil}, Timeout: timeout}
+	resp, err := client.Get(BridgeHealth)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return false
+	}
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.UseNumber()
+	var state map[string]any
+	if err := dec.Decode(&state); err != nil {
+		return false
+	}
+	ok, _ := state["ok"].(bool)
+	count, has := tabdriver.Count(state["pollers"])
+	return ok && has && count > 0
+}
+
+// Attach returns a tab handle for a known tab id, or nil. Never opens a tab.
+func Attach(tabID int) Tab {
+	if tabID == 0 || !BridgeReady(500*time.Millisecond) {
+		return nil
+	}
+	return &tabdriver.Tab{ID: tabID}
+}
+
+func jsString(tab Tab, script string) (string, error) {
+	value, err := tab.JS(script)
+	if err != nil {
+		return "", err
+	}
+	switch v := value.(type) {
+	case nil:
+		return "", nil
+	case string:
+		return v, nil
+	default:
+		b, err := json.Marshal(v)
+		if err != nil {
+			return "", err
+		}
+		return string(b), nil
+	}
+}
+
+// Page reads what the page's picker shows now, plus the value it maps to.
+func Page(tab Tab, site string) map[string]any {
+	script := Reads[site]
+	if script == "" {
+		script = Read
+	}
+	raw, err := jsString(tab, script)
+	if err != nil {
+		return map[string]any{"ok": false, "label": "", "matched": nil,
+			"why": fmt.Sprintf("the page could not be read (%T)", err)}
+	}
+	var state map[string]any
+	if err := json.Unmarshal([]byte(rawOrEmpty(raw)), &state); err != nil || state == nil {
+		return map[string]any{"ok": false, "label": "", "matched": nil, "why": "the page said nothing"}
+	}
+	label, _ := state["label"].(string)
+	if label == "" {
+		if labels, isList := state["labels"].([]any); isList && len(labels) > 0 {
+			if first, isStr := labels[0].(string); isStr {
+				state["label"] = first
+				label = first
+			}
+		}
+	}
+	if matched, ok := Match(label, site); ok {
+		state["matched"] = matched
+	} else {
+		state["matched"] = nil
+	}
+	return state
+}
+
+func rawOrEmpty(raw string) string {
+	if strings.TrimSpace(raw) == "" {
+		return "{}"
+	}
+	return raw
+}
+
+func coord(state map[string]any, key string) float64 {
+	switch v := state[key].(type) {
+	case float64:
+		return v
+	case int:
+		return float64(v)
+	case json.Number:
+		f, _ := v.Float64()
+		return f
+	}
+	return 0
+}
+
+// SwitchSleep paces the page clicks. Tests replace it with a no-op.
+var SwitchSleep = func(d time.Duration) { time.Sleep(d) }
+
+// SwitchResult says exactly what a switch did. Applied is true only when a
+// second read of the page showed the requested model.
+type SwitchResult struct {
+	Value   string `json:"value"`
+	Applied bool   `json:"applied"`
+	Truth   string `json:"truth"`
+	Page    string `json:"page"`
+	Why     string `json:"why"`
+}
+
+// click drives a real mouse press/release: a synthetic DOM click is ignored
+// by the popover; a real input event is not.
+func click(tab Tab, x, y float64) error {
+	for _, kind := range []string{"mousePressed", "mouseReleased"} {
+		if _, err := tab.CDP("Input.dispatchMouseEvent", map[string]any{
+			"type": kind, "x": x, "y": y, "button": "left", "clickCount": 1,
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func dismiss(tab Tab) {
+	for _, kind := range []string{"keyDown", "keyUp"} {
+		_, _ = tab.CDP("Input.dispatchKeyEvent", map[string]any{
+			"type": kind, "key": "Escape", "code": "Escape",
+			"windowsVirtualKeyCode": 27, "nativeVirtualKeyCode": 27,
+		})
+	}
+}
+
+// Switch moves the page's own picker to value and re-reads it. tab may be nil.
+func Switch(value string, tab Tab, site string) SwitchResult {
+	out := SwitchResult{Value: value, Applied: false, Truth: "recorded_only"}
+	who := siteName(site)
+	cat := Catalog(site)
+	var entry *Entry
+	for i := range cat {
+		if cat[i].Value == value {
+			entry = &cat[i]
+			break
+		}
+	}
+	if entry == nil {
+		out.Why = fmt.Sprintf("no such model for %s: %q", who, value)
+		return out
+	}
+	if tab == nil {
+		out.Why = fmt.Sprintf("no %s tab is attached to this session", who)
+		return out
+	}
+
+	before := Page(tab, site)
+	if label, ok := before["label"].(string); ok {
+		out.Page = label
+	}
+	if okFlag, _ := before["ok"].(bool); !okFlag {
+		if why, ok := before["why"].(string); ok && why != "" {
+			out.Why = why
+		} else {
+			out.Why = "the page has no model picker"
+		}
+		return out
+	}
+	if matched, _ := before["matched"].(string); matched == value {
+		out.Applied, out.Truth, out.Why = true, "page", "the page already shows it"
+		return out
+	}
+	if site == "chatgpt" && value == DefaultModel {
+		shown := out.Page
+		if shown == "" {
+			shown = "its own model"
+		}
+		out.Why = "the page has no Auto entry; it shows " + shown
+		return out
+	}
+	if strings.Contains(strings.ToLower(entry.Description), "locked") {
+		out.Why = fmt.Sprintf("the page offers %s only locked on this plan", entry.Name)
+		return out
+	}
+	bx, by := coord(before, "x"), coord(before, "y")
+	if bx == 0 || by == 0 {
+		out.Why = "the page's model picker is not on screen"
+		return out
+	}
+
+	items := func() ([]map[string]any, error) {
+		script := Menus[site]
+		if script == "" {
+			script = Menu
+		}
+		raw, err := jsString(tab, script)
+		if err != nil {
+			return nil, err
+		}
+		var doc struct {
+			Items []map[string]any `json:"items"`
+		}
+		if err := json.Unmarshal([]byte(rawOrEmpty(raw)), &doc); err != nil {
+			return nil, err
+		}
+		return doc.Items, nil
+	}
+	hit := func(list []map[string]any) map[string]any {
+		for _, it := range list {
+			text, _ := it["text"].(string)
+			if matched, ok := Match(text, site); ok && matched == value &&
+				coord(it, "x") != 0 && coord(it, "y") != 0 {
+				return it
+			}
+		}
+		return nil
+	}
+
+	if err := func() error {
+		if err := click(tab, bx, by); err != nil {
+			return err
+		}
+		SwitchSleep(600 * time.Millisecond)
+		list, err := items()
+		if err != nil {
+			return err
+		}
+		found := hit(list)
+		if found == nil && site == "claude" {
+			if _, err := jsString(tab, ClaudeExpand); err == nil {
+				SwitchSleep(700 * time.Millisecond)
+				if list2, err2 := items(); err2 == nil {
+					found = hit(list2)
+				}
+			}
+		}
+		if found == nil {
+			dismiss(tab)
+			out.Why = fmt.Sprintf("the page does not offer %s", entry.Name)
+			return errNotOffered
+		}
+		if text, _ := found["text"].(string); Locked(text) {
+			dismiss(tab)
+			out.Why = fmt.Sprintf("the page offers %s only locked on this plan", entry.Name)
+			return errNotOffered
+		}
+		if err := click(tab, coord(found, "x"), coord(found, "y")); err != nil {
+			return err
+		}
+		SwitchSleep(800 * time.Millisecond)
+		after := Page(tab, site)
+		if label, ok := after["label"].(string); ok && label != "" {
+			out.Page = label
+		}
+		if matched, _ := after["matched"].(string); matched == value {
+			out.Applied, out.Truth, out.Why = true, "page", "the page took the choice"
+		} else {
+			shown := out.Page
+			if shown == "" {
+				shown = "another model"
+			}
+			out.Why = "the page did not take the choice; it still shows " + shown
+		}
+		return nil
+	}(); err != nil && err != errNotOffered {
+		out.Why = fmt.Sprintf("the page could not be driven (%T)", err)
+		dismiss(tab)
+	}
+	return out
+}
+
+var errNotOffered = fmt.Errorf("not offered")

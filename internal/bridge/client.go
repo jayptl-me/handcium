@@ -1,0 +1,248 @@
+package bridge
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/jayptl-me/handcium/internal/bridgecommand"
+)
+
+// Poster sends one JSON payload to a bridge path and returns the decoded
+// answer. It is the injectable inside Call so the retry rule is testable
+// without a server.
+type Poster func(path string, payload map[string]any, timeout time.Duration) map[string]any
+
+// Post sends payload to path with the bridge token and no proxy. A refusal
+// body (409/403) is returned as the answer, with ok/error filled in when the
+// bridge left them out: throwing the body away would turn "wait until
+// inflight 0" into an error the caller cannot act on.
+func (s *Server) Post(path string, payload map[string]any, timeout time.Duration) map[string]any {
+	body := marshalJSON(payload)
+	url := strings.TrimRight(s.cfg.BaseURL, "/") + path
+	ctx := context.Background()
+	if timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+	if err != nil {
+		return map[string]any{"ok": false, "error": err.Error()}
+	}
+	req.Header.Set("content-type", "application/json")
+	bridgecommand.SetTokenHeader(req, s.cfg.Token)
+	resp, err := s.httpClient().Do(req)
+	if err != nil {
+		return map[string]any{"ok": false, "error": err.Error()}
+	}
+	defer resp.Body.Close()
+	data, _ := io.ReadAll(resp.Body)
+	var m map[string]any
+	if len(bytes.TrimSpace(data)) > 0 {
+		_ = json.Unmarshal(data, &m)
+	}
+	if resp.StatusCode >= 400 {
+		if m == nil {
+			m = map[string]any{}
+		}
+		if _, ok := m["ok"]; !ok {
+			m["ok"] = false
+		}
+		if _, ok := m["error"]; !ok {
+			m["error"] = fmt.Sprintf("bridge refused the request (HTTP %d)", resp.StatusCode)
+		}
+		return m
+	}
+	if m == nil {
+		m = map[string]any{}
+	}
+	return m
+}
+
+// Call sends one command, with the one safe re-send: a command the bridge
+// proves never started (started:false, withdrawn:true on a timeout) goes
+// again exactly once, as a new command with a fresh id. A command that may
+// have run is never sent again.
+func Call(post Poster, cmd map[string]any, timeout time.Duration) map[string]any {
+	payload := map[string]any{"cmd": cmd, "timeout": timeout.Seconds()}
+	res := post("/request", payload, timeout+10*time.Second)
+	if !truthy(res["ok"]) {
+		if started, ok := res["started"].(bool); ok && !started && truthy(res["withdrawn"]) &&
+			strings.Contains(asString(res["error"]), "timeout waiting for extension") {
+			res = post("/request", payload, timeout+10*time.Second)
+		}
+	}
+	return res
+}
+
+func truthy(v any) bool {
+	b, ok := v.(bool)
+	return ok && b
+}
+
+// Call sends cmd through this server's Poster (or its real Post).
+func (s *Server) Call(cmd map[string]any, timeout time.Duration) map[string]any {
+	post := s.cfg.Poster
+	if post == nil {
+		post = s.Post
+	}
+	return Call(post, cmd, timeout)
+}
+
+const usage = `Dia Live Bridge — local half.
+
+One process, two roles:
+  * serves the extension: GET /cmd (long-poll for work), POST /result, POST /report
+  * serves callers/agents: POST /request (send a command, block for its result)
+
+Run it in the background, then drive it:
+    bridge serve
+    bridge cmd list_tabs
+    bridge cmd eval '{"expression": "document.title"}'
+    bridge shot /tmp/shot.png
+
+Commands understood by the extension: status, list_tabs, attach, detach, eval, cdp,
+navigate, snapshot, click, click_text, fill, network, body, console, shot.
+
+Every command path requires the x-bridge-token header matching .bridge-token.
+No CORS headers are sent.`
+
+func indentJSON(v any) string {
+	data, err := json.MarshalIndent(v, "", " ")
+	if err != nil {
+		return "{}"
+	}
+	return string(data)
+}
+
+func truncate(s string, n int) string {
+	if len(s) > n {
+		return s[:n]
+	}
+	return s
+}
+
+// Main is the bridge CLI: serve | cmd <type> [json] | shot [file] | eval <expr>.
+// It fails closed on a missing token before anything else, like the Python
+// import-time load did. Exit codes: 0 ok, 1 command/token failure, 2 usage.
+func Main(args []string, cfg Config, stdout, stderr io.Writer) int {
+	out := stdout
+	if out == nil {
+		out = os.Stdout
+	}
+	errW := stderr
+	if errW == nil {
+		errW = os.Stderr
+	}
+	if cfg.Out == nil {
+		cfg.Out = out
+	}
+	tok, path, err := resolveToken(cfg)
+	if err != nil {
+		fmt.Fprintln(errW, err)
+		return 1
+	}
+	cfg.Token = tok
+	cfg.TokenPath = path
+	cfg = cfg.withDefaults()
+	srv := &Server{cfg: cfg}
+
+	if len(args) < 2 || args[1] == "-h" || args[1] == "--help" || args[1] == "help" {
+		fmt.Fprintln(out, usage)
+		return 0
+	}
+	mode := args[1]
+	switch mode {
+	case "serve":
+		full, nerr := New(cfg)
+		if nerr != nil {
+			fmt.Fprintln(errW, nerr)
+			return 1
+		}
+		if serr := full.Serve(); serr != nil {
+			return 1
+		}
+		return 0
+	case "cmd":
+		if len(args) < 3 {
+			fmt.Fprintln(out, "usage: bridge cmd <type> [json-args]")
+			return 2
+		}
+		cmd := map[string]any{"type": args[2]}
+		if len(args) > 3 {
+			var extra map[string]any
+			if err := json.Unmarshal([]byte(args[3]), &extra); err != nil {
+				fmt.Fprintln(out, err.Error())
+				return 1
+			}
+			for k, v := range extra {
+				cmd[k] = v
+			}
+		}
+		res := srv.Call(cmd, cfg.CallWait)
+		fmt.Fprintln(out, truncate(indentJSON(res), 6000))
+		if truthy(res["ok"]) {
+			return 0
+		}
+		return 1
+	case "shot":
+		name := "shot.png"
+		if len(args) > 2 {
+			name = args[2]
+		}
+		ext := strings.TrimPrefix(filepath.Ext(name), ".")
+		if ext == "" {
+			ext = "png"
+		}
+		res := srv.Call(map[string]any{"type": "shot", "format": ext}, cfg.CallWait)
+		if !truthy(res["ok"]) {
+			fmt.Fprintln(out, string(marshalJSON(res)))
+			return 1
+		}
+		b64 := ""
+		if result, ok := res["result"].(map[string]any); ok {
+			b64 = asString(result["base64"])
+		}
+		raw, derr := base64.StdEncoding.DecodeString(b64)
+		if derr != nil {
+			raw, derr = base64.RawStdEncoding.DecodeString(b64)
+		}
+		if derr != nil {
+			fmt.Fprintln(out, string(marshalJSON(res)))
+			return 1
+		}
+		if werr := os.WriteFile(name, raw, 0o644); werr != nil {
+			fmt.Fprintln(errW, werr)
+			return 1
+		}
+		fmt.Fprintf(out, "saved %s (%d bytes)\n", name, len(raw))
+		return 0
+	case "eval":
+		if len(args) < 3 {
+			fmt.Fprintln(out, "usage: bridge eval <expression>")
+			return 2
+		}
+		res := srv.Call(map[string]any{"type": "eval", "expression": args[2]}, cfg.CallWait)
+		v := res["result"]
+		if v == nil {
+			v = res
+		}
+		fmt.Fprintln(out, truncate(indentJSON(v), 6000))
+		if truthy(res["ok"]) {
+			return 0
+		}
+		return 1
+	default:
+		fmt.Fprintf(out, "unknown mode: %s\n", mode)
+		return 2
+	}
+}
