@@ -272,6 +272,56 @@ func TestRefreshSiteCompleteAfterSubmenu(t *testing.T) {
 	}
 }
 
+// loadingTab answers the page read with "not yet" until the scripted
+// number of attempts has passed, then behaves like menuTab.
+type loadingTab struct {
+	menuTab
+	notYet int
+}
+
+func (l *loadingTab) JS(script string) (any, error) {
+	if strings.Contains(script, "menuitemradio") {
+		return l.menuTab.JS(script)
+	}
+	if l.notYet > 0 {
+		l.notYet--
+		return `{"ok":false,"why":"still loading"}`, nil
+	}
+	return l.menuTab.JS(script)
+}
+
+func TestRefreshSiteWaitsForThePicker(t *testing.T) {
+	SwitchSleep = func(time.Duration) {}
+	old := PickerWait
+	PickerWait = time.Second
+	defer func() { PickerWait = old }()
+	tab := &loadingTab{
+		notYet: 3,
+		menuTab: menuTab{
+			label: "6.2 High",
+			first: `{"ok":true,"items":[{"text":"GPT-6.2","lines":["GPT-6.2","Top menu"]}]}`,
+		},
+	}
+	entries, complete, err := RefreshSite(tab, "chatgpt")
+	if err != nil || !complete || len(entries) != 1 {
+		t.Fatalf("refresh after load: entries=%+v complete=%v err=%v", entries, complete, err)
+	}
+	if tab.notYet != 0 {
+		t.Fatalf("refresh did not wait the page out: %d reads left", tab.notYet)
+	}
+}
+
+func TestRefreshSiteGivesUpOnASilentPage(t *testing.T) {
+	SwitchSleep = func(d time.Duration) { time.Sleep(10 * time.Millisecond) }
+	old := PickerWait
+	PickerWait = 40 * time.Millisecond
+	defer func() { PickerWait = old }()
+	tab := &loadingTab{notYet: 1000}
+	if _, _, err := RefreshSite(tab, "chatgpt"); err == nil {
+		t.Fatal("a page that never shows its picker must be an error")
+	}
+}
+
 func TestRefreshSiteRefusesNoPicker(t *testing.T) {
 	SwitchSleep = func(time.Duration) {}
 	tab := &menuTab{first: `{"ok":true,"items":[]}`}

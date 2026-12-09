@@ -159,13 +159,9 @@ func StaticValues(site string) []string {
 // menu produced nothing, so the caller unions the built-in list instead of
 // replacing it. The picker is dismissed before returning.
 func RefreshSite(tab Tab, site string) (entries []Entry, complete bool, err error) {
-	page := Page(tab, site)
-	if ok, _ := page["ok"].(bool); !ok {
-		why, _ := page["why"].(string)
-		if why == "" {
-			why = "the page has no model picker"
-		}
-		return nil, false, fmt.Errorf("%s", why)
+	page, err := awaitPicker(tab, site)
+	if err != nil {
+		return nil, false, err
 	}
 	x, y := coord(page, "x"), coord(page, "y")
 	if x == 0 || y == 0 {
@@ -198,6 +194,31 @@ func RefreshSite(tab Tab, site string) (entries []Entry, complete bool, err erro
 		return nil, complete, fmt.Errorf("the page's menu showed no models")
 	}
 	return entries, complete, nil
+}
+
+// PickerWait is how long a freshly claimed tab may take to show its model
+// picker. Test stubs shorten it; a real cold page loads in seconds.
+var PickerWait = 40 * time.Second
+
+// awaitPicker polls the page until its model picker is on screen. A tab
+// claimed a moment ago is still loading; reading it at once is the bug
+// this wait exists to prevent.
+func awaitPicker(tab Tab, site string) (map[string]any, error) {
+	deadline := time.Now().Add(PickerWait)
+	for {
+		page := Page(tab, site)
+		if ok, _ := page["ok"].(bool); ok {
+			return page, nil
+		}
+		if time.Now().After(deadline) {
+			why, _ := page["why"].(string)
+			if why == "" {
+				why = "the page has no model picker"
+			}
+			return nil, fmt.Errorf("%s after %s", why, PickerWait)
+		}
+		SwitchSleep(500 * time.Millisecond)
+	}
 }
 
 // menuRows reads the open menu and returns one string per row, its lines
