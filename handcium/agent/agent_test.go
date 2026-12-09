@@ -43,8 +43,13 @@ func stubServer(t *testing.T) (*Server, *bytes.Buffer) {
 	srv := NewServer(&buf)
 	srv.StatePath = filepath.Join(dir, "state.json")
 	srv.Catalog = func(site string) []Model {
-		if site == "claude" {
+		switch site {
+		case "claude":
 			return []Model{{Slug: "sonnet-5-5", Label: "Sonnet 5.5", Description: "page default"}}
+		case "gemini":
+			return []Model{{Slug: "auto", Label: "Auto", Description: "adapts to your needs"}}
+		case "mistral":
+			return []Model{{Slug: "fast", Label: "Fast", Description: "get answers fast"}}
 		}
 		return []Model{
 			{Slug: "auto", Label: "Auto", Description: "the page's own default"},
@@ -52,8 +57,11 @@ func stubServer(t *testing.T) (*Server, *bytes.Buffer) {
 		}
 	}
 	srv.DefaultModel = func(site string) string {
-		if site == "claude" {
+		switch site {
+		case "claude":
 			return "sonnet-5-5"
+		case "mistral":
+			return "fast"
 		}
 		return "auto"
 	}
@@ -177,11 +185,29 @@ func TestSessionNewServesCatalog(t *testing.T) {
 		t.Fatalf("model currentValue = %v", modelOpt["currentValue"])
 	}
 	opts := modelOpt["options"].([]any)
-	if len(opts) != 2 {
+	// One combined picker: chatgpt bare slugs, other sites prefixed.
+	if len(opts) != 5 {
 		t.Fatalf("model options = %v", opts)
 	}
 	if opts[1].(map[string]any)["value"] != "gpt-x" {
 		t.Fatalf("second model = %v", opts[1])
+	}
+	byValue := map[string]map[string]any{}
+	for _, o := range opts {
+		om := o.(map[string]any)
+		byValue[om["value"].(string)] = om
+	}
+	if byValue["claude:sonnet-5-5"] == nil || byValue["claude:sonnet-5-5"]["name"] != "Claude Sonnet 5.5" {
+		t.Fatalf("claude picker row = %v", byValue["claude:sonnet-5-5"])
+	}
+	if byValue["gemini:auto"] == nil || byValue["gemini:auto"]["name"] != "Gemini Auto" {
+		t.Fatalf("gemini picker row = %v", byValue["gemini:auto"])
+	}
+	if byValue["mistral:fast"] == nil || byValue["mistral:fast"]["name"] != "Mistral Fast" {
+		t.Fatalf("mistral picker row = %v", byValue["mistral:fast"])
+	}
+	if byValue["auto"] == nil || byValue["auto"]["name"] != "Instant" {
+		t.Fatalf("chatgpt default picker row = %v", byValue["auto"])
 	}
 	effOpts := effortOpt["options"].([]any)
 	if len(effOpts) != 3 || effortOpt["currentValue"] != "standard" {
@@ -258,5 +284,94 @@ func TestSetConfigOptionValidation(t *testing.T) {
 	m := findID(msgs, 1)
 	if m == nil || m.Error == nil || m.Error["code"] != float64(-32001) {
 		t.Fatalf("unknown session = %+v, want -32001", m)
+	}
+}
+
+func modelCurrentValue(t *testing.T, m *rpcMsg) string {
+	t.Helper()
+	if m == nil || m.Result == nil {
+		t.Fatalf("no result: %+v", m)
+	}
+	for _, o := range m.Result["configOptions"].([]any) {
+		om := o.(map[string]any)
+		if om["category"] == "model" {
+			return om["currentValue"].(string)
+		}
+	}
+	t.Fatalf("no model option in %+v", m.Result["configOptions"])
+	return ""
+}
+
+func TestSetModelOptionCrossSiteAndLegacy(t *testing.T) {
+	srv, buf := stubServer(t)
+	srv.HandleLine(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}}`)
+	srv.HandleLine(`{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp/proj"}}`)
+	sessID := findID(decodeLines(t, buf), 2).Result["sessionId"].(string)
+
+	setModel := func(id float64, value string) *rpcMsg {
+		line, _ := json.Marshal(map[string]any{
+			"jsonrpc": "2.0", "id": id, "method": "session/set_config_option",
+			"params": map[string]any{"sessionId": sessID, "configId": "model", "value": value},
+		})
+		srv.HandleLine(string(line))
+		return findID(decodeLines(t, buf), id)
+	}
+
+	// A site-prefixed picker value binds the session to that site and
+	// persists it for the next fresh process.
+	m := setModel(3, "gemini:auto")
+	if m.Error != nil {
+		t.Fatalf("gemini:auto refused: %+v", m.Error)
+	}
+	if got := modelCurrentValue(t, m); got != "gemini:auto" {
+		t.Fatalf("currentValue = %q want gemini:auto", got)
+	}
+	entry := entryOf(srv.loadState(), sessID)
+	if entry == nil || entry["site"] != "gemini" || entry["model"] != "auto" {
+		t.Fatalf("persisted entry = %v want site=gemini model=auto", entry)
+	}
+
+	// A bare slug only chatgpt offers rebinds a gemini-bound session
+	// to chatgpt: picking across the combined list always lands.
+	m = setModel(4, "gpt-x")
+	if m == nil || m.Error != nil {
+		t.Fatalf("bare gpt-x on gemini session refused: %+v", m)
+	}
+	if got := modelCurrentValue(t, m); got != "gpt-x" {
+		t.Fatalf("bare gpt-x currentValue = %q want gpt-x", got)
+	}
+	if entry := entryOf(srv.loadState(), sessID); entry == nil || entry["site"] != "chatgpt" {
+		t.Fatalf("entry after bare gpt-x = %v want site=chatgpt", entry)
+	}
+	// Bare claude slug binds claude the same way.
+	m = setModel(5, "sonnet-5-5")
+	if m == nil || m.Error != nil {
+		t.Fatalf("bare sonnet-5-5 refused: %+v", m)
+	}
+	if got := modelCurrentValue(t, m); got != "claude:sonnet-5-5" {
+		t.Fatalf("bare sonnet currentValue = %q want claude:sonnet-5-5", got)
+	}
+	// Unknown prefixed slug is refused.
+	m = setModel(6, "claude:nope")
+	if m == nil || m.Error == nil || m.Error["code"] != float64(-32602) {
+		t.Fatalf("claude:nope = %+v want -32602", m)
+	}
+
+	// Bare legacy value on a fresh (chatgpt) session still works.
+	srv2, buf2 := stubServer(t)
+	srv2.HandleLine(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}}`)
+	srv2.HandleLine(`{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp/proj"}}`)
+	sess2 := findID(decodeLines(t, buf2), 2).Result["sessionId"].(string)
+	line, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0", "id": 3, "method": "session/set_config_option",
+		"params": map[string]any{"sessionId": sess2, "configId": "model", "value": "gpt-x"},
+	})
+	srv2.HandleLine(string(line))
+	m2 := findID(decodeLines(t, buf2), 3)
+	if m2 == nil || m2.Error != nil {
+		t.Fatalf("bare gpt-x refused: %+v", m2)
+	}
+	if got := modelCurrentValue(t, m2); got != "gpt-x" {
+		t.Fatalf("bare currentValue = %q want gpt-x", got)
 	}
 }

@@ -2,7 +2,6 @@ package agent
 
 import (
 	"encoding/json"
-	"fmt"
 	"os"
 	"strings"
 	"sync"
@@ -285,6 +284,86 @@ func (s *Server) sessionValue(entry map[string]any, site string) string {
 	return v
 }
 
+// currentModel is the session's chosen slug if set, else the stored
+// entry's, else the site default.
+func (s *Server) currentModel(sess *Session, site string) string {
+	if sess != nil && sess.Model != "" {
+		return sess.Model
+	}
+	return s.sessionValue(nil, site)
+}
+
+// siteOrder is the picker order across sites: ChatGPT first (the
+// default probe site), then the rest.
+var siteOrder = []string{"chatgpt", "claude", "gemini", "mistral"}
+
+// unionForm is one picker's model value: chatgpt keeps its bare slug
+// (stored selections predate prefixes), other sites are prefixed so
+// slugs never collide in the one T3 picker list.
+func unionForm(site, slug string) string {
+	if site == "chatgpt" || site == "" {
+		return slug
+	}
+	return site + ":" + slug
+}
+
+// parseUnionValue splits a picker value into site and slug. Bare
+// legacy values report ok=false and keep the session's own site.
+func parseUnionValue(value string) (string, string, bool) {
+	i := strings.Index(value, ":")
+	if i <= 0 || i == len(value)-1 {
+		return "", value, false
+	}
+	site, slug := value[:i], value[i+1:]
+	if _, known := siteDisplayNames[site]; !known {
+		return "", value, false
+	}
+	return site, slug, true
+}
+
+// pickerName is how a catalog row reads in the combined picker:
+// site-prefixed off ChatGPT; ChatGPT's page default reads Instant,
+// the name the page itself shows on every plan.
+func pickerName(site string, m Model) string {
+	if site == "chatgpt" {
+		if m.Slug == "auto" {
+			return "Instant"
+		}
+		return m.Label
+	}
+	if strings.HasPrefix(m.Label, siteDisplayName(site)+" ") {
+		return m.Label
+	}
+	return siteDisplayName(site) + " " + m.Label
+}
+
+// findSiteForSlug finds the one site whose catalog holds a bare slug.
+// Ambiguous slugs (auto lives on chatgpt and gemini) match nothing:
+// a bare auto keeps the session's own site.
+func (s *Server) findSiteForSlug(slug string) (string, bool) {
+	found := ""
+	for _, site := range siteOrder {
+		if s.modelKnown(site, slug) {
+			if found != "" {
+				return "", false
+			}
+			found = site
+		}
+	}
+	return found, found != ""
+}
+
+// unionValues lists every picker value across sites, in picker order.
+func (s *Server) unionValues() []string {
+	out := []string{}
+	for _, site := range siteOrder {
+		for _, m := range s.catalogFor(site) {
+			out = append(out, unionForm(site, m.Slug))
+		}
+	}
+	return out
+}
+
 // ConfigOptions is the full option set — mode, model, effort — served on
 // session/new and in every config_option_update. The model description
 // says plainly when a choice is recorded-only (the page was not changed).
@@ -299,25 +378,26 @@ func (s *Server) ConfigOptions(mode, model, truth, effort, site string) []map[st
 	for _, v := range modeOrder {
 		modeOpts = append(modeOpts, map[string]any{"value": v, "name": modes[v][0], "description": modes[v][1]})
 	}
-	cat := s.catalogFor(site)
-	value := model
-	known := false
-	for _, m := range cat {
-		if m.Slug == value {
-			known = true
-		}
+	// The picker lists every site's models in one list: T3 probes with
+	// a site-less session, so serving only the probe site's catalog
+	// would hide Claude, Gemini and Mistral models entirely. A
+	// site-prefixed current value wins over the session site.
+	if pSite, pSlug, ok := parseUnionValue(model); ok {
+		site, model = pSite, pSlug
 	}
-	if !known {
+	value := model
+	if !s.modelKnown(site, value) {
 		value = s.defaultModelFor(site)
 	}
-	who := siteDisplayName(site)
-	description := fmt.Sprintf("Which %s model answers this thread. The %s page confirms it.", who, who)
+	description := "Which model answers this thread, on ChatGPT, Claude, Gemini or Mistral. The site's page confirms it."
 	if truth == "recorded_only" {
-		description = fmt.Sprintf("Which %s model answers this thread. This one is recorded here; the %s page was not changed, so the page still decides.", who, who)
+		description = "Which model answers this thread. This one is recorded here; the page was not changed, so the page still decides."
 	}
 	modelOpts := []any{}
-	for _, m := range cat {
-		modelOpts = append(modelOpts, map[string]any{"value": m.Slug, "name": m.Label, "description": m.Description})
+	for _, pickerSite := range siteOrder {
+		for _, m := range s.catalogFor(pickerSite) {
+			modelOpts = append(modelOpts, map[string]any{"value": unionForm(pickerSite, m.Slug), "name": pickerName(pickerSite, m), "description": m.Description})
+		}
 	}
 	effortOpts := []any{}
 	for _, v := range effortOrder {
@@ -327,7 +407,7 @@ func (s *Server) ConfigOptions(mode, model, truth, effort, site string) []map[st
 		{"configId": "mode", "name": "Mode", "category": "mode", "type": "select",
 			"currentValue": mode, "options": modeOpts},
 		{"configId": "model", "name": "Model", "description": description, "category": "model",
-			"type": "select", "currentValue": value, "options": modelOpts},
+			"type": "select", "currentValue": unionForm(site, value), "options": modelOpts},
 		{"configId": "effort", "name": "Effort",
 			"description": "How long this lane waits for a slow page before it hands back what the page has. It does not change the model.",
 			"category":    "thought_level", "type": "select",

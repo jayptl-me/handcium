@@ -443,7 +443,7 @@ func (s *Server) notifyConfig(sessionID string, sess *Session) {
 	site := s.SessionSite(sessionID, nil)
 	s.update(sessionID, map[string]any{
 		"sessionUpdate": "config_option_update",
-		"configOptions": s.ConfigOptions(sess.Mode, s.sessionValue(nil, site), sess.ModelTruth,
+		"configOptions": s.ConfigOptions(sess.Mode, s.currentModel(sess, site), sess.ModelTruth,
 			s.effortValue(sessionID, nil), site),
 	})
 }
@@ -476,7 +476,7 @@ func (s *Server) setConfigOption(rid json.RawMessage, params map[string]any) {
 		s.stateUpdate(sessionID, map[string]any{"effort": value}, nil)
 		s.logf("session/set_config_option %s: effort -> %s", sessionID, value)
 		site := s.SessionSite(sessionID, nil)
-		opts := s.ConfigOptions(s.sessionMode(sessionID), s.sessionValue(nil, site), sess.ModelTruth, value, site)
+		opts := s.ConfigOptions(s.sessionMode(sessionID), s.currentModel(sess, site), sess.ModelTruth, value, site)
 		s.result(rid, map[string]any{"configOptions": opts})
 		s.update(sessionID, map[string]any{"sessionUpdate": "config_option_update", "configOptions": opts})
 	case "model":
@@ -489,7 +489,7 @@ func (s *Server) setConfigOption(rid json.RawMessage, params map[string]any) {
 		sess.Mode = value
 		site := s.SessionSite(sessionID, nil)
 		s.logf("session/set_config_option %s: mode -> %s", sessionID, value)
-		opts := s.ConfigOptions(value, s.sessionValue(nil, site), sess.ModelTruth, s.effortValue(sessionID, nil), site)
+		opts := s.ConfigOptions(value, s.currentModel(sess, site), sess.ModelTruth, s.effortValue(sessionID, nil), site)
 		s.result(rid, map[string]any{"configOptions": opts})
 		s.update(sessionID, map[string]any{"sessionUpdate": "config_option_update", "configOptions": opts})
 	}
@@ -498,8 +498,21 @@ func (s *Server) setConfigOption(rid json.RawMessage, params map[string]any) {
 func (s *Server) setModelOption(rid json.RawMessage, sess *Session, value string) {
 	sessionID := sess.ID
 	site := s.SessionSite(sessionID, nil)
-	if !s.modelKnown(site, value) {
-		s.errorResp(rid, -32602, fmt.Sprintf("no such model for %s: %q; the models are %v", site, value, s.modelValues(site)))
+	slug := value
+	// A site-prefixed picker value binds the session to that site.
+	// A bare value keeps the session's site when it offers the slug;
+	// otherwise a slug only one site offers (every picker row but the
+	// shared auto) binds that site, so picking across the combined
+	// list always lands somewhere honest.
+	if pSite, pSlug, ok := parseUnionValue(value); ok {
+		site, slug = pSite, pSlug
+	} else if !s.modelKnown(site, slug) {
+		if foundSite, ok := s.findSiteForSlug(slug); ok {
+			site = foundSite
+		}
+	}
+	if !s.modelKnown(site, slug) {
+		s.errorResp(rid, -32602, fmt.Sprintf("no such model: %q; the models are %v", value, s.unionValues()))
 		return
 	}
 	ctx := s.baseCtx()
@@ -516,7 +529,7 @@ func (s *Server) setModelOption(rid json.RawMessage, sess *Session, value string
 	}
 	var got SwitchResult
 	if s.SwitchModel != nil {
-		got = s.SwitchModel(ctx, site, value, tab)
+		got = s.SwitchModel(ctx, site, slug, tab)
 	} else {
 		got = SwitchResult{Applied: false, Truth: "recorded_only",
 			Reason: "model switching is not wired in this process", Label: ""}
@@ -528,10 +541,14 @@ func (s *Server) setModelOption(rid json.RawMessage, sess *Session, value string
 			got.Truth = "recorded_only"
 		}
 	}
-	sess.Model = value
+	sess.Site = site
+	sess.Model = slug
 	sess.ModelTruth = got.Truth
-	s.logf("session/set_config_option %s: model -> %s (%s: %s; page %q)", sessionID, value, got.Truth, got.Reason, got.Label)
-	opts := s.ConfigOptions(s.sessionMode(sessionID), value, got.Truth, s.effortValue(sessionID, nil), site)
+	// Persist site+model: T3 spawns a fresh process per turn, and the
+	// prompt path reads the site from this entry.
+	s.stateUpdate(sessionID, map[string]any{"model": slug, "site": site}, nil)
+	s.logf("session/set_config_option %s: model -> %s (%s: %s; page %q)", sessionID, unionForm(site, slug), got.Truth, got.Reason, got.Label)
+	opts := s.ConfigOptions(s.sessionMode(sessionID), slug, got.Truth, s.effortValue(sessionID, nil), site)
 	s.result(rid, map[string]any{"configOptions": opts})
 	s.update(sessionID, map[string]any{"sessionUpdate": "config_option_update", "configOptions": opts})
 }
