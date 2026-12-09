@@ -15,6 +15,10 @@ Branch: agent/handcium-go (lane). Research:
 3. Spawn paths outside T3 (launchd bridge, Hermes MCP) point at the same
    binary path T3 uses, so one state file serves every process and no
    spawn hits the guard-killed main-checkout path. (Config edits, no code.)
+4. Model list refresh (Jay's pick 9 Dec, option A): `handcium models refresh`
+   reads each site's own menu through the Dia bridge, writes a dated cache;
+   `session/new` serves the cache over the static catalogs, static as
+   fallback. One live read across the four sites proves the 36.
 
 ## Horizontals (underneath)
 
@@ -27,6 +31,12 @@ Branch: agent/handcium-go (lane). Research:
 - Config: launchd plist `ProgramArguments[0]` and Hermes dia MCP command
   repointed main-checkout path -> lane binary path; bridge restarted via
   launchctl kickstart.
+- `handcium/models/refresh.go` (new): read each site's menu with the existing
+  `Reads`/`Menus`/`ClaudeExpand` scripts, parse labels, write a dated cache
+  beside `state.json` (`HANDCIUM_MODELS_CACHE` override for tests).
+- `handcium/agent/state.go`: `catalogFor` merges cache rows over the static
+  catalog; cache wins per slug, static fills gaps; absent or unreadable cache
+  falls back to the static list.
 
 ## Tests-first / verification
 
@@ -37,6 +47,9 @@ Branch: agent/handcium-go (lane). Research:
 - Mini-arm: gofmt, `go test ./...` (full) then touched packages; darwin
   arm64 build; checksum-verified install; live ACP probes for picker
   count, cross-site picks, fresh-process mode read-back.
+- Refresh: a fake menu reader (no Dia tab) pins parse, merge and fallback;
+  a live probe on the installed bytes reads all four pages once and writes
+  the cache.
 
 ## Landing
 
