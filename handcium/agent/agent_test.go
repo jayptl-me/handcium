@@ -357,6 +357,36 @@ func TestSetModelOptionCrossSiteAndLegacy(t *testing.T) {
 		t.Fatalf("claude:nope = %+v want -32602", m)
 	}
 
+	// Bare auto on a claude-bound session binds chatgpt (the picker row
+	// it came from) instead of erroring as an ambiguous slug.
+	m = setModel(7, "auto")
+	if m == nil || m.Error != nil {
+		t.Fatalf("bare auto on claude session refused: %+v", m)
+	}
+	if got := modelCurrentValue(t, m); got != "auto" {
+		t.Fatalf("bare auto currentValue = %q want auto", got)
+	}
+	if entry := entryOf(srv.loadState(), sessID); entry == nil || entry["site"] != "chatgpt" || entry["model"] != "auto" {
+		t.Fatalf("entry after bare auto = %v want site=chatgpt model=auto", entry)
+	}
+
+	// Mode persists like effort: a fresh process (empty sess.Mode)
+	// still reads Read only from the stored entry.
+	modeLine, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0", "id": 8, "method": "session/set_config_option",
+		"params": map[string]any{"sessionId": sessID, "configId": "mode", "value": "read"},
+	})
+	srv.HandleLine(string(modeLine))
+	if entry := entryOf(srv.loadState(), sessID); entry == nil || entry["mode"] != "read" {
+		t.Fatalf("persisted mode entry = %v want mode=read", entry)
+	}
+	srv.mu.Lock()
+	srv.sessions[sessID].Mode = ""
+	srv.mu.Unlock()
+	if got := srv.sessionMode(sessID); got != "read" {
+		t.Fatalf("sessionMode after process reset = %q want read", got)
+	}
+
 	// Bare legacy value on a fresh (chatgpt) session still works.
 	srv2, buf2 := stubServer(t)
 	srv2.HandleLine(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}}`)

@@ -434,6 +434,9 @@ func (s *Server) applyMode(sessionID, value string) bool {
 	s.mu.Lock()
 	sess.Mode = value
 	s.mu.Unlock()
+	// Persist like effort: a fresh process next turn must keep
+	// Read only until Jay switches it back.
+	s.stateUpdate(sessionID, map[string]any{"mode": value}, nil)
 	s.logf("mode -> %s", value)
 	s.notifyConfig(sessionID, sess)
 	return true
@@ -487,6 +490,7 @@ func (s *Server) setConfigOption(rid json.RawMessage, params map[string]any) {
 			return
 		}
 		sess.Mode = value
+		s.stateUpdate(sessionID, map[string]any{"mode": value}, nil)
 		site := s.SessionSite(sessionID, nil)
 		s.logf("session/set_config_option %s: mode -> %s", sessionID, value)
 		opts := s.ConfigOptions(value, s.currentModel(sess, site), sess.ModelTruth, s.effortValue(sessionID, nil), site)
@@ -509,6 +513,12 @@ func (s *Server) setModelOption(rid json.RawMessage, sess *Session, value string
 	} else if !s.modelKnown(site, slug) {
 		if foundSite, ok := s.findSiteForSlug(slug); ok {
 			site = foundSite
+		} else if slug == "auto" {
+			// Bare auto is the picker's ChatGPT Instant row. On a
+			// site without auto (claude, mistral) it binds chatgpt
+			// instead of erroring; gemini-bound sessions keep
+			// gemini:auto via the known-slug branch above.
+			site = "chatgpt"
 		}
 	}
 	if !s.modelKnown(site, slug) {

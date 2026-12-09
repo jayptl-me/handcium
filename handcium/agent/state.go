@@ -417,11 +417,18 @@ func (s *Server) ConfigOptions(mode, model, truth, effort, site string) []map[st
 
 func (s *Server) sessionMode(sessionID string) string {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if sess := s.sessions[sessionID]; sess != nil && sess.Mode != "" {
-		return sess.Mode
+	v := ""
+	if sess := s.sessions[sessionID]; sess != nil {
+		v = sess.Mode
 	}
-	return defaultMode
+	s.mu.Unlock()
+	if v == "" {
+		v = strField(entryOf(s.loadState(), sessionID), "mode")
+	}
+	if _, ok := modes[v]; !ok {
+		return defaultMode
+	}
+	return v
 }
 
 func (s *Server) effortValue(sessionID string, entry map[string]any) string {
