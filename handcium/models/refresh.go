@@ -155,9 +155,10 @@ func StaticValues(site string) []string {
 }
 
 // RefreshSite opens the site's own picker on tab and reads every row it
-// shows. complete is false when a submenu row was present but its second
-// menu produced nothing, so the caller unions the built-in list instead of
-// replacing it. The picker is dismissed before returning.
+// shows. complete is true only when a submenu was actually opened and the
+// read covered every model this build already knows; the caller stores it
+// as metadata, and the picker always unions the built-in list. The picker
+// is dismissed before returning.
 func RefreshSite(tab Tab, site string) (entries []Entry, complete bool, err error) {
 	page, err := awaitPicker(tab, site)
 	if err != nil {
@@ -181,8 +182,25 @@ func RefreshSite(tab Tab, site string) (entries []Entry, complete bool, err erro
 		if _, err := jsString(tab, SubmenuExpand); err == nil {
 			SwitchSleep(700 * time.Millisecond)
 			if more, _, err2 := awaitMenu(tab, site); err2 == nil && len(more) > 0 {
+				// The submenu counts as open only when it showed a row the
+				// first read did not hold: a script that clicks the trigger
+				// but leaves the same menu on screen must not mark the read
+				// complete, or the built-in rows it failed to reveal would
+				// vanish from the picker.
+				seen := map[string]bool{}
+				for _, row := range rows {
+					seen[row] = true
+				}
+				for _, row := range dropped {
+					seen[row] = true
+				}
+				for _, row := range more {
+					if !seen[row] {
+						opened = true
+						break
+					}
+				}
 				rows = append(rows, more...)
-				opened = true
 			}
 		}
 		complete = opened
@@ -197,7 +215,30 @@ func RefreshSite(tab Tab, site string) (entries []Entry, complete bool, err erro
 		}
 		return nil, complete, fmt.Errorf("%s", why)
 	}
+	// A read is complete only when the page showed every model this
+	// build already knows for the site. A submenu that was still
+	// painting, or a page that hid a row, leaves the read partial, and
+	// the picker unions the built-ins so no model Jay can pick vanishes.
+	if complete && !coversCatalog(site, entries) {
+		complete = false
+	}
 	return entries, complete, nil
+}
+
+// coversCatalog reports whether a page read showed every built-in value
+// for the site. Completeness is only trusted when it covers what the
+// picker already offers.
+func coversCatalog(site string, entries []Entry) bool {
+	seen := make(map[string]bool, len(entries))
+	for _, e := range entries {
+		seen[e.Value] = true
+	}
+	for _, v := range StaticValues(site) {
+		if !seen[v] {
+			return false
+		}
+	}
+	return true
 }
 
 // MenuWait is how long a clicked picker may take to render its rows.
@@ -277,10 +318,11 @@ func AwaitComposer(tab Tab, selector string, limit time.Duration) bool {
 }
 
 // menuRows reads the open menu and returns one string per row, its lines
-// joined by newlines. When the popup carries radio rows (the model rows on
-// every site today), plain action rows that share it ("Upload files") are
-// dropped into `dropped`; a menu that offers no radio row at all keeps its
-// rows, so a site whose model rows are plain menuitems still reads.
+// joined by newlines. Radio rows are always models; a plain menuitem is
+// kept only when its lines read like a model (looksLikeModelRow), so the
+// controls and notes that share the popup ("Upload files", "Effort",
+// "Managed by Mistral") land in `dropped`, and a site whose model rows are
+// plain menuitems still reads.
 func menuRows(tab Tab, site string) (rows, dropped []string, err error) {
 	script := Menus[site]
 	if script == "" {
@@ -300,13 +342,6 @@ func menuRows(tab Tab, site string) (rows, dropped []string, err error) {
 	if err := json.Unmarshal([]byte(rawOrEmpty(raw)), &doc); err != nil {
 		return nil, nil, err
 	}
-	hasRadio := false
-	for _, it := range doc.Items {
-		if it.Role == "menuitemradio" || it.Role == "option" {
-			hasRadio = true
-			break
-		}
-	}
 	for _, it := range doc.Items {
 		text := it.Text
 		if len(it.Lines) > 0 {
@@ -315,13 +350,152 @@ func menuRows(tab Tab, site string) (rows, dropped []string, err error) {
 		if text == "" {
 			continue
 		}
-		if hasRadio && it.Role != "menuitemradio" && it.Role != "option" {
-			dropped = append(dropped, text)
-			continue
+		lines := it.Lines
+		if len(lines) == 0 {
+			lines = []string{it.Text}
 		}
-		rows = append(rows, text)
+		radio := it.Role == "menuitemradio" || it.Role == "option"
+		if radio || looksLikeModelRow(site, lines) {
+			rows = append(rows, text)
+		} else {
+			dropped = append(dropped, text)
+		}
 	}
 	return rows, dropped, nil
+}
+
+// hasLetter reports whether a line can name anything at all: a section
+// header ("6.2") and a bare icon digit ("4") have no letters.
+func hasLetter(s string) bool {
+	for _, r := range s {
+		if unicode.IsLetter(r) {
+			return true
+		}
+	}
+	return false
+}
+
+// controlMenuRow is a popup control that is never a model, even when its
+// label ends in a number ("Thinking level 4").
+func controlMenuRow(text string) bool {
+	key := Normalize(text)
+	for _, p := range []string{"effort", "thinking", "upload", "drive", "attach", "searchtheweb", "websearch"} {
+		if strings.HasPrefix(key, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// versionedModelName is the name-and-version shape a model row has:
+// "Fable 5.2", "GPT-6.2 Astra", "Mistral Large 4", "4 Hydrogen". The word
+// cap keeps a plan note that happens to name a version ("Fable 5.2 is
+// included in Max and Ultra plans") out of the picker.
+func versionedModelName(line string) bool {
+	words := strings.Fields(line)
+	if len(words) == 0 || len(words) > 5 || controlMenuRow(line) {
+		return false
+	}
+	for _, r := range line {
+		if unicode.IsDigit(r) {
+			return true
+		}
+	}
+	return false
+}
+
+// modelNameLine picks the line that names the model. Most sites name the
+// row first. Gemini writes the model last ("Everyday help" over "4
+// Hydrogen"), but Auto's last line is only a description, so a line the
+// build already knows wins wherever it sits. A header merged with its
+// model row ("6.2" over "Instant") is named by the later line; a bare
+// header has no name at all.
+func modelNameLine(site string, lines []string) (int, bool) {
+	if len(lines) == 0 {
+		return 0, false
+	}
+	if site == "gemini" {
+		last := len(lines) - 1
+		if hasLetter(lines[last]) {
+			if _, ok := Match(lines[last], site); ok {
+				return last, true
+			}
+			if versionedModelName(lines[last]) {
+				return last, true
+			}
+		}
+		for i := 0; i < len(lines); i++ {
+			if hasLetter(lines[i]) {
+				if _, ok := Match(lines[i], site); ok {
+					return i, true
+				}
+			}
+		}
+		if hasLetter(lines[last]) {
+			return last, true
+		}
+	} else {
+		for i := 0; i < len(lines); i++ {
+			if hasLetter(lines[i]) {
+				return i, true
+			}
+		}
+	}
+	return 0, false
+}
+
+// exactMatch reports whether label names a built-in model exactly. A plan
+// note that opens with a model name ("Fable 5.2 is included in Max and
+// Ultra plans") must not read as that model, so this check never guesses
+// by prefix or containment.
+func exactMatch(label, site string) bool {
+	key := Normalize(label)
+	if key == "" {
+		return false
+	}
+	for _, e := range staticCatalog(site) {
+		if key == Normalize(e.Name) || key == Normalize(e.Value) {
+			return true
+		}
+	}
+	return false
+}
+
+// looksLikeModelRow tells the popup's model rows from the controls and
+// notes that share it. Radio rows are always models. A plain menuitem is a
+// model only when its name line reads like one: a name this build knows, a
+// short name carrying a version ("Fable 5.2", "GPT-6.2 Astra"), ChatGPT's
+// Default or Instant, or a locked row carrying its Upgrade line. Section
+// headers ("6.2"), controls ("Effort", "Thinking level"), submenu triggers
+// and plan notes carry none of those, so they never become picker rows.
+func looksLikeModelRow(site string, lines []string) bool {
+	if len(lines) == 0 {
+		return false
+	}
+	full := strings.Join(lines, " ")
+	if pseudoMenuRow(full) || junkMenuRow(full) || controlMenuRow(full) {
+		return false
+	}
+	i, ok := modelNameLine(site, lines)
+	if !ok {
+		return false
+	}
+	name := lines[i]
+	if exactMatch(name, site) {
+		return true
+	}
+	if site == "chatgpt" && (Normalize(name) == "default" || Normalize(name) == "instant") {
+		return true
+	}
+	if versionedModelName(name) {
+		return true
+	}
+	for _, line := range lines {
+		if Normalize(line) == "upgrade" {
+			return true
+		}
+	}
+	return false
 }
 
 // ParseMenu turns page rows into catalog entries: known rows keep the
@@ -339,18 +513,25 @@ func ParseMenu(site string, rows []string) []Entry {
 		if pseudoMenuRow(full) || junkMenuRow(full) {
 			continue
 		}
-		// Gemini's rows read description first, name last ("everyday
-		// help" over "Hydrogen"); every other site names the row first.
-		nameLine := 0
-		if site == "gemini" && len(lines) > 1 {
-			nameLine = len(lines) - 1
+		// Gemini's rows read mode first, model last ("Everyday help" over
+		// "4 Neon"), Auto's second line is only a description, and a
+		// header may share the row ("6.2" over "Instant"); modelNameLine
+		// resolves all three shapes.
+		nameLine, ok := modelNameLine(site, lines)
+		if !ok {
+			continue
 		}
 		name := cleanModelName(lines[nameLine])
+		// The model line can carry its icon's digit ("4 Neon"); the digit
+		// is not part of the name.
+		if site == "gemini" && len(name) > 1 && name[1] == ' ' && name[0] >= '0' && name[0] <= '9' {
+			name = strings.TrimSpace(name[2:])
+		}
 		if name == "" {
 			continue
 		}
 		value := ""
-		if site == "chatgpt" && Normalize(name) == "instant" {
+		if site == "chatgpt" && (Normalize(name) == "instant" || Normalize(name) == "default") {
 			value = "auto"
 		}
 		if value == "" {
@@ -372,8 +553,15 @@ func ParseMenu(site string, rows []string) []Entry {
 		seen[value] = true
 		desc := ""
 		rest := append(append([]string{}, lines[:nameLine]...), lines[nameLine+1:]...)
-		if len(rest) > 0 {
-			desc = strings.Join(rest, " ")
+		clean := make([]string, 0, len(rest))
+		for _, line := range rest {
+			if noiseMenuLine(line) {
+				continue
+			}
+			clean = append(clean, line)
+		}
+		if len(clean) > 0 {
+			desc = strings.Join(clean, " ")
 		}
 		desc = strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(desc), " Upgrade"))
 		if Locked(full) && !strings.Contains(strings.ToLower(desc), "locked") {
@@ -410,6 +598,18 @@ func junkMenuRow(text string) bool {
 	return strings.HasPrefix(key, "managedby") ||
 		strings.HasPrefix(key, "poweredby") ||
 		strings.HasPrefix(key, "termsof")
+}
+
+// noiseMenuLine is a row line that is only an icon or a decoration: the
+// Gemini rows render their icon as a bare digit ("4"), which must not
+// reach a description.
+func noiseMenuLine(line string) bool {
+	for _, r := range strings.TrimSpace(line) {
+		if unicode.IsLetter(r) {
+			return false
+		}
+	}
+	return true
 }
 
 func hasSubmenuRow(rows []string) bool {
@@ -460,8 +660,10 @@ func slugify(name string) string {
 
 // mergeCatalog serves a site's cache over its built-in list: the page's
 // order first, the catalog's curated name and line for any row it already
-// knows, and — on a partial read — every built-in row the menu did not
-// show. A complete read is the page's own list.
+// knows, and then every built-in row the menu did not show. A complete
+// read is metadata only: it never removes the built-in list, because a
+// menu can hide rows (a submenu, a plan, a collapsed section) and the
+// picker must not lose a model the page did not happen to show.
 func mergeCatalog(site string, static []Entry, c SiteCache) []Entry {
 	known := make(map[string]Entry, len(static))
 	for _, e := range static {
@@ -480,16 +682,9 @@ func mergeCatalog(site string, static []Entry, c SiteCache) []Entry {
 		}
 		out = append(out, Entry{Value: ce.Value, Name: ce.Name, Description: ce.Description})
 	}
-	if !c.Complete {
-		for _, st := range static {
-			if !seen[st.Value] {
-				seen[st.Value] = true
-				out = append(out, st)
-			}
-		}
-	}
-	if def := DefaultModelFor(site); !seen[def] {
-		if st, ok := known[def]; ok {
+	for _, st := range static {
+		if !seen[st.Value] {
+			seen[st.Value] = true
 			out = append(out, st)
 		}
 	}

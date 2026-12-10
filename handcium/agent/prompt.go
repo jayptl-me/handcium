@@ -57,7 +57,7 @@ func plain(err error) string {
 		return fmt.Sprintf("The browser confirmed the chat tab closed during the turn. (%s)", text)
 	}
 	if strings.Contains(text, "Connection refused") || strings.Contains(text, "urlopen error") {
-		return "the browser bridge is not answering. Open Dia, check the dia-mcp extension is loaded, and that nothing else took port 9777."
+		return "the browser bridge is not answering. Open Dia, check the Handcium extension is loaded, and that nothing else took port 9777."
 	}
 	var te *turn.TurnError
 	if errors.As(err, &te) {

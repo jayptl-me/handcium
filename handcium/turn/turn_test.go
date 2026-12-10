@@ -28,7 +28,7 @@ type fakeTab struct {
 }
 
 func (f *fakeTab) ID() int { return 7 }
-func (f *fakeTab) Close()  {}
+func (f *fakeTab) Close() error { return nil }
 
 func pop(q []string, last string) (string, string) {
 	if len(q) == 0 {

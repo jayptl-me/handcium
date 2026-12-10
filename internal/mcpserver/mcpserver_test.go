@@ -61,6 +61,9 @@ func TestToolsListAndListPages(t *testing.T) {
 	s.bridgeURL = bridge.URL
 	s.spawnBridge = func() {}
 
+	if serverName != "handcium" {
+		t.Fatalf("serverName = %q, want %q (rename regression guard)", serverName, "handcium")
+	}
 	srv := mcp.NewServer(&mcp.Implementation{Name: serverName, Version: serverVersion},
 		&mcp.ServerOptions{Instructions: instructions})
 	s.register(srv)

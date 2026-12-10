@@ -30,12 +30,54 @@ var loopbackHosts = map[string]bool{"127.0.0.1": true, "::1": true, "localhost":
 // TokenPath is where the bridge token file lives (DIA_BRIDGE_TOKEN wins).
 var TokenPath string
 
+// defaultTokenPath mirrors bridge.DefaultTokenPath: env override
+// (DIA_TOKEN_FILE, then HANDCIUM_TOKEN_FILE, then DIA_BRIDGE_TOKEN_PATH),
+// then walk up from cwd, then walk up from the executable's directory.
+func defaultTokenPath() string {
+	for _, env := range []string{"DIA_TOKEN_FILE", "HANDCIUM_TOKEN_FILE", "DIA_BRIDGE_TOKEN_PATH"} {
+		if v := os.Getenv(env); v != "" {
+			return v
+		}
+	}
+	if cwd, err := os.Getwd(); err == nil {
+		if found, ok := walkUpToken(cwd); ok {
+			return found
+		}
+	}
+	if exe, err := os.Executable(); err == nil {
+		if found, ok := walkUpToken(filepath.Dir(exe)); ok {
+			return found
+		}
+	}
+	if abs, err := filepath.Abs(".bridge-token"); err == nil {
+		return abs
+	}
+	return ".bridge-token"
+}
+
+func walkUpToken(start string) (string, bool) {
+	dir := start
+	if abs, err := filepath.Abs(dir); err == nil {
+		dir = abs
+	}
+	for {
+		cand := filepath.Join(dir, ".bridge-token")
+		if _, err := os.Stat(cand); err == nil {
+			return cand, true
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return "", false
+		}
+		dir = parent
+	}
+}
+
 func init() {
 	if v := os.Getenv("DIA_BRIDGE_TOKEN"); v != "" {
 		TokenPath = v
 	} else {
-		home, _ := os.UserHomeDir()
-		TokenPath = filepath.Join(home, "Development", "Projects", "PersonalProjects", "dia-mcp", ".bridge-token")
+		TokenPath = defaultTokenPath()
 	}
 }
 
@@ -411,9 +453,11 @@ func (t *Tab) Release() {
 	_, _ = Post(cmd, CallWait)
 }
 
-// Close closes this tab, and only this one. Best effort.
-func (t *Tab) Close() {
-	_, _ = Post(map[string]any{"type": "close_tab", "tabId": t.ID}, CallWait)
+// Close closes this tab, and only this one. Best effort; the Post error
+// is returned so callers that close a probe tab can report a failed close.
+func (t *Tab) Close() error {
+	_, err := Post(map[string]any{"type": "close_tab", "tabId": t.ID}, CallWait)
+	return err
 }
 
 // Claim opens a tab we own and attaches to it. Never his tab.

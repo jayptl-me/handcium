@@ -4,7 +4,7 @@
 
 One Go binary, three faces:
 
-- an **MCP server** (`handcium serve`, aliases `dia-mcp` and `pagehands`) that lets any
+- an **MCP server** (`handcium serve`) that lets any
   agent read pages, click, type, and inspect network and console traffic in your live
   Dia tabs, with your logins and your session;
 - a **local bridge** (`handcium bridge serve`) between that server and the Dia
@@ -13,9 +13,8 @@ One Go binary, three faces:
   chats (ChatGPT, Claude, Mistral Vibe Work, Gemini) in Dia tabs and answers in T3,
   with per-site model pickers and honest switch reporting.
 
-This repo was `dia-mcp`, public name `pagehands`. The name HANDCIUM (Jay's pick for the
-agent) now covers the whole product. The `dia-mcp` and `pagehands` command names keep
-working and start the same MCP server.
+HANDCIUM (Jay's pick) covers the whole product: the binary, the MCP server, and
+the Dia extension are all named Handcium.
 
 ```
 your agent ──MCP──► handcium serve ──HTTP+token──► bridge (127.0.0.1:9777)
@@ -91,7 +90,7 @@ contract is the ACP session/new catalogs themselves.
 
 | Command | What it does |
 |---|---|
-| `handcium serve` | MCP server over stdio (aliases: `dia-mcp`, `pagehands`) |
+| `handcium serve` | MCP server over stdio |
 | `handcium bridge serve` | the local bridge on 127.0.0.1:9777 |
 | `handcium agent` | HANDCIUM ACP agent over stdio |
 | `handcium hands` | tools server the web brain calls |

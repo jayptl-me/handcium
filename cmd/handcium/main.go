@@ -1,14 +1,12 @@
 // HANDCIUM: one binary for the Dia bridge, the MCP server, the HANDCIUM ACP
 // agent, and the setup tools.
 //
-//	handcium serve          MCP server over stdio (the old dia-mcp / pagehands entry)
+//	handcium serve          MCP server over stdio
 //	handcium bridge serve   local bridge on 127.0.0.1:9777
 //	handcium agent          HANDCIUM ACP agent over stdio (T3 Code provider)
 //	handcium hands          tools server the web brain calls
 //	handcium setup|register|rotate-token|selftest
 //
-// Invoked as `dia-mcp` or `pagehands`, the binary serves MCP, so existing
-// harness configs keep working unchanged.
 package main
 
 import (
@@ -42,9 +40,7 @@ func run(argv []string) int {
 	if len(args) > 0 && subcommands[args[0]] {
 		cmd = args[0]
 		args = args[1:]
-	} else if prog == "dia-mcp" || prog == "pagehands" {
-		cmd = "serve"
-	} else if len(args) == 0 {
+	} else if len(args) == 0 && prog == "handcium" {
 		cmd = "serve"
 	}
 	ctx := context.Background()

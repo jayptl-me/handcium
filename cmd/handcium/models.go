@@ -19,11 +19,12 @@ import (
 var refreshSiteOrder = []string{"chatgpt", "claude", "gemini", "mistral"}
 
 type refreshResult struct {
-	Site     string   `json:"site"`
-	Rows     int      `json:"rows"`
-	Complete bool     `json:"complete"`
-	New      []string `json:"new,omitempty"`
-	Error    string   `json:"error,omitempty"`
+	Site       string   `json:"site"`
+	Rows       int      `json:"rows"`
+	Complete   bool     `json:"complete"`
+	New        []string `json:"new,omitempty"`
+	Error      string   `json:"error,omitempty"`
+	CloseError string   `json:"closeError,omitempty"`
 }
 
 func runModels(args []string) int {
@@ -67,8 +68,11 @@ func runModels(args []string) int {
 		_, _ = tabdriver.Call("activate_tab", map[string]any{"tabId": tab.ID})
 		models.AwaitComposer(tab, desc.Composer, models.PickerWait)
 		entries, complete, err := models.RefreshSite(tab, site)
-		tab.Release()
-		tab.Close()
+		// Close only this tab. Release is the pre-owner legacy path and
+		// closes every tab the bridge ever opened, which includes a live
+		// agent turn's tab; close_tab names one id and refuses any tab
+		// this process did not claim.
+		closeErr := tab.Close()
 		if err != nil {
 			results = append(results, refreshResult{Site: site, Error: err.Error()})
 			continue
@@ -88,7 +92,11 @@ func runModels(args []string) int {
 			Complete: complete,
 			Entries:  models.CacheEntries(entries),
 		}
-		results = append(results, refreshResult{Site: site, Rows: len(entries), Complete: complete, New: fresh})
+		res := refreshResult{Site: site, Rows: len(entries), Complete: complete, New: fresh}
+		if closeErr != nil {
+			res.CloseError = closeErr.Error()
+		}
+		results = append(results, res)
 		read++
 	}
 
@@ -124,6 +132,9 @@ func runModels(args []string) int {
 			line := fmt.Sprintf("%-8s %2d rows  %s", r.Site, r.Rows, state)
 			if len(r.New) > 0 {
 				line += "  new: " + strings.Join(r.New, ", ")
+			}
+			if r.CloseError != "" {
+				line += "  (tab close failed: " + r.CloseError + ")"
 			}
 			fmt.Println(line)
 		}

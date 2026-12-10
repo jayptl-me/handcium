@@ -1,4 +1,4 @@
-// Package mcpserver is the dia-mcp MCP server ported from mcp_server.py.
+// Package mcpserver is the handcium MCP server.
 //
 // It controls the Dia browser the user already has open, through a local bridge
 // and a browser extension. Tool names, pageId routing and uid references mirror
@@ -31,7 +31,7 @@ import (
 	"github.com/jayptl-me/handcium/internal/lease"
 )
 
-const serverName = "dia-mcp"
+const serverName = "handcium"
 const serverVersion = "0.1.0"
 
 const instructions = "Controls the Dia browser the user already has open. Tool names, pageId routing " +
@@ -199,7 +199,7 @@ func (s *Server) bridge(cmd map[string]any, timeout float64) (map[string]any, er
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("bridge unreachable (%s). Check that Dia is running with "+
-			"the dia-mcp extension loaded: chrome://extensions, Developer mode, Load unpacked.", err)
+			"the Handcium extension loaded: chrome://extensions, Developer mode, Load unpacked.", err)
 	}
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(resp.Body)
