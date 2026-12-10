@@ -18,7 +18,7 @@ import (
 type fakeTab struct{}
 
 func (fakeTab) ID() int                      { return 9 }
-func (fakeTab) Close()                       {}
+func (fakeTab) Close() error                 { return nil }
 func (fakeTab) Reload(context.Context) error { return nil }
 func (fakeTab) CDP(context.Context, string, map[string]any) (any, error) {
 	return nil, nil

@@ -32,17 +32,26 @@ Branch: agent/handcium-go (lane). Research:
   repointed main-checkout path -> lane binary path; bridge restarted via
   launchctl kickstart.
 - `handcium/models/refresh.go` (new): read each site's menu with the existing
-  `Reads`/`Menus` scripts plus `SubmenuExpand` (More/Older models), parse the
-  row's own lines into name + description, write a dated cache beside
-  `state.json` (`HANDCIUM_MODELS_CACHE` override for tests).
+  `Reads`/`Menus` scripts plus `SubmenuExpand` (More/Older models), wait out
+  a just-claimed tab until its composer and picker are on screen, keep the
+  popup's model rows and drop its controls and notes (radio rows always;
+  a plain menuitem only when its name reads like a model — Fable 5.2, a
+  locked row with Upgrade, ChatGPT's Default or Instant, a name the build
+  knows), treat a submenu as open only when it reveals a row the first read
+  did not hold, parse the row's own
+  lines into name + description, write a dated cache beside `state.json`
+  (`HANDCIUM_MODELS_CACHE` override for tests). ChatGPT's `Default` row is
+  `auto` (the picker's Instant).
 - `handcium/models/models.go`: `Catalog` serves the cache over the built-in
   list (page order first; curated copy kept for rows the build knows; a
   partial read unions the untouched built-ins; the site default always
   stays selectable); absent or unreadable cache falls back to the built-in
   list entirely.
 - `cmd/handcium/models.go`: `handcium models refresh [--json]`, one tab per
-  site via the bridge, tab released after each read; exit 1 when any site
-  failed or read nothing.
+  site via the bridge, shows each tab while its picker is read, closes that
+  one tab after (never `release`, which is the pre-owner path and would
+  close a live agent turn's tab); exit 1 when any site failed or read
+  nothing.
 
 ## Tests-first / verification
 

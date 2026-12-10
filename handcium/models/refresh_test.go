@@ -53,6 +53,13 @@ func TestParseMenuRows(t *testing.T) {
 	}
 }
 
+func TestParseMenuChatGPTDefaultIsInstant(t *testing.T) {
+	got := ParseMenu("chatgpt", []string{"Default"})
+	if len(got) != 1 || got[0].Value != "auto" {
+		t.Fatalf("the page's Default row must map to auto: %+v", got)
+	}
+}
+
 func TestParseMenuKeepsLockedAndSkipsSubmenu(t *testing.T) {
 	rows := []string{
 		"Fable 5.2\nPro, Max, or Ultra\nUpgrade",
@@ -96,12 +103,35 @@ func TestMergeCatalogComplete(t *testing.T) {
 	for _, e := range got {
 		values = append(values, e.Value)
 	}
-	if strings.Join(values, ",") != "auto,gpt-7-nova" {
+	// A complete read is never a licence to drop a model: the page leads,
+	// the new row is kept, and the built-in the page did not show stays.
+	if strings.Join(values, ",") != "auto,gpt-7-nova,gpt-6-2" {
 		t.Fatalf("complete merge = %v", values)
 	}
 	// A row the catalog already knows keeps its curated name.
 	if got[0].Name != "Auto" {
 		t.Fatalf("curated name lost: %+v", got[0])
+	}
+}
+
+func TestMergeCatalogCompleteCannotHideABuiltIn(t *testing.T) {
+	static := []Entry{
+		{"auto", "Auto", "d"},
+		{"gpt-6-2", "GPT-6.2", "d"},
+		{"gpt-5-6", "GPT-5.6", "d"},
+	}
+	// A page that painted only one row still claims complete; the picker
+	// must keep every model a person can pick all the same.
+	c := SiteCache{Complete: true, Entries: []CachedEntry{{"gpt-6-2", "GPT-6.2", "d"}}}
+	got := mergeCatalog("chatgpt", static, c)
+	seen := map[string]bool{}
+	for _, e := range got {
+		seen[e.Value] = true
+	}
+	for _, v := range []string{"auto", "gpt-6-2", "gpt-5-6"} {
+		if !seen[v] {
+			t.Fatalf("built-in %s vanished from a complete merge: %+v", v, got)
+		}
 	}
 }
 
@@ -149,8 +179,20 @@ func TestCatalogServesCacheAndFallsBack(t *testing.T) {
 	}
 	ReloadCache()
 	got := Values("chatgpt")
-	if got[0] != "gpt-7-nova" || got[len(got)-1] != "auto" {
-		t.Fatalf("cache not served: %v", got)
+	// The page's new row leads; every built-in it did not show still
+	// follows, so a complete read never shortens the list.
+	if got[0] != "gpt-7-nova" {
+		t.Fatalf("cache row not first: %v", got)
+	}
+	if len(got) != len(StaticValues("chatgpt"))+1 {
+		t.Fatalf("cache must union the built-ins: %v", got)
+	}
+	present := map[string]bool{}
+	for _, v := range got {
+		present[v] = true
+	}
+	if !present["auto"] {
+		t.Fatalf("cache hid the default: %v", got)
 	}
 
 	// An unreadable cache is the built-in list, never an empty picker.
@@ -212,20 +254,55 @@ func (m *menuTab) CDP(method string, params map[string]any) (any, error) {
 	return nil, nil
 }
 
+// menuItemJSON is one row of a scripted menu read.
+func menuItemJSON(name, role string) string {
+	b, _ := json.Marshal(map[string]any{"text": name, "role": role, "lines": []string{name}})
+	return string(b)
+}
+
+// catalogItems names every built-in row for site, except any value in
+// skip. A menu that shows all of them is the only menu a complete read
+// may describe.
+func catalogItems(site string, skip ...string) []string {
+	omit := map[string]bool{}
+	for _, v := range skip {
+		omit[v] = true
+	}
+	items := []string{}
+	for _, e := range staticCatalog(site) {
+		if omit[e.Value] {
+			continue
+		}
+		items = append(items, menuItemJSON(e.Name, "menuitemradio"))
+	}
+	return items
+}
+
+func menuDoc(items ...string) string {
+	return `{"ok":true,"items":[` + strings.Join(items, ",") + `]}`
+}
+
+func entryValues(entries []Entry) []string {
+	out := make([]string, 0, len(entries))
+	for _, e := range entries {
+		out = append(out, e.Value)
+	}
+	return out
+}
+
 func TestRefreshSiteReadsPageMenu(t *testing.T) {
 	SwitchSleep = func(time.Duration) {}
 	tab := &menuTab{
 		label: "6.2 High",
-		first: `{"ok":true,"items":[
-			{"text":"Instant","lines":["Instant","Fastest for everyday answers"]},
-			{"text":"GPT-6.2","lines":["GPT-6.2","Top menu"]}]}`,
+		first: menuDoc(catalogItems("chatgpt")...),
 	}
 	entries, complete, err := RefreshSite(tab, "chatgpt")
 	if err != nil || !complete {
 		t.Fatalf("refresh: %v complete=%v", err, complete)
 	}
-	if len(entries) != 2 || entries[0].Value != "auto" || entries[1].Value != "gpt-6-2" {
-		t.Fatalf("entries = %+v", entries)
+	// A page offering every built-in model is read as exactly that list.
+	if got, want := strings.Join(entryValues(entries), ","), strings.Join(StaticValues("chatgpt"), ","); got != want {
+		t.Fatalf("entries = %s want %s", got, want)
 	}
 	if tab.clicks == 0 {
 		t.Fatal("refresh never opened the picker")
@@ -257,18 +334,22 @@ func TestRefreshSiteCompleteAfterSubmenu(t *testing.T) {
 	SwitchSleep = func(time.Duration) {}
 	tab := &menuTab{
 		label: "Sonnet 5.5 Medium",
-		first: `{"ok":true,"items":[
-			{"text":"Sonnet 5.5","lines":["Sonnet 5.5","Most efficient"]},
-			{"text":"More models","lines":["More models"]}]}`,
-		after: `{"ok":true,"items":[
-			{"text":"Opus 5.5","lines":["Opus 5.5","Pro"]}]}`,
+		first: menuDoc(
+			menuItemJSON("Sonnet 5.5", "menuitemradio"),
+			menuItemJSON("More models", "menuitem")),
+		// The submenu carries every built-in the top level did not show;
+		// only then is the read complete.
+		after: menuDoc(catalogItems("claude", "sonnet-5-5")...),
 	}
 	entries, complete, err := RefreshSite(tab, "claude")
 	if err != nil || !complete {
 		t.Fatalf("refresh: %v complete=%v", err, complete)
 	}
-	if len(entries) != 2 || entries[1].Value != "opus-5-5" {
+	if len(entries) != len(ClaudeCatalog) {
 		t.Fatalf("entries = %+v", entries)
+	}
+	if !strings.Contains(strings.Join(entryValues(entries), ","), "opus-5-5") {
+		t.Fatalf("the submenu's rows were lost: %+v", entries)
 	}
 }
 
@@ -299,11 +380,11 @@ func TestRefreshSiteWaitsForThePicker(t *testing.T) {
 		notYet: 3,
 		menuTab: menuTab{
 			label: "6.2 High",
-			first: `{"ok":true,"items":[{"text":"GPT-6.2","lines":["GPT-6.2","Top menu"]}]}`,
+			first: menuDoc(catalogItems("chatgpt")...),
 		},
 	}
 	entries, complete, err := RefreshSite(tab, "chatgpt")
-	if err != nil || !complete || len(entries) != 1 {
+	if err != nil || !complete || len(entries) != len(ChatGPTCatalog) {
 		t.Fatalf("refresh after load: entries=%+v complete=%v err=%v", entries, complete, err)
 	}
 	if tab.notYet != 0 {
@@ -397,20 +478,158 @@ func TestAwaitComposerWithoutASelectorIsInstant(t *testing.T) {
 
 func TestRefreshSiteOpensASubmenuWhoseTriggerWasDropped(t *testing.T) {
 	SwitchSleep = func(time.Duration) {}
+	after := append([]string{menuItemJSON("GPT-5.5 Legacy", "menuitemradio")},
+		catalogItems("chatgpt", "auto")...)
 	tab := &menuTab{
 		label: "Instant",
-		first: `{"ok":true,"items":[
-			{"text":"Default","role":"menuitemradio","lines":["Default"]},
-			{"text":"Older models","role":"menuitem","lines":["Older models"]}]}`,
-		after: `{"ok":true,"items":[
-			{"text":"GPT-5.5 Legacy","role":"menuitemradio","lines":["GPT-5.5 Legacy"]}]}`,
+		first: menuDoc(
+			menuItemJSON("Default", "menuitemradio"),
+			menuItemJSON("Older models", "menuitem")),
+		after: menuDoc(after...),
 	}
 	entries, complete, err := RefreshSite(tab, "chatgpt")
 	if err != nil || !complete {
 		t.Fatalf("refresh: %v complete=%v", err, complete)
 	}
-	if len(entries) != 2 || entries[1].Value != "gpt-5-5-legacy" {
+	values := strings.Join(entryValues(entries), ",")
+	if !strings.Contains(values, "gpt-5-5-legacy") {
 		t.Fatalf("older models behind the dropped trigger were lost: %+v", entries)
+	}
+	if len(entries) != len(ChatGPTCatalog)+1 {
+		t.Fatalf("entries = %d rows: %+v", len(entries), entries)
+	}
+}
+
+func TestMenuRowsKeepLockedClaudeModels(t *testing.T) {
+	tab := &menuTab{
+		first: `{"ok":true,"items":[
+			{"text":"Fable 5.2 Pro, Max, or Ultra For your toughest challenges Upgrade","role":"menuitem",
+			 "lines":["Fable 5.2","Pro, Max, or Ultra","For your toughest challenges","Upgrade"]},
+			{"text":"Opus 5.5 Pro For complex work and everyday tasks Upgrade","role":"menuitem",
+			 "lines":["Opus 5.5","Pro","For complex work and everyday tasks","Upgrade"]},
+			{"text":"Sonnet 5.5 Most efficient for simpler tasks","role":"menuitemradio",
+			 "lines":["Sonnet 5.5","Most efficient for simpler tasks"]}]}`,
+	}
+	rows, dropped, err := menuRows(tab, "claude")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 3 || len(dropped) != 0 {
+		t.Fatalf("rows=%q dropped=%q", rows, dropped)
+	}
+}
+
+func TestMenuRowsDropHeadersControlsAndNotes(t *testing.T) {
+	tab := &menuTab{
+		first: `{"ok":true,"items":[
+			{"text":"6.2","role":"menuitem","lines":["6.2"]},
+			{"text":"6.2 Instant","role":"menuitem","lines":["6.2","Instant"]},
+			{"text":"Default","role":"menuitemradio","lines":["Default"]},
+			{"text":"Effort Medium","role":"menuitem","lines":["Effort","Medium"]},
+			{"text":"Fable is included in Max and Ultra plans. Learn more","role":"menuitem",
+			 "lines":["Fable is included in Max and Ultra plans. Learn more"]}]}`,
+	}
+	rows, dropped, err := menuRows(tab, "chatgpt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The header alone is not a row; the header merged with a model is.
+	if len(rows) != 2 || rows[0] != "6.2\nInstant" || rows[1] != "Default" {
+		t.Fatalf("rows = %q", rows)
+	}
+	if len(dropped) != 3 {
+		t.Fatalf("dropped = %q", dropped)
+	}
+}
+
+// A plan note that opens with a versioned model name is not a row; the
+// model it names still is. "Fable 5.2 is included in Max and Ultra plans"
+// matched the catalog by prefix before, which is exactly the trap.
+func TestMenuRowsKeepAModelAndDropItsVersionedPlanNote(t *testing.T) {
+	tab := &menuTab{
+		first: menuDoc(
+			menuItemJSON("Fable 5.2", "menuitem"),
+			menuItemJSON("Fable 5.2 is included in Max and Ultra plans. Learn more", "menuitem")),
+	}
+	rows, dropped, err := menuRows(tab, "claude")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 || rows[0] != "Fable 5.2" {
+		t.Fatalf("rows = %q", rows)
+	}
+	if len(dropped) != 1 || !strings.Contains(dropped[0], "included in") {
+		t.Fatalf("dropped = %q", dropped)
+	}
+}
+
+// Gemini's Auto row is a plain menuitem named by its mode, with the
+// description on the second line: it must still read as a model row.
+func TestMenuRowsKeepGeminiAutoAsAPlainRow(t *testing.T) {
+	tab := &menuTab{first: `{"ok":true,"items":[
+		{"text":"Auto","role":"menuitem","lines":["Auto","Adapts to your needs"]},
+		{"text":"Everyday help","role":"menuitem","lines":["Everyday help","4 Hydrogen"]}]}`}
+	rows, dropped, err := menuRows(tab, "gemini")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 2 || rows[0] != "Auto\nAdapts to your needs" {
+		t.Fatalf("rows = %q", rows)
+	}
+	if len(dropped) != 0 {
+		t.Fatalf("dropped = %q", dropped)
+	}
+}
+
+func TestParseMenuGeminiDropsTheIconDigit(t *testing.T) {
+	got := ParseMenu("gemini", []string{"Everyday help\n4\nHydrogen"})
+	if len(got) != 1 || got[0].Value != "hydrogen" {
+		t.Fatalf("gemini parse = %+v", got)
+	}
+	if strings.Contains(got[0].Description, "4") {
+		t.Fatalf("icon digit reached the description: %+v", got[0])
+	}
+}
+
+func TestParseMenuGeminiRealRowsKeepTheCodes(t *testing.T) {
+	// The live menu's rows name the mode first and the model code second
+	// ("Everyday help" over "4 Hydrogen"); Auto is the one row named by
+	// its mode alone. The picker's values must still be the four codes.
+	rows := []string{
+		"Auto\nAdapts to your needs",
+		"Everyday help\n4 Hydrogen",
+		"Deeper analysis\n4 Neon",
+		"Code and complex work\n4 Carbon",
+	}
+	got := ParseMenu("gemini", rows)
+	if len(got) != 4 {
+		t.Fatalf("gemini live rows = %d entries: %+v", len(got), got)
+	}
+	want := []Entry{
+		{Value: "auto", Name: "Auto", Description: "Adapts to your needs"},
+		{Value: "hydrogen", Name: "Hydrogen", Description: "Everyday help"},
+		{Value: "neon", Name: "Neon", Description: "Deeper analysis"},
+		{Value: "carbon", Name: "Carbon", Description: "Code and complex work"},
+	}
+	for i, e := range got {
+		if e.Value != want[i].Value || e.Name != want[i].Name || e.Description != want[i].Description {
+			t.Fatalf("gemini row %d = %+v, want %+v", i, e, want[i])
+		}
+	}
+}
+
+func TestRefreshSiteMarksPartialWhenSubmenuRevealsNothingNew(t *testing.T) {
+	SwitchSleep = func(time.Duration) {}
+	same := `{"ok":true,"items":[
+		{"text":"Default","role":"menuitemradio","lines":["Default"]},
+		{"text":"Older models","role":"menuitem","lines":["Older models"]}]}`
+	tab := &menuTab{label: "Instant", first: same, after: same}
+	_, complete, err := RefreshSite(tab, "chatgpt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if complete {
+		t.Fatalf("a submenu that revealed nothing new must leave the read partial")
 	}
 }
 

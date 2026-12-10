@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "Dia Live Bridge (probe)",
-  "version": "0.1.0",
-  "description": "Probe: does Dia expose chrome.debugger? Reports capabilities to a local receiver.",
+  "name": "Handcium",
+  "version": "0.2.0",
+  "description": "Drive the Dia browser you already have open: read pages, click, type, and talk to web AI chats through it.",
   "permissions": [
     "debugger",
     "tabs",
@@ -17,7 +17,7 @@
     "http://*/*"
   ],
   "action": {
-    "default_title": "Run Dia Live Bridge probe"
+    "default_title": "Handcium"
   },
   "background": {
     "service_worker": "background.js",

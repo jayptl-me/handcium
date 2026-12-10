@@ -127,7 +127,7 @@ type Tab interface {
 	Eval(ctx context.Context, script string) (string, error)
 	CDP(ctx context.Context, method string, params map[string]any) (any, error)
 	Reload(ctx context.Context) error
-	Close()
+	Close() error
 }
 
 // Driver opens tabs. Adapter needed from handcium/tabdriver: Claim opens
@@ -1049,7 +1049,7 @@ func (c *Conversation) Stop(ctx context.Context) bool {
 // for (Dia answers a closed last tab with a start page, not a closed
 // window — the tidy pass is what stops the window leak).
 func (c *Conversation) Close(ctx context.Context) {
-	c.Tab.Close()
+	_ = c.Tab.Close()
 	if c.Driver != nil {
 		_ = c.Driver.TidyWindows(ctx)
 	}

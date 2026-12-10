@@ -130,7 +130,7 @@ func (w *tabWrap) Reload(ctx context.Context) error {
 	return mapErr(err)
 }
 
-func (w *tabWrap) Close() { w.t.Close() }
+func (w *tabWrap) Close() error { return w.t.Close() }
 
 // driverWrap adapts tabdriver calls to turn.Driver.
 type driverWrap struct{}

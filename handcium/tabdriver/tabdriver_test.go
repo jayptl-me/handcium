@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -14,6 +16,51 @@ import (
 // health_state rows of test_probe_sites.py.
 
 const timeoutText = "timeout waiting for extension"
+
+// Env override must win over any on-disk token, and no env name may be
+// needed for the walk-up to find a repo-root .bridge-token (the rename
+// must never reintroduce a hardcoded dia-mcp path).
+func TestDefaultTokenPath(t *testing.T) {
+	t.Setenv("DIA_TOKEN_FILE", "")
+	t.Setenv("HANDCIUM_TOKEN_FILE", "")
+	t.Setenv("DIA_BRIDGE_TOKEN_PATH", "")
+
+	custom := filepath.Join(t.TempDir(), "custom-token")
+	t.Setenv("DIA_TOKEN_FILE", custom)
+	if got := defaultTokenPath(); got != custom {
+		t.Fatalf("DIA_TOKEN_FILE: got %q want %q", got, custom)
+	}
+	t.Setenv("DIA_TOKEN_FILE", "")
+	t.Setenv("HANDCIUM_TOKEN_FILE", custom)
+	if got := defaultTokenPath(); got != custom {
+		t.Fatalf("HANDCIUM_TOKEN_FILE: got %q want %q", got, custom)
+	}
+	t.Setenv("HANDCIUM_TOKEN_FILE", "")
+	t.Setenv("DIA_BRIDGE_TOKEN_PATH", custom)
+	if got := defaultTokenPath(); got != custom {
+		t.Fatalf("DIA_BRIDGE_TOKEN_PATH: got %q want %q", got, custom)
+	}
+	t.Setenv("DIA_BRIDGE_TOKEN_PATH", "")
+
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, ".bridge-token"), []byte("x\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	assistant := filepath.Join(root, "a", "b")
+	if err := os.MkdirAll(assistant, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := walkUpToken(assistant); !ok || got != filepath.Join(root, ".bridge-token") {
+		t.Fatalf("walkUpToken: got %q ok=%v", got, ok)
+	}
+	lone := t.TempDir()
+	if _, ok := walkUpToken(lone); ok {
+		t.Fatalf("walkUpToken(%q) found a token where none exists", lone)
+	}
+	if !strings.HasSuffix(defaultTokenPath(), ".bridge-token") {
+		t.Fatalf("defaultTokenPath must end in .bridge-token, got %q", defaultTokenPath())
+	}
+}
 
 func notStarted() map[string]any {
 	return map[string]any{"ok": false, "error": timeoutText, "started": false, "withdrawn": true}
