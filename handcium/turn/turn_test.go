@@ -3,6 +3,7 @@ package turn
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,22 +14,54 @@ import (
 	"github.com/jayptl-me/handcium/handcium/sites"
 )
 
+type cdpCall struct {
+	Method string
+	Params map[string]any
+}
+
 // fakeTab serves queued sample/record replies by script marker. The test
 // site's scripts are single markers ("SAMPLE", "RECORD", ...) so the
 // dispatch never reads a real page's words.
 type fakeTab struct {
-	mu       sync.Mutex
-	samples  []string
-	records  []string
-	lastS    string
-	lastR    string
-	types    []string
-	sends    []string
-	reloaded bool
+	mu          sync.Mutex
+	id          int
+	samples     []string
+	sampleErrs  []error
+	records     []string
+	recordErrs  []error
+	lastS       string
+	lastR       string
+	types       []string
+	typeErrs    []error
+	sends       []string
+	sendErrs    []error
+	stops       []string
+	stopErrs    []error
+	cdpErrs     []error
+	cdpCalls    []cdpCall
+	reloadErrs  []error
+	reloadCount int
+	reloaded    bool
+	closed      bool
+	clearCount  int
+	evalScripts []string
 }
 
-func (f *fakeTab) ID() int { return 7 }
-func (f *fakeTab) Close() error { return nil }
+func (f *fakeTab) ID() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.id != 0 {
+		return f.id
+	}
+	return 7
+}
+
+func (f *fakeTab) Close() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.closed = true
+	return nil
+}
 
 func pop(q []string, last string) (string, string) {
 	if len(q) == 0 {
@@ -37,11 +70,24 @@ func pop(q []string, last string) (string, string) {
 	return q[0], q[0]
 }
 
+func popErr(q *[]error) error {
+	if len(*q) == 0 {
+		return nil
+	}
+	err := (*q)[0]
+	*q = (*q)[1:]
+	return err
+}
+
 func (f *fakeTab) Eval(_ context.Context, script string) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.evalScripts = append(f.evalScripts, script)
 	switch {
 	case strings.Contains(script, "SAMPLE"):
+		if err := popErr(&f.sampleErrs); err != nil {
+			return "", err
+		}
 		f.lastS, _ = pop(f.samples, f.lastS)
 		if len(f.samples) > 0 {
 			f.samples = f.samples[1:]
@@ -51,6 +97,9 @@ func (f *fakeTab) Eval(_ context.Context, script string) (string, error) {
 		}
 		return f.lastS, nil
 	case strings.Contains(script, "RECORD"):
+		if err := popErr(&f.recordErrs); err != nil {
+			return "", err
+		}
 		f.lastR, _ = pop(f.records, f.lastR)
 		if len(f.records) > 0 {
 			f.records = f.records[1:]
@@ -60,6 +109,9 @@ func (f *fakeTab) Eval(_ context.Context, script string) (string, error) {
 		}
 		return f.lastR, nil
 	case strings.Contains(script, "TYPE"):
+		if err := popErr(&f.typeErrs); err != nil {
+			return "", err
+		}
 		if len(f.types) > 0 {
 			v := f.types[0]
 			f.types = f.types[1:]
@@ -67,22 +119,53 @@ func (f *fakeTab) Eval(_ context.Context, script string) (string, error) {
 		}
 		return `{"ok":true,"draft":"hello"}`, nil
 	case strings.Contains(script, "SEND"):
+		if err := popErr(&f.sendErrs); err != nil {
+			return "", err
+		}
 		if len(f.sends) > 0 {
 			v := f.sends[0]
 			f.sends = f.sends[1:]
 			return v, nil
 		}
 		return `{"ok":true}`, nil
+	case strings.Contains(script, "STOP"):
+		if err := popErr(&f.stopErrs); err != nil {
+			return "", err
+		}
+		if len(f.stops) > 0 {
+			v := f.stops[0]
+			f.stops = f.stops[1:]
+			return v, nil
+		}
+		return `{"ok":true}`, nil
+	case strings.Contains(script, "CLEAR"):
+		f.clearCount++
+		return `{}`, nil
 	default:
 		return `{}`, nil
 	}
 }
 
-func (f *fakeTab) CDP(_ context.Context, _ string, _ map[string]any) (any, error) {
+func (f *fakeTab) CDP(_ context.Context, method string, params map[string]any) (any, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.cdpCalls = append(f.cdpCalls, cdpCall{Method: method, Params: params})
+	if err := popErr(&f.cdpErrs); err != nil {
+		return nil, err
+	}
 	return nil, nil
 }
 
-func (f *fakeTab) Reload(_ context.Context) error { f.reloaded = true; return nil }
+func (f *fakeTab) Reload(_ context.Context) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.reloadCount++
+	if err := popErr(&f.reloadErrs); err != nil {
+		return err
+	}
+	f.reloaded = true
+	return nil
+}
 
 func testSite(record string, states bool, settleHard float64) *sites.Site {
 	return &sites.Site{
@@ -102,12 +185,13 @@ func f64p(v float64) *float64 { return &v }
 
 func fastCadence(t *testing.T) {
 	t.Helper()
-	oldA, oldE := RecordAfter, RecordEvery
+	oldA, oldE, oldSP := RecordAfter, RecordEvery, sendPollEvery
 	RecordAfter, RecordEvery = 10*time.Millisecond, 10*time.Millisecond
+	sendPollEvery = 1 * time.Millisecond
 	one := 1
 	BridgePollers = func() *int { return &one }
 	t.Cleanup(func() {
-		RecordAfter, RecordEvery = oldA, oldE
+		RecordAfter, RecordEvery, sendPollEvery = oldA, oldE, oldSP
 		BridgePollers = func() *int { return nil }
 	})
 }
@@ -227,5 +311,256 @@ func TestSampleParse(t *testing.T) {
 	data, _ := json.Marshal(s)
 	if !strings.Contains(string(data), `"assistants":3`) {
 		t.Fatalf("marshal %s", data)
+	}
+}
+
+// ---- Commit 1: Send, confirmSent, running, typeByCDP, PressEnter ------------
+
+func TestConfirmSentExistingURLTimesOut(t *testing.T) {
+	fastCadence(t)
+	site := testSite("RECORD", true, 45)
+	site.SendConfirmS = f64p(0.05)
+	tab := &fakeTab{
+		samples: []string{
+			// Existing chat URL with no Stop and no new assistant container.
+			`{"composer":true,"stop":false,"assistants":1,"url":"https://chatgpt.com/c/abc12345","text":"prior"}`,
+		},
+	}
+	conv := &Conversation{Tab: tab, Site: site, ChatID: "abc12345", before: 1}
+	err := conv.confirmSent(context.Background())
+	var te *TurnError
+	if !errors.As(err, &te) {
+		t.Fatalf("confirmSent on existing chat URL with no turn start: got err=%v, want *TurnError timeout", err)
+	}
+	if !strings.Contains(te.Error(), "never left the page") {
+		t.Fatalf("unexpected TurnError message: %q", te.Error())
+	}
+}
+
+func TestConfirmSentBootInitializesChatID(t *testing.T) {
+	fastCadence(t)
+	site := testSite("RECORD", true, 45)
+	site.SendConfirmS = f64p(0.05)
+	tab := &fakeTab{
+		samples: []string{
+			// Boot: awaitComposer + Settled on an attached existing chat URL.
+			`{"composer":true,"stop":false,"assistants":2,"url":"https://chatgpt.com/c/deadbeef1234","text":"old"}`,
+		},
+	}
+	conv := &Conversation{Tab: tab, Site: site}
+	if err := conv.Boot(context.Background(), 1); err != nil {
+		t.Fatalf("Boot: %v", err)
+	}
+	if conv.ChatID != "deadbeef1234" {
+		t.Fatalf("Boot did not initialize ChatID from URL: got %q, want %q", conv.ChatID, "deadbeef1234")
+	}
+	err := conv.confirmSent(context.Background())
+	var te *TurnError
+	if !errors.As(err, &te) {
+		t.Fatalf("confirmSent after Boot on attached chat: got err=%v, want *TurnError", err)
+	}
+}
+
+func TestRunningSignals(t *testing.T) {
+	site := testSite("RECORD", true, 45)
+	conv := &Conversation{Site: site, before: 1}
+
+	// Turn 1: brand-new chat gets a conversation ID in the URL -> running true and records ChatID.
+	if !conv.running(Sample{URL: "https://chatgpt.com/c/1111aaaa", Assistants: 1}) {
+		t.Fatal("new conversation ID on turn 1 must count as running")
+	}
+	if conv.ChatID != "1111aaaa" {
+		t.Fatalf("ChatID = %q, want 1111aaaa", conv.ChatID)
+	}
+	// Turn 2: same conversation ID with no Stop and no new assistant -> must be false.
+	if conv.running(Sample{URL: "https://chatgpt.com/c/1111aaaa", Assistants: 1}) {
+		t.Fatal("existing conversation ID must not count as running on turn 2")
+	}
+	// Stop=true -> running true.
+	if !conv.running(Sample{URL: "https://chatgpt.com/c/1111aaaa", Stop: true, Assistants: 1}) {
+		t.Fatal("Stop=true must count as running")
+	}
+	// Assistants > before -> running true.
+	if !conv.running(Sample{URL: "https://chatgpt.com/c/1111aaaa", Assistants: 2}) {
+		t.Fatal("Assistants > before must count as running")
+	}
+	// Brand-new conversation ID replacing prior -> running true and updates ChatID.
+	if !conv.running(Sample{URL: "https://chatgpt.com/c/2222bbbb", Assistants: 1}) {
+		t.Fatal("different conversation ID must count as running")
+	}
+	if conv.ChatID != "2222bbbb" {
+		t.Fatalf("ChatID = %q, want 2222bbbb", conv.ChatID)
+	}
+}
+
+func TestSendEvalErrorDuringPoll(t *testing.T) {
+	fastCadence(t)
+	evalErr := errors.New("send button eval failed")
+	tab := &fakeTab{
+		types:    []string{`{"ok":true,"draft":"hello world"}`},
+		sendErrs: []error{evalErr},
+	}
+	conv := &Conversation{Tab: tab, Site: testSite("RECORD", true, 45)}
+	err := conv.Send(context.Background(), "hello world")
+	if !errors.Is(err, evalErr) {
+		t.Fatalf("Send err = %v, want %v", err, evalErr)
+	}
+	if len(tab.cdpCalls) != 0 {
+		t.Fatalf("expected no CDP calls after SEND eval error, got %+v", tab.cdpCalls)
+	}
+}
+
+func TestSendSuccessAndCDPFallback(t *testing.T) {
+	fastCadence(t)
+	// Direct type lands, send button clicks, confirmSent sees Stop.
+	tab := &fakeTab{
+		types:   []string{`{"ok":true,"draft":"hello world"}`},
+		sends:   []string{`{"ok":true}`},
+		samples: []string{`{"composer":true,"stop":true,"assistants":0,"url":"https://chatgpt.com/c/abc12345"}`},
+	}
+	conv := &Conversation{Tab: tab, Site: testSite("RECORD", true, 45)}
+	if err := conv.Send(context.Background(), "hello world"); err != nil {
+		t.Fatalf("Send direct: %v", err)
+	}
+
+	// Type returns empty draft -> falls back to typeByCDP -> lands -> send ok.
+	tab2 := &fakeTab{
+		types: []string{`{"ok":true,"draft":""}`},
+		sends: []string{`{"ok":true}`},
+		samples: []string{
+			`{"composer":true,"draft":"hello via cdp","url":"https://chatgpt.com/"}`,
+			`{"composer":true,"stop":true,"assistants":1,"url":"https://chatgpt.com/c/abc12345"}`,
+		},
+	}
+	conv2 := &Conversation{Tab: tab2, Site: testSite("RECORD", true, 45)}
+	if err := conv2.Send(context.Background(), "hello via cdp"); err != nil {
+		t.Fatalf("Send CDP fallback: %v", err)
+	}
+	if len(tab2.cdpCalls) != 1 || tab2.cdpCalls[0].Method != "Input.insertText" {
+		t.Fatalf("expected Input.insertText CDP call, got %+v", tab2.cdpCalls)
+	}
+
+	// Send button never reports ok:true -> falls back to pressEnterKeys -> confirms sent.
+	sends := make([]string, 40)
+	for i := range sends {
+		sends[i] = `{"ok":false}`
+	}
+	tab3 := &fakeTab{
+		types:   []string{`{"ok":true,"draft":"hello enter"}`},
+		sends:   sends,
+		samples: []string{`{"composer":true,"stop":true,"assistants":1,"url":"https://chatgpt.com/c/abc12345"}`},
+	}
+	conv3 := &Conversation{Tab: tab3, Site: testSite("RECORD", true, 45)}
+	if err := conv3.Send(context.Background(), "hello enter"); err != nil {
+		t.Fatalf("Send Enter fallback: %v", err)
+	}
+	if len(tab3.cdpCalls) != 2 || tab3.cdpCalls[0].Method != "Input.dispatchKeyEvent" {
+		t.Fatalf("expected keyDown/keyUp CDP fallback, got %+v", tab3.cdpCalls)
+	}
+
+	// Context cancelled during send polling returns ctx.Err().
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	tab4 := &fakeTab{
+		types: []string{`{"ok":true,"draft":"hello cancel"}`},
+		sends: []string{`{"ok":false}`},
+	}
+	conv4 := &Conversation{Tab: tab4, Site: testSite("RECORD", true, 45)}
+	if err := conv4.Send(ctx, "hello cancel"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Send cancel err = %v, want context.Canceled", err)
+	}
+}
+
+func TestSendErrorPaths(t *testing.T) {
+	fastCadence(t)
+	site := testSite("RECORD", true, 45)
+
+	// Type Eval error.
+	typeErr := errors.New("type eval boom")
+	conv := &Conversation{Tab: &fakeTab{typeErrs: []error{typeErr}}, Site: site}
+	if err := conv.Send(context.Background(), "hi"); !errors.Is(err, typeErr) {
+		t.Fatalf("got %v, want %v", err, typeErr)
+	}
+
+	// Bad JSON from Type.
+	conv = &Conversation{Tab: &fakeTab{types: []string{"not-json"}}, Site: site}
+	if err := conv.Send(context.Background(), "hi"); err == nil || !strings.Contains(err.Error(), "bad reply") {
+		t.Fatalf("got %v, want bad reply TurnError", err)
+	}
+
+	// Type ok:false.
+	conv = &Conversation{Tab: &fakeTab{types: []string{`{"ok":false,"why":"no composer"}`}}, Site: site}
+	if err := conv.Send(context.Background(), "hi"); err == nil || !strings.Contains(err.Error(), "no composer") {
+		t.Fatalf("got %v, want no composer TurnError", err)
+	}
+
+	// typeByCDP fails with CDP error.
+	cdpErr := errors.New("cdp insert failed")
+	conv = &Conversation{Tab: &fakeTab{types: []string{`{"ok":true,"draft":""}`}, cdpErrs: []error{cdpErr}}, Site: site}
+	if err := conv.Send(context.Background(), "hi"); !errors.Is(err, cdpErr) {
+		t.Fatalf("got %v, want %v", err, cdpErr)
+	}
+
+	// typeByCDP succeeds but text still didn't land.
+	conv = &Conversation{Tab: &fakeTab{
+		types:   []string{`{"ok":true,"draft":""}`},
+		samples: []string{`{"composer":true,"draft":"unrelated"}`},
+	}, Site: site}
+	if err := conv.Send(context.Background(), "hi"); err == nil || !strings.Contains(err.Error(), "did not land") {
+		t.Fatalf("got %v, want did not land TurnError", err)
+	}
+
+	// typeByCDP Sample error.
+	sampleErr := errors.New("sample after cdp failed")
+	conv = &Conversation{Tab: &fakeTab{
+		types:      []string{`{"ok":true,"draft":""}`},
+		sampleErrs: []error{sampleErr},
+	}, Site: site}
+	if err := conv.Send(context.Background(), "hi"); !errors.Is(err, sampleErr) {
+		t.Fatalf("got %v, want %v", err, sampleErr)
+	}
+}
+
+func TestPressEnterAndConfirmSentErrors(t *testing.T) {
+	fastCadence(t)
+	site := testSite("RECORD", true, 45)
+
+	// PressEnter dispatches keyDown + keyUp and confirms sent.
+	tab := &fakeTab{
+		samples: []string{`{"composer":true,"stop":true,"assistants":1,"url":"https://chatgpt.com/c/abc12345"}`},
+	}
+	conv := &Conversation{Tab: tab, Site: site}
+	if err := conv.PressEnter(context.Background()); err != nil {
+		t.Fatalf("PressEnter: %v", err)
+	}
+	if len(tab.cdpCalls) != 2 || tab.cdpCalls[0].Params["type"] != "keyDown" || tab.cdpCalls[1].Params["type"] != "keyUp" {
+		t.Fatalf("unexpected PressEnter CDP calls: %+v", tab.cdpCalls)
+	}
+
+	// PressEnter CDP error returns TurnError.
+	tabErr := &fakeTab{cdpErrs: []error{errors.New("cdp down")}}
+	convErr := &Conversation{Tab: tabErr, Site: site}
+	var te *TurnError
+	if err := convErr.PressEnter(context.Background()); !errors.As(err, &te) {
+		t.Fatalf("PressEnter CDP err = %v, want *TurnError", err)
+	}
+
+	// confirmSent Sample error.
+	sampleErr := errors.New("sample failed")
+	convSampleErr := &Conversation{Tab: &fakeTab{sampleErrs: []error{sampleErr}}, Site: site}
+	if err := convSampleErr.confirmSent(context.Background()); !errors.Is(err, sampleErr) {
+		t.Fatalf("confirmSent sample err = %v, want %v", err, sampleErr)
+	}
+
+	// confirmSent context cancellation.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	convCancel := &Conversation{
+		Tab:    &fakeTab{samples: []string{`{"composer":true,"stop":false,"assistants":0,"url":"https://chatgpt.com/"}`}},
+		Site:   site,
+		before: 0,
+	}
+	if err := convCancel.confirmSent(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("confirmSent cancel err = %v, want context.Canceled", err)
 	}
 }

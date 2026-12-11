@@ -39,8 +39,9 @@ const (
 // RecordAfter and RecordEvery are vars (not consts) so tests can shrink
 // the cadence; production keeps the measured values above.
 var (
-	RecordAfter = time.Duration(RecordAfterS * float64(time.Second))
-	RecordEvery = time.Duration(RecordEveryS * float64(time.Second))
+	RecordAfter   = time.Duration(RecordAfterS * float64(time.Second))
+	RecordEvery   = time.Duration(RecordEveryS * float64(time.Second))
+	sendPollEvery = 250 * time.Millisecond
 )
 
 // FrozenMarker is Dia's refusal for page work on a parked tab. Every
@@ -374,6 +375,9 @@ func (c *Conversation) Boot(ctx context.Context, limitS float64) error {
 	}
 	if state.URL != "" {
 		c.url = state.URL
+		if id := c.Site.ConversationIn(state.URL); id != "" {
+			c.ChatID = id
+		}
 	}
 	c.before = state.Assistants
 	return nil
@@ -568,7 +572,8 @@ func (c *Conversation) Send(ctx context.Context, text string) error {
 		}
 	}
 	clicked := false
-	sendTick := time.NewTicker(250 * time.Millisecond)
+	sendTick := time.NewTicker(sendPollEvery)
+	defer sendTick.Stop()
 	for i := 0; i < 40 && !clicked; i++ {
 		out, err := c.Tab.Eval(ctx, c.js(c.Site.Send, nil))
 		if err != nil {
@@ -584,7 +589,6 @@ func (c *Conversation) Send(ctx context.Context, text string) error {
 		}
 		select {
 		case <-ctx.Done():
-			sendTick.Stop()
 			return ctx.Err()
 		case <-sendTick.C:
 		}
@@ -635,13 +639,18 @@ func (c *Conversation) typeByCDP(ctx context.Context, text string) (string, erro
 }
 
 // running is whether a sample shows a turn in flight: Stop up, a new
-// answer, or a conversation id in the URL (the site's own pattern).
+// answer, or a new conversation id in the URL (the site's own pattern).
 func (c *Conversation) running(s Sample) bool {
+	prev := c.ChatID
+	if prev == "" && c.url != "" {
+		prev = c.Site.ConversationIn(c.url)
+	}
 	found := c.Site.ConversationIn(s.URL)
+	newChat := found != "" && found != prev
 	if found != "" {
 		c.ChatID = found
 	}
-	return s.Stop || s.Assistants > c.before || found != ""
+	return s.Stop || s.Assistants > c.before || newChat
 }
 
 func (c *Conversation) pressEnterKeys(ctx context.Context) error {
