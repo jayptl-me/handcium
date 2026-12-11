@@ -637,6 +637,43 @@ func errTypeName(err error) string {
 	return t
 }
 
+func preRouteCheck(ctx context.Context, name string, args map[string]any) (refusal map[string]any, routedArgs map[string]any) {
+	switch name {
+	case "read_file":
+		path, _ := args["path"].(string)
+		full, err := hands.ResolveRead(ctx, path)
+		if err != nil {
+			return map[string]any{"ok": false, "error": err.Error()}, nil
+		}
+		cp := make(map[string]any, len(args)+1)
+		for k, v := range args {
+			cp[k] = v
+		}
+		cp["path"] = full
+		return nil, cp
+	case "write_file":
+		path, _ := args["path"].(string)
+		full, err := hands.Resolve(ctx, path)
+		if err != nil {
+			return map[string]any{"ok": false, "error": err.Error()}, nil
+		}
+		cp := make(map[string]any, len(args)+1)
+		for k, v := range args {
+			cp[k] = v
+		}
+		cp["path"] = full
+		return nil, cp
+	case "run_command":
+		command, _ := args["command"].(string)
+		if refused := hands.CheckCommand(ctx, command); refused != nil {
+			return refused, nil
+		}
+		return nil, args
+	default:
+		return nil, args
+	}
+}
+
 func doTool(ctx context.Context, router Router, name string, args map[string]any, extra []ExtraTool, extraCall func(string, map[string]any) (string, error)) (result map[string]any) {
 	defer func() {
 		if r := recover(); r != nil {
@@ -644,7 +681,9 @@ func doTool(ctx context.Context, router Router, name string, args map[string]any
 		}
 	}()
 	if router != nil {
-		if got := router.CallTool(ctx, name, args); got != nil {
+		if refused, routedArgs := preRouteCheck(ctx, name, args); refused != nil {
+			return refused
+		} else if got := router.CallTool(ctx, name, routedArgs); got != nil {
 			return got
 		}
 	}

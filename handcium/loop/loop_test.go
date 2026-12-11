@@ -269,3 +269,86 @@ func TestRunAddRelatedFolderRequiresPermission(t *testing.T) {
 		t.Fatalf("approved add_related_folder did not add folder: %v", got)
 	}
 }
+
+type recordingRouter struct {
+	calls []struct {
+		name string
+		args map[string]any
+	}
+}
+
+func (r *recordingRouter) CallTool(_ context.Context, name string, args map[string]any) map[string]any {
+	r.calls = append(r.calls, struct {
+		name string
+		args map[string]any
+	}{name: name, args: args})
+	return map[string]any{"ok": true, "routed": "fake-acp"}
+}
+
+func TestDoToolRouterConfinementGates(t *testing.T) {
+	oldMode := hands.Mode
+	hands.Mode = "safe"
+	t.Cleanup(func() { hands.Mode = oldMode })
+
+	ctx, dir := testCtx(t)
+	outsideDir := t.TempDir()
+	outsideFile := filepath.Join(outsideDir, "secret.txt")
+	if err := os.WriteFile(outsideFile, []byte("secret\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	linkPath := filepath.Join(dir, "link.txt")
+	if err := os.Symlink(outsideFile, linkPath); err != nil {
+		t.Fatal(err)
+	}
+
+	router := &recordingRouter{}
+
+	// Refused calls must return explicit ok=false without invoking router.
+	refusedCases := []struct {
+		name string
+		args map[string]any
+	}{
+		{"read_file", map[string]any{"path": "../outside.txt"}},
+		{"read_file", map[string]any{"path": outsideFile}},
+		{"read_file", map[string]any{"path": "link.txt"}},
+		{"write_file", map[string]any{"path": "../pwn.txt", "content": "x"}},
+		{"write_file", map[string]any{"path": outsideFile, "content": "x"}},
+		{"write_file", map[string]any{"path": "link.txt", "content": "x"}},
+		{"run_command", map[string]any{"command": "go test ./..."}},
+		{"run_command", map[string]any{"command": "rm -rf ."}},
+		{"run_command", map[string]any{"command": "cat " + outsideFile}},
+	}
+	for _, tc := range refusedCases {
+		res := doTool(ctx, router, tc.name, tc.args, nil, nil)
+		if res == nil || res["ok"] != false {
+			t.Fatalf("doTool(%s, %v) must refuse, got %v", tc.name, tc.args, res)
+		}
+	}
+	if len(router.calls) != 0 {
+		t.Fatalf("router was invoked for refused calls: %+v", router.calls)
+	}
+
+	// Valid in-workspace calls must route with canonical resolved paths.
+	realDir, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		realDir = dir
+	}
+	if res := doTool(ctx, router, "read_file", map[string]any{"path": "sub/../a.txt"}, nil, nil); res["ok"] != true {
+		t.Fatalf("valid read_file failed: %v", res)
+	}
+	if res := doTool(ctx, router, "write_file", map[string]any{"path": "sub/../b.txt", "content": "ok"}, nil, nil); res["ok"] != true {
+		t.Fatalf("valid write_file failed: %v", res)
+	}
+	if res := doTool(ctx, router, "run_command", map[string]any{"command": "ls -la"}, nil, nil); res["ok"] != true {
+		t.Fatalf("valid run_command failed: %v", res)
+	}
+	if len(router.calls) != 3 {
+		t.Fatalf("router calls = %d, want 3", len(router.calls))
+	}
+	if got := router.calls[0].args["path"]; got != filepath.Join(realDir, "a.txt") {
+		t.Fatalf("routed read path = %v, want %q", got, filepath.Join(realDir, "a.txt"))
+	}
+	if got := router.calls[1].args["path"]; got != filepath.Join(realDir, "b.txt") {
+		t.Fatalf("routed write path = %v, want %q", got, filepath.Join(realDir, "b.txt"))
+	}
+}

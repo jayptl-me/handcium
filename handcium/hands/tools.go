@@ -362,8 +362,10 @@ func JobOutput(jobID string, tailLines int) map[string]any {
 	}
 }
 
-// RunCommand is the shell tool with the Mac-compute and mode gates.
-func RunCommand(ctx context.Context, command string, timeoutS float64) map[string]any {
+// CheckCommand enforces the Mac-compute and mode gates for a shell command.
+// It returns an explicit refusal map (ok=false, blocked=true) when blocked,
+// or nil when the command may run.
+func CheckCommand(ctx context.Context, command string) map[string]any {
 	if built := MacBuildWhy(command); built != "" {
 		logLine(fmt.Sprintf("refused compute on the Mac: %.90s -> %s", command, built))
 		return map[string]any{
@@ -379,6 +381,14 @@ func RunCommand(ctx context.Context, command string, timeoutS float64) map[strin
 			"error":   fmt.Sprintf("blocked: %s. This harness runs commands in %s mode; a person has to run this one, or the mode has to be widened before it starts.", why, Mode),
 			"command": command,
 		}
+	}
+	return nil
+}
+
+// RunCommand is the shell tool with the Mac-compute and mode gates.
+func RunCommand(ctx context.Context, command string, timeoutS float64) map[string]any {
+	if refused := CheckCommand(ctx, command); refused != nil {
+		return refused
 	}
 	t := timeoutS
 	if t == 0 {
