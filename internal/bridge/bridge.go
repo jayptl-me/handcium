@@ -228,9 +228,6 @@ func New(cfg Config) (*Server, error) {
 	}, nil
 }
 
-// Config returns the resolved configuration.
-func (s *Server) Config() Config { return s.cfg }
-
 // ConnContext remembers each connection so a poll handler can tell a dead
 // poller from a parked one and close stalled pollers.
 func (s *Server) ConnContext(ctx context.Context, c net.Conn) context.Context {

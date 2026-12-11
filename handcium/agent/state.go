@@ -265,14 +265,6 @@ func (s *Server) modelKnown(site, slug string) bool {
 	return false
 }
 
-func (s *Server) modelValues(site string) []string {
-	out := []string{}
-	for _, m := range s.catalogFor(site) {
-		out = append(out, m.Slug)
-	}
-	return out
-}
-
 func (s *Server) sessionValue(entry map[string]any, site string) string {
 	v := strField(entry, "model")
 	if v == "" {

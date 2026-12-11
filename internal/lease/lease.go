@@ -83,11 +83,6 @@ func Payload(agent string, timeoutSeconds float64) map[string]any {
 	}
 }
 
-// ExitPayload is Payload with the default exit deadline.
-func ExitPayload(agent string) map[string]any {
-	return Payload(agent, ExitTimeoutSeconds)
-}
-
 // SendExitTimeout POSTs the release for agent and never panics. It returns
 // (sent, why) exactly as Python's send does: "released", a refusal sentence,
 // "refused (HTTP n)", or "unreachable (<type>)".
@@ -166,13 +161,6 @@ func Arm(fn func(), register func(func())) bool {
 // ArmExit arms the exit release with no host registration. Main calls
 // RunExit (deferred, or from a signal handler) to fire it.
 func ArmExit(fn func()) bool { return Arm(fn, nil) }
-
-// Armed reports whether an exit release has been armed.
-func Armed() bool {
-	armMu.Lock()
-	defer armMu.Unlock()
-	return armed
-}
 
 // RunExit fires the armed release once. Nothing escapes it, mirroring the
 // atexit handler: a traceback here lands on the harness's own shutdown.

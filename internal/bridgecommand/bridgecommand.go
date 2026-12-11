@@ -93,9 +93,6 @@ func Client() *http.Client {
 	return &http.Client{Transport: &http.Transport{Proxy: nil}}
 }
 
-// BridgeOpener mirrors the Python name bridge_opener.
-func BridgeOpener() *http.Client { return Client() }
-
 // TokenHeader is the header every bridge command carries.
 const TokenHeader = "x-bridge-token"
 
