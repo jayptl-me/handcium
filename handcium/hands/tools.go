@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -450,18 +451,18 @@ func AskT3(ctx context.Context, what, detail string) (map[string]any, error) {
 }
 
 func GitStatus(ctx context.Context) map[string]any {
-	return RunOnce(ctx, "git status --short --branch", 20, true, nil)
+	return RunOnce(ctx, "git", 20, false, []string{"status", "--short", "--branch"})
 }
 
 func GitDiff(ctx context.Context, path string, staged bool) map[string]any {
-	cmd := "git diff"
+	args := []string{"diff"}
 	if staged {
-		cmd += " --cached"
+		args = append(args, "--cached")
 	}
 	if path != "" {
-		cmd += " -- " + path
+		args = append(args, "--", path)
 	}
-	return RunOnce(ctx, cmd, 30, true, nil)
+	return RunOnce(ctx, "git", 30, false, args)
 }
 
 func GitLog(ctx context.Context, limit int) map[string]any {
@@ -471,7 +472,7 @@ func GitLog(ctx context.Context, limit int) map[string]any {
 	if limit > 100 {
 		limit = 100
 	}
-	return RunOnce(ctx, fmt.Sprintf("git log --oneline -n %d", limit), 20, true, nil)
+	return RunOnce(ctx, "git", 20, false, []string{"log", "--oneline", "-n", strconv.Itoa(limit)})
 }
 
 // ---- skills -----------------------------------------------------------------

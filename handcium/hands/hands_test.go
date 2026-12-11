@@ -3,6 +3,7 @@ package hands
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -177,5 +178,128 @@ func TestTunnelGrantRefuses(t *testing.T) {
 	res, err := CallTool(ctx, "write_file", map[string]any{"path": "x.txt", "content": "y"}, true)
 	if err != nil || res["ok"] != false || res["needs_human"] != true {
 		t.Fatalf("tunnel write without grant = %v err %v", res, err)
+	}
+}
+
+func TestGitToolsDirectArgv(t *testing.T) {
+	ctx, dir := testCtx(t)
+
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+
+	runGit("init")
+	runGit("config", "user.name", "Test User")
+	runGit("config", "user.email", "test@example.com")
+
+	normalFile := "hello.txt"
+	spaceFile := "dir with space/my file.txt"
+	metaFile := "literal;echo_hi$(id).txt"
+
+	if err := os.WriteFile(filepath.Join(dir, normalFile), []byte("line1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "dir with space"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, spaceFile), []byte("alpha\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, metaFile), []byte("before\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	runGit("add", ".")
+	runGit("-c", "commit.gpgsign=false", "commit", "-m", "initial commit")
+
+	// Modify all three files.
+	if err := os.WriteFile(filepath.Join(dir, normalFile), []byte("line1\nline2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, spaceFile), []byte("alpha\nbeta\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, metaFile), []byte("before\nafter\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Normal path diff.
+	res := GitDiff(ctx, normalFile, false)
+	if res["ok"] != true {
+		t.Fatalf("GitDiff normal path failed: %v", res)
+	}
+	out, _ := res["output"].(string)
+	if !strings.Contains(out, "+line2") || strings.Contains(out, "+beta") {
+		t.Fatalf("unexpected normal diff output: %q", out)
+	}
+
+	// Path with spaces diff.
+	res = GitDiff(ctx, spaceFile, false)
+	if res["ok"] != true {
+		t.Fatalf("GitDiff space path failed: %v", res)
+	}
+	out, _ = res["output"].(string)
+	if !strings.Contains(out, "+beta") || strings.Contains(out, "+line2") {
+		t.Fatalf("unexpected space path diff output: %q", out)
+	}
+
+	// Literal filename containing shell metacharacters.
+	res = GitDiff(ctx, metaFile, false)
+	if res["ok"] != true {
+		t.Fatalf("GitDiff meta filename failed: %v", res)
+	}
+	out, _ = res["output"].(string)
+	if !strings.Contains(out, "+after") {
+		t.Fatalf("unexpected meta filename diff output: %q", out)
+	}
+
+	// Staged changes diff.
+	runGit("add", normalFile)
+	res = GitDiff(ctx, normalFile, true)
+	if res["ok"] != true {
+		t.Fatalf("GitDiff staged failed: %v", res)
+	}
+	out, _ = res["output"].(string)
+	if !strings.Contains(out, "+line2") {
+		t.Fatalf("unexpected staged diff output: %q", out)
+	}
+	// Unstaged diff for normalFile should now be empty.
+	res = GitDiff(ctx, normalFile, false)
+	if res["ok"] != true || strings.TrimSpace(res["output"].(string)) != "" {
+		t.Fatalf("expected empty unstaged diff for staged file, got: %v", res)
+	}
+
+	// Shell injection attempts must not execute commands.
+	marker1 := filepath.Join(dir, "pwned1")
+	marker2 := filepath.Join(dir, "pwned2")
+	marker3 := filepath.Join(dir, "pwned3")
+	injections := []string{
+		normalFile + "; touch " + marker1,
+		"$(touch " + marker2 + ")",
+		"`touch " + marker3 + "`",
+		"--output=" + marker1,
+	}
+	for _, payload := range injections {
+		_ = GitDiff(ctx, payload, false)
+	}
+	for _, marker := range []string{marker1, marker2, marker3} {
+		if _, err := os.Stat(marker); !os.IsNotExist(err) {
+			t.Fatalf("shell injection executed: marker %s was created", marker)
+		}
+	}
+
+	// GitStatus and GitLog direct argv checks.
+	st := GitStatus(ctx)
+	if st["ok"] != true || !strings.Contains(st["output"].(string), normalFile) {
+		t.Fatalf("GitStatus = %v", st)
+	}
+	lg := GitLog(ctx, 5)
+	if lg["ok"] != true || !strings.Contains(lg["output"].(string), "initial commit") {
+		t.Fatalf("GitLog = %v", lg)
 	}
 }
