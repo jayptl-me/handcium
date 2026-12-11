@@ -13,7 +13,7 @@ const BUILD = '2026-12-06-create-tab-agnostic';
 // live Dia tab through chrome.debugger (CDP 1.3). No launch flag, no restart.
 //
 // Commands: status, list_tabs, attach, detach, eval, cdp, navigate, snapshot,
-//           click, click_text, fill, network, body, console, shot,
+//           click, fill, network, body, console, shot,
 //           batch, wait_for, type, editor_set, press, reload_extension
 //           act, find, scroll, drag, mouse  (real input; 2026-11-26)
 //           claim, release  (work in our own tab, never Jay's; 2026-11-26)
@@ -1279,12 +1279,6 @@ async function run(cmd) {
     case 'click': {
       const target = await resolveTarget({ selector: cmd.selector, ref: cmd.ref, name: cmd.name, role: cmd.role });
       const r = await perform(cmd.how || 'click', target, cmd);
-      return { clicked: r, target };
-    }
-
-    case 'click_text': {
-      const target = await resolveTarget({ text: cmd.text });
-      const r = await perform('click', target, cmd);
       return { clicked: r, target };
     }
 
