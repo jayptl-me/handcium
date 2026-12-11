@@ -6,7 +6,7 @@
 // "which build is running" on 3 Dec 2026 and a live sweep contradicted the
 // code on disk. The `status` reply's `browser` field is the second,
 // shape-level way to tell them apart; this string is the first.
-const BUILD = '2026-12-06-create-tab-agnostic';
+const BUILD = '2026-12-11-fail-closed-agent-checks';
 
 // Dia Live Bridge — command channel.
 // The extension long-polls the local bridge for commands and executes them against a
@@ -1805,8 +1805,8 @@ async function run(cmd) {
       const tabId = cmd.tabId != null ? cmd.tabId : attachedTabId;
       if (tabId == null) throw new Error(`${cmd.type} needs tabId`);
       const tab = await chrome.tabs.get(tabId);
-      // Ours means this agent's own tab when the caller says who it is (pagehands, 4 Dec 2026).
-      const ours = cmd.agent ? owners.get(tabId) === cmd.agent : ownedTabs.has(tabId);
+      // Ours means this agent's own tab; fail closed without a matching agent.
+      const ours = typeof cmd.agent === 'string' && cmd.agent !== '' && owners.get(tabId) === cmd.agent;
       const refusal = domActRefusal(cmd.type, tab && tab.url, { ours, force: cmd.force === true });
       if (refusal) throw new Error(refusal);
       if (cmd.type === 'dom_key' && !cmd.key) throw new Error('dom_key needs key');
