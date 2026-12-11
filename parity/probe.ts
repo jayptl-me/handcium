@@ -143,9 +143,9 @@ for (const v of ["3", "6", undefined]) {
 await withRig(async (r) => {
   const sock = await Bun.connect({ hostname: "127.0.0.1", port: Number(new URL(BASE).port), socket: {
     data(_s, d) { (globalThis as any).__p7 = ((globalThis as any).__p7 ?? "") + new TextDecoder().decode(d); }, } });
-  sock.write("POST /request HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: 2\r\nx-bridge-token: bad\r\n\r\n{}");
+  sock.write("POST /request HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 2\r\nx-bridge-token: bad\r\n\r\n{}");
   await Bun.sleep(300);
-  sock.write("GET /health HTTP/1.1\r\nHost: x\r\n\r\n");
+  sock.write(`GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nx-bridge-token: ${r.token}\r\n\r\n`);
   await Bun.sleep(500); sock.end();
   const txt: string = (globalThis as any).__p7 ?? "";
   out("P7 keepalive.statuslines", txt.split("\r\n").filter((l) => l.startsWith("HTTP/")));

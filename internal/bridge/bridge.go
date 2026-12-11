@@ -1,7 +1,7 @@
 // Package bridge is the local half of the Dia bridge: an HTTP server on
 // 127.0.0.1:9777 between the extension's long-poll and local callers.
 //
-//	GET  /health          no token needed; names pollers, inflight and leases
+//	GET  /health          token required; names pollers, inflight and leases
 //	GET  /cmd?ack=1       extension long-poll (token required)
 //	POST /ack             extension confirms it started a handed-out command
 //	POST /result          extension answers a command
@@ -27,9 +27,11 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -44,8 +46,9 @@ const (
 	QueueWait  = 25 * time.Second
 	AckWait    = 3 * time.Second
 	CallWait   = 90 * time.Second
-	ResultTTL  = 120 * time.Second
-	SweepEvery = 30 * time.Second
+	ResultTTL         = 120 * time.Second
+	SweepEvery        = 30 * time.Second
+	ReadHeaderTimeout = 5 * time.Second
 )
 
 // Config controls a Server. Zero durations take the constants above.
@@ -248,9 +251,14 @@ func (s *Server) Handler() http.Handler {
 	return http.HandlerFunc(s.serveHTTP)
 }
 
-// HTTPServer is a ready http.Server with connection tracking wired in.
+// HTTPServer is a ready http.Server with connection tracking and header timeout wired in.
 func (s *Server) HTTPServer() *http.Server {
-	return &http.Server{Addr: s.cfg.Addr, Handler: s.Handler(), ConnContext: s.ConnContext}
+	return &http.Server{
+		Addr:              s.cfg.Addr,
+		Handler:           s.Handler(),
+		ConnContext:       s.ConnContext,
+		ReadHeaderTimeout: ReadHeaderTimeout,
+	}
 }
 
 // Close stops the ticker goroutine.
@@ -627,10 +635,79 @@ func (s *Server) forbidden(w http.ResponseWriter) {
 	})
 }
 
+func isValidPort(port string) bool {
+	if port == "" {
+		return false
+	}
+	n, err := strconv.Atoi(port)
+	return err == nil && n >= 1 && n <= 65535
+}
+
+// isLoopbackHostHeader reports whether an HTTP Host header names only a
+// loopback host (127.0.0.1, [::1], or localhost) with an optional valid port.
+func isLoopbackHostHeader(raw string) bool {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return false
+	}
+	var host string
+	if strings.HasPrefix(raw, "[") {
+		if strings.HasSuffix(raw, "]") {
+			host = raw[1 : len(raw)-1]
+		} else {
+			h, port, err := net.SplitHostPort(raw)
+			if err != nil || !isValidPort(port) {
+				return false
+			}
+			host = h
+		}
+	} else if strings.Contains(raw, ":") {
+		h, port, err := net.SplitHostPort(raw)
+		if err != nil || !isValidPort(port) {
+			return false
+		}
+		host = h
+	} else {
+		host = raw
+	}
+	return bridgecommand.LoopbackHosts[strings.ToLower(host)]
+}
+
+// isAllowedOrigin allows requests with no Origin header (local CLI/Go clients)
+// or a chrome-extension://<id> origin (the browser extension).
+func isAllowedOrigin(origin string) bool {
+	if origin == "" {
+		return true
+	}
+	u, err := url.Parse(origin)
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(u.Scheme, "chrome-extension") &&
+		u.Host != "" &&
+		(u.Path == "" || u.Path == "/") &&
+		u.RawQuery == "" &&
+		u.Fragment == ""
+}
+
 // serveHTTP mirrors the Python handler: GET health/events/cmd, POST
 // ack/result/report/request, everything else 404, other methods 501 (which
 // is also what refuses cross-origin preflights).
 func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
+	if !isLoopbackHostHeader(r.Host) {
+		writeJSON(w, http.StatusForbidden, map[string]any{
+			"ok":    false,
+			"error": "forbidden: invalid Host header",
+		})
+		return
+	}
+	if !isAllowedOrigin(r.Header.Get("Origin")) {
+		writeJSON(w, http.StatusForbidden, map[string]any{
+			"ok":    false,
+			"error": "forbidden: untrusted Origin header",
+		})
+		return
+	}
 	switch r.Method {
 	case http.MethodGet:
 		s.doGet(w, r)
@@ -644,6 +721,10 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 func (s *Server) doGet(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.Path
 	if strings.HasPrefix(path, "/health") {
+		if !s.authed(r) {
+			s.forbidden(w)
+			return
+		}
 		s.mu.Lock()
 		now := time.Now()
 		var age, rage, oldestAge, leasedAge any
@@ -810,17 +891,28 @@ func (s *Server) doCmd(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (s *Server) doPost(w http.ResponseWriter, r *http.Request) {
-	path := r.URL.Path
-	for _, p := range []string{"/result", "/report", "/request", "/ack"} {
-		if strings.HasPrefix(path, p) && !s.authed(r) {
-			s.forbidden(w)
-			return
+func matchPostRoute(path string) string {
+	for _, p := range []string{"/ack", "/result", "/report", "/request"} {
+		if strings.HasPrefix(path, p) {
+			return p
 		}
+	}
+	return ""
+}
+
+func (s *Server) doPost(w http.ResponseWriter, r *http.Request) {
+	route := matchPostRoute(r.URL.Path)
+	if route == "" {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "not found"})
+		return
+	}
+	if !s.authed(r) {
+		s.forbidden(w)
+		return
 	}
 	payload := readJSONObject(r)
 
-	if strings.HasPrefix(path, "/ack") {
+	if route == "/ack" {
 		cid := asString(payload["id"])
 		if cid == "" {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "ack needs an id"})
@@ -840,7 +932,7 @@ func (s *Server) doPost(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 		return
 	}
-	if strings.HasPrefix(path, "/result") {
+	if route == "/result" {
 		cid := asString(payload["id"])
 		s.mu.Lock()
 		delete(s.inflight, cid)
@@ -861,7 +953,7 @@ func (s *Server) doPost(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 		return
 	}
-	if strings.HasPrefix(path, "/report") {
+	if route == "/report" {
 		s.mu.Lock()
 		s.events = append(s.events, payload)
 		s.mu.Unlock()
@@ -877,7 +969,7 @@ func (s *Server) doPost(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 		return
 	}
-	if strings.HasPrefix(path, "/request") {
+	if route == "/request" {
 		cmd, _ := payload["cmd"].(map[string]any)
 		if cmd == nil {
 			cmd = map[string]any{}
@@ -915,6 +1007,7 @@ func (s *Server) alreadyServing() bool {
 	if err != nil {
 		return false
 	}
+	bridgecommand.SetTokenHeader(req, s.cfg.Token)
 	resp, err := client.Do(req)
 	if err != nil {
 		return false

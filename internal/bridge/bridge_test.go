@@ -403,7 +403,7 @@ func TestRefusedPollsCountedOnlyWithHeader(t *testing.T) {
 	if code, _ := f.get("/cmd", ""); code != 403 {
 		t.Fatalf("no token code = %d", code)
 	}
-	_, health := f.get("/health", "")
+	_, health := f.get("/health", testToken)
 	if health["refused_polls"] != float64(1) {
 		t.Fatalf("refused_polls = %v, want 1 (only header-carrying polls count)", health["refused_polls"])
 	}
@@ -417,7 +417,7 @@ func TestRefusedPollsCountedOnlyWithHeader(t *testing.T) {
 
 func TestHealthShape(t *testing.T) {
 	f := newFixture(t, 500*time.Millisecond, 3*time.Second)
-	code, h := f.get("/health", "")
+	code, h := f.get("/health", testToken)
 	if code != 200 || h["ok"] != true || h["queued"] != float64(0) || h["pollers"] != float64(0) {
 		t.Fatalf("health = %v", h)
 	}
@@ -469,5 +469,168 @@ func TestMissingTokenFailsClosed(t *testing.T) {
 		t.Fatal("missing token must refuse to start")
 	} else if !strings.Contains(err.Error(), "tools/rotate-token.py --apply") {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestHTTPServerSetsReadHeaderTimeout(t *testing.T) {
+	s, err := New(Config{Token: testToken, Out: io.Discard})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	hs := s.HTTPServer()
+	if hs.ReadHeaderTimeout <= 0 {
+		t.Fatalf("ReadHeaderTimeout = %v, want > 0", hs.ReadHeaderTimeout)
+	}
+}
+
+func TestHealthRequiresAuth(t *testing.T) {
+	f := newFixture(t, 500*time.Millisecond, 3*time.Second)
+	if code, _ := f.get("/health", ""); code != http.StatusForbidden {
+		t.Fatalf("GET /health without token = %d, want 403", code)
+	}
+	if code, _ := f.get("/health", "wrong-token"); code != http.StatusForbidden {
+		t.Fatalf("GET /health with wrong token = %d, want 403", code)
+	}
+	if code, h := f.get("/health", testToken); code != http.StatusOK || h["ok"] != true {
+		t.Fatalf("GET /health with token = %d %v, want 200 ok:true", code, h)
+	}
+}
+
+func TestHostHeaderValidation(t *testing.T) {
+	f := newFixture(t, 500*time.Millisecond, 3*time.Second)
+	h := f.srv.Handler()
+
+	for _, badHost := range []string{
+		"",
+		"evil.example",
+		"evil.example:9777",
+		"127.0.0.1.evil.example",
+		"localhost.evil.example:9777",
+		"127.0.0.1:notaport",
+		"x",
+	} {
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:9777/cmd", nil)
+		req.Host = badHost
+		req.Header.Set("x-bridge-token", "wrong-token")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("Host %q: code = %d, want 403", badHost, rec.Code)
+		}
+	}
+
+	// Refused invalid-Host /cmd requests must not poison refused_polls.
+	_, health := f.get("/health", testToken)
+	if health["refused_polls"] != float64(0) {
+		t.Fatalf("refused_polls = %v, want 0 after invalid Host rejections", health["refused_polls"])
+	}
+
+	for _, goodHost := range []string{
+		"127.0.0.1",
+		"127.0.0.1:9777",
+		"localhost",
+		"LOCALHOST:9777",
+		"[::1]",
+		"[::1]:9777",
+	} {
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:9777/health", nil)
+		req.Host = goodHost
+		req.Header.Set("x-bridge-token", testToken)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("Host %q: code = %d, want 200", goodHost, rec.Code)
+		}
+	}
+}
+
+func TestOriginHeaderValidation(t *testing.T) {
+	f := newFixture(t, 500*time.Millisecond, 3*time.Second)
+	h := f.srv.Handler()
+
+	for _, badOrigin := range []string{
+		"https://evil.example",
+		"http://127.0.0.1:9777",
+		"http://localhost:9777",
+		"null",
+		"chrome-extension://",
+		"chrome-extension://abc/evil",
+	} {
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:9777/cmd", nil)
+		req.Host = "127.0.0.1:9777"
+		req.Header.Set("Origin", badOrigin)
+		req.Header.Set("x-bridge-token", "wrong-token")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("Origin %q: code = %d, want 403", badOrigin, rec.Code)
+		}
+	}
+
+	// Refused untrusted-Origin /cmd requests must not poison refused_polls.
+	_, health := f.get("/health", testToken)
+	if health["refused_polls"] != float64(0) {
+		t.Fatalf("refused_polls = %v, want 0 after untrusted Origin rejections", health["refused_polls"])
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:9777/health", nil)
+	req.Host = "127.0.0.1:9777"
+	req.Header.Set("Origin", "chrome-extension://abcdefghijklmnopabcdefghijklmnop")
+	req.Header.Set("x-bridge-token", testToken)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("chrome-extension Origin: code = %d, want 200", rec.Code)
+	}
+}
+
+type trackingBody struct {
+	data []byte
+	read bool
+}
+
+func (b *trackingBody) Read(p []byte) (int, error) {
+	b.read = true
+	if len(b.data) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(p, b.data)
+	b.data = b.data[n:]
+	return n, nil
+}
+
+func (b *trackingBody) Close() error { return nil }
+
+func TestPostUnknownOrUnauthedDoesNotReadBody(t *testing.T) {
+	f := newFixture(t, 500*time.Millisecond, 3*time.Second)
+	h := f.srv.Handler()
+
+	// Unknown POST path without auth -> 404 without reading body.
+	body1 := &trackingBody{data: []byte(`{"huge":"payload"}`)}
+	req1 := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:9777/unknown", body1)
+	req1.Host = "127.0.0.1:9777"
+	req1.ContentLength = int64(len(body1.data))
+	rec1 := httptest.NewRecorder()
+	h.ServeHTTP(rec1, req1)
+	if rec1.Code != http.StatusNotFound {
+		t.Fatalf("POST /unknown: code = %d, want 404", rec1.Code)
+	}
+	if body1.read {
+		t.Fatal("POST /unknown read request body before rejecting unknown path")
+	}
+
+	// Known POST path without auth -> 403 without reading body.
+	body2 := &trackingBody{data: []byte(`{"cmd":{"type":"status"}}`)}
+	req2 := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:9777/request", body2)
+	req2.Host = "127.0.0.1:9777"
+	req2.ContentLength = int64(len(body2.data))
+	rec2 := httptest.NewRecorder()
+	h.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusForbidden {
+		t.Fatalf("POST /request unauthed: code = %d, want 403", rec2.Code)
+	}
+	if body2.read {
+		t.Fatal("POST /request read request body before verifying authentication")
 	}
 }

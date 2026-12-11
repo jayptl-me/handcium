@@ -24,7 +24,8 @@ const UNAVAILABLE = ["lighthouse_audit", "performance_start_trace", "performance
   "performance_analyze_insight", "screencast_start", "screencast_stop", "take_heapsnapshot"];
 
 describe("bridge HTTP (spec 2)", () => {
-  test("GET /health needs no token and carries the diagnosis fields", async () => {
+  test("GET /health requires a token and carries the diagnosis fields", async () => {
+    expect((await r.raw("/health", { token: null })).status).toBe(403);
     const h = await r.health();
     for (const k of ["ok", "queued", "leases", "leased_oldest_seconds", "pollers", "polls", "last_poll_seconds_ago", "inflight", "inflight_oldest_seconds",
       "refused_polls", "last_refused_seconds_ago", "refused_since_poll"]) expect(h).toHaveProperty(k);
@@ -128,9 +129,9 @@ describe("bridge delivery rules (spec 2.3, probe P8)", () => {
   test.skipIf(LEGACY)("a refused POST with a body does not poison the next request on the same connection", async () => {
     let got = "";
     const sock = await Bun.connect({ hostname: "127.0.0.1", port: Number(new URL(BASE).port), socket: { data(_s, d) { got += new TextDecoder().decode(d); } } });
-    sock.write("POST /request HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: 2\r\nx-bridge-token: bad\r\n\r\n{}");
+    sock.write("POST /request HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 2\r\nx-bridge-token: bad\r\n\r\n{}");
     await Bun.sleep(300);
-    sock.write("GET /health HTTP/1.1\r\nHost: x\r\n\r\n");
+    sock.write(`GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nx-bridge-token: ${r.token}\r\n\r\n`);
     await Bun.sleep(600); sock.end();
     expect(got).toContain("403");
     expect(got).not.toContain("501");

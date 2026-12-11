@@ -254,6 +254,9 @@ func fetchHealth() any {
 	if err != nil {
 		return NoAnswer
 	}
+	if token, err := Token(); err == nil && token != "" {
+		req.Header.Set("x-bridge-token", token)
+	}
 	resp, err := httpClient.Do(req)
 	if err != nil {
 		return NoAnswer

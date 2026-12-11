@@ -152,7 +152,14 @@ func BridgeReady(timeout time.Duration) bool {
 		timeout = 500 * time.Millisecond
 	}
 	client := &http.Client{Transport: &http.Transport{Proxy: nil}, Timeout: timeout}
-	resp, err := client.Get(BridgeHealth)
+	req, err := http.NewRequest(http.MethodGet, BridgeHealth, nil)
+	if err != nil {
+		return false
+	}
+	if tok, err := tabdriver.Token(); err == nil && tok != "" {
+		req.Header.Set("x-bridge-token", tok)
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return false
 	}

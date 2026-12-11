@@ -117,7 +117,12 @@ func (s *Server) bridgeAlive() bool {
 	if bridgecommand.URLRefusal(s.bridgeURL) != "" {
 		return false
 	}
-	resp, err := bridgecommand.Client().Get(s.bridgeURL + "/health")
+	req, err := http.NewRequest(http.MethodGet, s.bridgeURL+"/health", nil)
+	if err != nil {
+		return false
+	}
+	bridgecommand.SetTokenHeader(req, bridgeToken())
+	resp, err := bridgecommand.Client().Do(req)
 	if err != nil {
 		return false
 	}
@@ -147,6 +152,9 @@ func bridgeToken() string {
 		return v
 	}
 	if v := os.Getenv("DIA_BRIDGE_TOKEN_FILE"); v != "" {
+		candidates = append(candidates, v)
+	}
+	if v := os.Getenv("DIA_BRIDGE_TOKEN_PATH"); v != "" {
 		candidates = append(candidates, v)
 	}
 	candidates = append(candidates, ".bridge-token")
@@ -223,11 +231,19 @@ func (s *Server) health() map[string]any {
 	if bridgecommand.URLRefusal(s.bridgeURL) != "" {
 		return nil
 	}
-	resp, err := bridgecommand.Client().Get(s.bridgeURL + "/health")
+	req, err := http.NewRequest(http.MethodGet, s.bridgeURL+"/health", nil)
+	if err != nil {
+		return nil
+	}
+	bridgecommand.SetTokenHeader(req, bridgeToken())
+	resp, err := bridgecommand.Client().Do(req)
 	if err != nil {
 		return nil
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil
+	}
 	out := map[string]any{}
 	_ = json.NewDecoder(resp.Body).Decode(&out)
 	return out
