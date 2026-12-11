@@ -67,7 +67,7 @@ var Tools = map[string]ToolInfo{
 	"ask_t3":              {"other", "Ask T3: {what}", "Hand a job to the T3 session"},
 	"why_stuck":           {"read", "Why is it stuck", "Read the recovery row for this thread"},
 	"notify_phone":        {"other", "Phone: {text}", "Send one line to Jay's phone"},
-	"add_related_folder":  {"read", "Add a folder to read: {path}", "Read a folder outside the project"},
+	"add_related_folder":  {"other", "Add a folder to read: {path}", "Read a folder outside the project"},
 	"related":             {"read", "List related folders", "See the folders you may read outside the project"},
 	"drop_related_folder": {"read", "Drop a related folder: {path}", "Stop reading a folder"},
 	"step_for_you":        {"other", "Step for you: {command}", "Hand a human-only step to Jay"},
@@ -778,7 +778,7 @@ func Run(ctx context.Context, conv Conv, task string, opts Options) (Result, err
 			}
 
 			allowed := Permission{Allowed: true}
-			if kind == "edit" || kind == "execute" {
+			if kind == "edit" || kind == "execute" || name == "add_related_folder" {
 				if opts.RequestPermission == nil {
 					allowed = Permission{Allowed: false}
 				} else {

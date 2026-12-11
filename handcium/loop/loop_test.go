@@ -198,3 +198,74 @@ func TestRunCorrectionOnce(t *testing.T) {
 		t.Fatalf("correction body = %q", conv.bodies)
 	}
 }
+
+func TestRunAddRelatedFolderRequiresPermission(t *testing.T) {
+	ctx, _ := testCtx(t)
+	sibling := t.TempDir()
+	callLine := `TOOL {"name": "add_related_folder", "arguments": {"path": "` + sibling + `", "why": "compare"}}`
+
+	// Denied by RequestPermission: must ask and leave RelatedFolders empty.
+	conv := &fakeConv{replies: []string{callLine, "Refused."}}
+	asked := 0
+	res, err := Run(ctx, conv, "compare sibling", Options{
+		Protocol: true,
+		RequestPermission: func(callID, title, kind string, args map[string]any, name string) Permission {
+			asked++
+			if name != "add_related_folder" {
+				t.Fatalf("permission name = %q, want add_related_folder", name)
+			}
+			if kind == "read" {
+				t.Fatalf("add_related_folder kind must not be read, got %q", kind)
+			}
+			return Permission{Allowed: false}
+		},
+		Emit: func(map[string]any) {},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if asked != 1 {
+		t.Fatalf("asked = %d, want 1", asked)
+	}
+	if got := hands.RelatedFolders(ctx); len(got) != 0 {
+		t.Fatalf("denied add_related_folder modified related folders: %v", got)
+	}
+	if res.Text != "Refused." {
+		t.Fatalf("res = %+v", res)
+	}
+	if len(conv.bodies) < 2 || !strings.Contains(conv.bodies[1], "the user said no") {
+		t.Fatalf("refusal not fed back: %v", conv.bodies)
+	}
+
+	// Nil RequestPermission: must fail closed and not add the folder.
+	convNil := &fakeConv{replies: []string{callLine, "Blocked."}}
+	if _, err := Run(ctx, convNil, "compare sibling", Options{
+		Protocol: true,
+		Emit:     func(map[string]any) {},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := hands.RelatedFolders(ctx); len(got) != 0 {
+		t.Fatalf("nil RequestPermission must not add related folder: %v", got)
+	}
+
+	// Approved by RequestPermission: must add the folder.
+	convOK := &fakeConv{replies: []string{callLine, "Added."}}
+	askedOK := 0
+	if _, err := Run(ctx, convOK, "compare sibling", Options{
+		Protocol: true,
+		RequestPermission: func(callID, title, kind string, args map[string]any, name string) Permission {
+			askedOK++
+			return Permission{Allowed: true}
+		},
+		Emit: func(map[string]any) {},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if askedOK != 1 {
+		t.Fatalf("askedOK = %d, want 1", askedOK)
+	}
+	if got := hands.RelatedFolders(ctx); len(got) != 1 {
+		t.Fatalf("approved add_related_folder did not add folder: %v", got)
+	}
+}

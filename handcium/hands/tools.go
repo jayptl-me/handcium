@@ -803,7 +803,12 @@ func WaitingSteps() map[string]any {
 
 // TunnelAsks names the tools that need a human grant from the tunnel side.
 var TunnelAsks = map[string]string{
-	"write_file": "write", "edit_file": "write", "run_command": "run", "box": "run",
+	"write_file":         "write",
+	"edit_file":          "write",
+	"run_command":        "run",
+	"box":                "run",
+	"add_related_folder": "write",
+	"step_done":          "write",
 }
 
 // ToolNames is every tool this server and the in-process hands offer.
