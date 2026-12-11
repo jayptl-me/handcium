@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -133,4 +135,130 @@ func TestToolsListAndListPages(t *testing.T) {
 	if s.uids["1_1"] != 22 || s.uids["1_2"] != 5 {
 		t.Fatalf("uid registry = %v, want ref backend ids 22 and 5", s.uids)
 	}
+}
+
+func withMCPExecAndCwd(t *testing.T, exe, cwd string) {
+	t.Helper()
+	oldExe, oldCwd := osExecutable, osGetwd
+	osExecutable = func() (string, error) { return exe, nil }
+	osGetwd = func() (string, error) { return cwd, nil }
+	t.Cleanup(func() {
+		osExecutable = oldExe
+		osGetwd = oldCwd
+	})
+}
+
+func TestBridgeTokenPriorityAndModuleCheck(t *testing.T) {
+	t.Setenv("DIA_BRIDGE_TOKEN", "")
+	t.Setenv("DIA_BRIDGE_TOKEN_FILE", "")
+
+	t.Run("env overrides win", func(t *testing.T) {
+		tokFile := filepath.Join(t.TempDir(), "custom-token")
+		if err := os.WriteFile(tokFile, []byte("from-file\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("DIA_BRIDGE_TOKEN_FILE", tokFile)
+		if got := bridgeToken(); got != "from-file" {
+			t.Fatalf("bridgeToken() = %q, want from-file", got)
+		}
+		t.Setenv("DIA_BRIDGE_TOKEN", "from-env")
+		if got := bridgeToken(); got != "from-env" {
+			t.Fatalf("bridgeToken() = %q, want from-env", got)
+		}
+	})
+
+	t.Run("executable-relative token wins over cwd token", func(t *testing.T) {
+		exeRoot := t.TempDir()
+		if err := os.WriteFile(filepath.Join(exeRoot, ".bridge-token"), []byte("exe-tok\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		exePath := filepath.Join(exeRoot, "bin", "handcium")
+		if err := os.MkdirAll(filepath.Dir(exePath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(exePath, []byte("#!/bin/sh\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		cwdRoot := t.TempDir()
+		if err := os.WriteFile(filepath.Join(cwdRoot, "go.mod"), []byte("module github.com/jayptl-me/handcium\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(cwdRoot, ".bridge-token"), []byte("cwd-tok\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		withMCPExecAndCwd(t, exePath, cwdRoot)
+		if got := bridgeToken(); got != "exe-tok" {
+			t.Fatalf("bridgeToken() = %q, want exe-tok", got)
+		}
+	})
+
+	t.Run("planted token in untrusted cwd or go repo is ignored", func(t *testing.T) {
+		exeDir := t.TempDir()
+		exePath := filepath.Join(exeDir, "handcium")
+		if err := os.WriteFile(exePath, []byte("#!/bin/sh\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		untrusted := t.TempDir()
+		if err := os.WriteFile(filepath.Join(untrusted, "go.mod"), []byte("module example.com/other\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(untrusted, ".bridge-token"), []byte("evil-tok\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		withMCPExecAndCwd(t, exePath, untrusted)
+		if got := bridgeToken(); got != "" {
+			t.Fatalf("bridgeToken() = %q, want empty string for untrusted cwd", got)
+		}
+	})
+
+	t.Run("verified handcium checkout cwd fallback works", func(t *testing.T) {
+		goRunDir := t.TempDir()
+		exePath := filepath.Join(goRunDir, "handcium")
+		if err := os.WriteFile(exePath, []byte("#!/bin/sh\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		checkout := t.TempDir()
+		if err := os.WriteFile(filepath.Join(checkout, "go.mod"), []byte("module github.com/jayptl-me/handcium\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(checkout, ".bridge-token"), []byte("verified-cwd-tok\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		withMCPExecAndCwd(t, exePath, checkout)
+		if got := bridgeToken(); got != "verified-cwd-tok" {
+			t.Fatalf("bridgeToken() = %q, want verified-cwd-tok", got)
+		}
+	})
+
+	t.Run("symlinked executable resolves to target checkout token", func(t *testing.T) {
+		checkout := t.TempDir()
+		if err := os.WriteFile(filepath.Join(checkout, ".bridge-token"), []byte("symlink-tok\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		realExe := filepath.Join(checkout, "handcium")
+		if err := os.WriteFile(realExe, []byte("#!/bin/sh\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		linkDir := t.TempDir()
+		linkExe := filepath.Join(linkDir, "handcium")
+		if err := os.Symlink(realExe, linkExe); err != nil {
+			t.Fatal(err)
+		}
+
+		untrusted := t.TempDir()
+		if err := os.WriteFile(filepath.Join(untrusted, ".bridge-token"), []byte("planted\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		withMCPExecAndCwd(t, linkExe, untrusted)
+		if got := bridgeToken(); got != "symlink-tok" {
+			t.Fatalf("bridgeToken() = %q, want symlink-tok", got)
+		}
+	})
 }

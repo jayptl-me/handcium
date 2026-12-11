@@ -110,39 +110,116 @@ type Server struct {
 	closeOnce sync.Once
 }
 
-// DefaultTokenPath is where the token lives without an override: the
-// checkout's .bridge-token, found by walking up from the cwd (then the
-// executable's directory), else .bridge-token in the cwd.
-func DefaultTokenPath() string {
-	if p := os.Getenv("DIA_BRIDGE_TOKEN_PATH"); p != "" {
-		return p
-	}
-	if cwd, err := os.Getwd(); err == nil {
-		if found, ok := walkUpFor(cwd, ".bridge-token"); ok {
-			return found
-		}
-	}
-	if exe, err := os.Executable(); err == nil {
-		if found, ok := walkUpFor(filepath.Dir(exe), ".bridge-token"); ok {
-			return found
-		}
-	}
-	abs, err := filepath.Abs(".bridge-token")
+const handciumModule = "github.com/jayptl-me/handcium"
+
+var (
+	osExecutable = os.Executable
+	osGetwd      = os.Getwd
+)
+
+func resolvedExecutable() (string, error) {
+	exe, err := osExecutable()
 	if err != nil {
-		return ".bridge-token"
+		return "", err
 	}
-	return abs
+	if resolved, err := filepath.EvalSymlinks(exe); err == nil {
+		exe = resolved
+	}
+	return exe, nil
 }
 
-func walkUpFor(start, name string) (string, bool) {
+func isHandciumGoMod(path string) bool {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return false
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		if i := strings.Index(line, "//"); i >= 0 {
+			line = line[:i]
+		}
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		if fields[0] == "module" {
+			if len(fields) != 2 {
+				return false
+			}
+			return strings.Trim(fields[1], "\"`") == handciumModule
+		}
+	}
+	return false
+}
+
+func walkUpHandciumRoot(start string) (string, bool) {
 	dir := start
 	if abs, err := filepath.Abs(dir); err == nil {
 		dir = abs
 	}
 	for {
+		modPath := filepath.Join(dir, "go.mod")
+		if info, err := os.Stat(modPath); err == nil && !info.IsDir() {
+			if isHandciumGoMod(modPath) {
+				return dir, true
+			}
+			return "", false
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return "", false
+		}
+		dir = parent
+	}
+}
+
+// DefaultTokenPath is where the token lives without an override: the
+// checkout's .bridge-token, found by walking up from the executable's
+// directory (then the cwd when inside a verified Handcium checkout),
+// else .bridge-token next to the executable.
+func DefaultTokenPath() string {
+	if p := os.Getenv("DIA_BRIDGE_TOKEN_PATH"); p != "" {
+		return p
+	}
+	exe, exeErr := resolvedExecutable()
+	if exeErr == nil {
+		if found, ok := walkUpFor(filepath.Dir(exe), ".bridge-token"); ok {
+			return found
+		}
+	}
+	if cwd, err := osGetwd(); err == nil {
+		if root, ok := walkUpHandciumRoot(cwd); ok {
+			if found, ok := walkUpForWithin(cwd, root, ".bridge-token"); ok {
+				return found
+			}
+		}
+	}
+	if exeErr == nil {
+		return filepath.Join(filepath.Dir(exe), ".bridge-token")
+	}
+	return ".bridge-token"
+}
+
+func walkUpFor(start, name string) (string, bool) {
+	return walkUpForWithin(start, "", name)
+}
+
+func walkUpForWithin(start, stopAt, name string) (string, bool) {
+	dir := start
+	if abs, err := filepath.Abs(dir); err == nil {
+		dir = abs
+	}
+	if stopAt != "" {
+		if abs, err := filepath.Abs(stopAt); err == nil {
+			stopAt = abs
+		}
+	}
+	for {
 		cand := filepath.Join(dir, name)
-		if _, err := os.Stat(cand); err == nil {
+		if info, err := os.Stat(cand); err == nil && !info.IsDir() {
 			return cand, true
+		}
+		if stopAt != "" && dir == stopAt {
+			return "", false
 		}
 		parent := filepath.Dir(dir)
 		if parent == dir {

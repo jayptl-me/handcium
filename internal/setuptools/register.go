@@ -41,34 +41,63 @@ type Config struct {
 	ScreenshotPath string
 }
 
-// findRepoRoot walks up from the cwd (then the executable's directory)
-// to the checkout root, marked by go.mod.
-func findRepoRoot() string {
-	if cwd, err := os.Getwd(); err == nil {
-		if root, ok := walkUpDir(cwd, "go.mod"); ok {
-			return root
-		}
-	}
-	if exe, err := os.Executable(); err == nil {
-		if root, ok := walkUpDir(filepath.Dir(exe), "go.mod"); ok {
-			return root
-		}
-	}
-	abs, err := filepath.Abs(".")
+const handciumModule = "github.com/jayptl-me/handcium"
+
+var (
+	osExecutable = os.Executable
+	osGetwd      = os.Getwd
+)
+
+func resolvedExecutable() (string, error) {
+	exe, err := osExecutable()
 	if err != nil {
-		return "."
+		return "", err
 	}
-	return abs
+	if resolved, err := filepath.EvalSymlinks(exe); err == nil {
+		exe = resolved
+	}
+	return exe, nil
 }
 
-func walkUpDir(start, name string) (string, bool) {
+func isHandciumGoMod(path string) bool {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return false
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		if i := strings.Index(line, "//"); i >= 0 {
+			line = line[:i]
+		}
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		if fields[0] == "module" {
+			if len(fields) != 2 {
+				return false
+			}
+			return strings.Trim(fields[1], "\"`") == handciumModule
+		}
+	}
+	return false
+}
+
+func isHandciumCheckout(dir string) bool {
+	return isHandciumGoMod(filepath.Join(dir, "go.mod"))
+}
+
+func walkUpHandciumRoot(start string) (string, bool) {
 	dir := start
 	if abs, err := filepath.Abs(dir); err == nil {
 		dir = abs
 	}
 	for {
-		if fileExists(filepath.Join(dir, name)) {
-			return dir, true
+		modPath := filepath.Join(dir, "go.mod")
+		if info, err := os.Stat(modPath); err == nil && !info.IsDir() {
+			if isHandciumGoMod(modPath) {
+				return dir, true
+			}
+			return "", false
 		}
 		parent := filepath.Dir(dir)
 		if parent == dir {
@@ -76,6 +105,30 @@ func walkUpDir(start, name string) (string, bool) {
 		}
 		dir = parent
 	}
+}
+
+// findRepoRoot walks up from the executable's directory (then the cwd)
+// to a verified Handcium checkout root.
+func findRepoRoot() string {
+	exe, exeErr := resolvedExecutable()
+	if exeErr == nil {
+		if root, ok := walkUpHandciumRoot(filepath.Dir(exe)); ok {
+			return root
+		}
+	}
+	if cwd, err := osGetwd(); err == nil {
+		if root, ok := walkUpHandciumRoot(cwd); ok {
+			return root
+		}
+	}
+	if exeErr == nil {
+		return filepath.Dir(exe)
+	}
+	abs, err := filepath.Abs(".")
+	if err != nil {
+		return "."
+	}
+	return abs
 }
 
 func (c Config) withDefaults() Config {
@@ -116,12 +169,14 @@ func (c Config) withDefaults() Config {
 }
 
 func pickBinary(c Config) string {
-	cand := filepath.Join(c.Root, "handcium")
-	// The repo root also holds the handcium/ source directory; only a file counts.
-	if info, err := os.Stat(cand); err == nil && !info.IsDir() {
-		return cand
+	if isHandciumCheckout(c.Root) {
+		cand := filepath.Join(c.Root, "handcium")
+		// The repo root also holds the handcium/ source directory; only a file counts.
+		if info, err := os.Stat(cand); err == nil && !info.IsDir() {
+			return cand
+		}
 	}
-	if exe, err := os.Executable(); err == nil {
+	if exe, err := resolvedExecutable(); err == nil {
 		return exe
 	}
 	return "handcium"
@@ -657,8 +712,12 @@ func Verify(c Config) []string {
 	}
 	var problems []string
 	marker := filepath.Join(c.Root, "go.mod")
-	if !fileExists(marker) && !fileExists(filepath.Join(c.Root, "mcp_server.py")) {
-		problems = append(problems, fmt.Sprintf("%s is missing - this is not a dia-mcp checkout", marker))
+	if !isHandciumGoMod(marker) {
+		if !fileExists(marker) {
+			problems = append(problems, fmt.Sprintf("%s is missing - this is not a handcium checkout", marker))
+		} else {
+			problems = append(problems, fmt.Sprintf("%s does not declare module %s - this is not a handcium checkout", marker, handciumModule))
+		}
 	}
 	if !fileExists(c.Binary) {
 		problems = append(problems, fmt.Sprintf("the binary %s is missing", c.Binary))

@@ -22,7 +22,7 @@ func testConfig(t *testing.T) (Config, string, string) {
 	if err := os.WriteFile(binary, []byte("#!/bin/sh\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(root, "go.mod"), []byte("module x\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(root, "go.mod"), []byte("module github.com/jayptl-me/handcium\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	cfg := Config{Root: root, Home: home, Binary: binary, Out: &bytes.Buffer{}, Err: &bytes.Buffer{}}
@@ -328,5 +328,128 @@ func TestMaskRedactsSecretsKeepsKeys(t *testing.T) {
 	}
 	if !strings.Contains(out, `"api_token"`) || !strings.Contains(out, `"darkmode"`) {
 		t.Fatalf("mask must keep keys and plain values readable: %s", out)
+	}
+}
+
+func withExecAndCwd(t *testing.T, exe, cwd string) {
+	t.Helper()
+	oldExe, oldCwd := osExecutable, osGetwd
+	osExecutable = func() (string, error) { return exe, nil }
+	osGetwd = func() (string, error) { return cwd, nil }
+	t.Cleanup(func() {
+		osExecutable = oldExe
+		osGetwd = oldCwd
+	})
+}
+
+func TestFindRepoRootPrioritizesExeAndVerifiesModule(t *testing.T) {
+	t.Run("exe checkout beats cwd checkout and untrusted cwd", func(t *testing.T) {
+		exeRepo := t.TempDir()
+		writeFile(t, filepath.Join(exeRepo, "go.mod"), "module github.com/jayptl-me/handcium\n")
+		exePath := filepath.Join(exeRepo, "bin", "handcium")
+		writeFile(t, exePath, "#!/bin/sh\n")
+
+		cwdRepo := t.TempDir()
+		writeFile(t, filepath.Join(cwdRepo, "go.mod"), "module github.com/jayptl-me/handcium\n")
+
+		withExecAndCwd(t, exePath, cwdRepo)
+		if got := findRepoRoot(); got != exeRepo {
+			t.Fatalf("findRepoRoot() = %q, want exe repo %q", got, exeRepo)
+		}
+	})
+
+	t.Run("untrusted go repo in cwd is ignored", func(t *testing.T) {
+		exeDir := t.TempDir()
+		exePath := filepath.Join(exeDir, "handcium")
+		writeFile(t, exePath, "#!/bin/sh\n")
+
+		untrusted := t.TempDir()
+		writeFile(t, filepath.Join(untrusted, "go.mod"), "module example.com/untrusted\n")
+
+		withExecAndCwd(t, exePath, untrusted)
+		if got := findRepoRoot(); got == untrusted {
+			t.Fatalf("findRepoRoot() accepted untrusted Go repo %q", untrusted)
+		} else if got != exeDir {
+			t.Fatalf("findRepoRoot() = %q, want exe dir fallback %q", got, exeDir)
+		}
+	})
+
+	t.Run("falls back to verified cwd checkout during go run", func(t *testing.T) {
+		goRunDir := t.TempDir()
+		exePath := filepath.Join(goRunDir, "handcium")
+		writeFile(t, exePath, "#!/bin/sh\n")
+
+		checkout := t.TempDir()
+		writeFile(t, filepath.Join(checkout, "go.mod"), "// comment\nmodule github.com/jayptl-me/handcium // inline\n")
+		sub := filepath.Join(checkout, "cmd", "handcium")
+		if err := os.MkdirAll(sub, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		withExecAndCwd(t, exePath, sub)
+		if got := findRepoRoot(); got != checkout {
+			t.Fatalf("findRepoRoot() = %q, want verified cwd checkout %q", got, checkout)
+		}
+	})
+
+	t.Run("resolves symlinked executable before walking up", func(t *testing.T) {
+		checkout := t.TempDir()
+		writeFile(t, filepath.Join(checkout, "go.mod"), "module github.com/jayptl-me/handcium\n")
+		realExe := filepath.Join(checkout, "handcium")
+		writeFile(t, realExe, "#!/bin/sh\n")
+
+		linkDir := t.TempDir()
+		linkExe := filepath.Join(linkDir, "handcium")
+		if err := os.Symlink(realExe, linkExe); err != nil {
+			t.Fatal(err)
+		}
+
+		untrusted := t.TempDir()
+		writeFile(t, filepath.Join(untrusted, "go.mod"), "module example.com/other\n")
+
+		withExecAndCwd(t, linkExe, untrusted)
+		if got := findRepoRoot(); got != checkout {
+			t.Fatalf("findRepoRoot() = %q, want symlink target checkout %q", got, checkout)
+		}
+	})
+}
+
+func TestPickBinaryAndVerifyRequireHandciumModule(t *testing.T) {
+	realExeDir := t.TempDir()
+	realExe := filepath.Join(realExeDir, "handcium")
+	writeFile(t, realExe, "#!/bin/sh\n")
+
+	untrusted := t.TempDir()
+	writeFile(t, filepath.Join(untrusted, "go.mod"), "module example.com/other\n")
+	planted := filepath.Join(untrusted, "handcium")
+	writeFile(t, planted, "#!/bin/sh\n")
+
+	withExecAndCwd(t, realExe, untrusted)
+
+	if got := pickBinary(Config{Root: untrusted}); got != realExe {
+		t.Fatalf("pickBinary(untrusted) = %q, want %q (must not select planted %q)", got, realExe, planted)
+	}
+
+	problems := Verify(Config{Root: untrusted, Binary: realExe})
+	if len(problems) == 0 {
+		t.Fatalf("Verify(untrusted) passed, want module verification failure")
+	}
+
+	legacyOnly := t.TempDir()
+	writeFile(t, filepath.Join(legacyOnly, "mcp_server.py"), "# legacy\n")
+	if probs := Verify(Config{Root: legacyOnly, Binary: realExe}); len(probs) == 0 {
+		t.Fatalf("Verify(legacyOnly without verified go.mod) passed, want failure")
+	}
+
+	verified := t.TempDir()
+	writeFile(t, filepath.Join(verified, "go.mod"), "module github.com/jayptl-me/handcium\n")
+	verifiedBin := filepath.Join(verified, "handcium")
+	writeFile(t, verifiedBin, "#!/bin/sh\n")
+
+	if got := pickBinary(Config{Root: verified}); got != verifiedBin {
+		t.Fatalf("pickBinary(verified) = %q, want %q", got, verifiedBin)
+	}
+	if probs := Verify(Config{Root: verified, Binary: verifiedBin}); len(probs) != 0 {
+		t.Fatalf("Verify(verified) = %v, want no problems", probs)
 	}
 }
