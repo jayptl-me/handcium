@@ -20,6 +20,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+
+	"mvdan.cc/sh/v3/syntax"
 )
 
 const (
@@ -522,14 +524,59 @@ func InBuildFolder(ctx context.Context, path string) bool {
 	return false
 }
 
+func argEscapesBuildFolder(val string) bool {
+	if strings.HasPrefix(val, "/") || strings.HasPrefix(val, "~") || strings.Contains(val, "..") {
+		return true
+	}
+	if strings.HasPrefix(val, "-") {
+		if _, rhs, ok := strings.Cut(val, "="); ok {
+			if strings.HasPrefix(rhs, "/") || strings.HasPrefix(rhs, "~") || strings.Contains(rhs, "..") {
+				return true
+			}
+		}
+		if len(val) > 2 && val[1] != '-' {
+			rest := val[2:]
+			if strings.HasPrefix(rest, "/") || strings.HasPrefix(rest, "~") || strings.Contains(rest, "..") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func commandStaysHere(ctx context.Context, command string) bool {
 	wd, err := WorkingDir(ctx)
 	if err != nil || !InBuildFolder(ctx, wd) {
 		return false
 	}
-	for _, words := range Segments(command) {
-		for _, w := range words[1:] {
-			if strings.HasPrefix(w, "/") || strings.HasPrefix(w, "~") || strings.Contains(w, "..") {
+	cmds, why := parseShellCommands(command)
+	if why != "" || len(cmds) == 0 {
+		return false
+	}
+	for _, cmd := range cmds {
+		if len(cmd.Redirs) > 0 || len(cmd.Args) == 0 {
+			return false
+		}
+		for _, a := range cmd.Assigns {
+			if a.Dynamic || isDangerousEnv(a.Name) {
+				return false
+			}
+		}
+		for _, w := range cmd.Args {
+			if w.Dynamic {
+				return false
+			}
+		}
+		rawVerb := cmd.Args[0].Value
+		verb := filepath.Base(rawVerb)
+		if verb == "cd" || verb == "pushd" || verb == "popd" {
+			return false
+		}
+		if strings.HasPrefix(rawVerb, "~") || strings.Contains(rawVerb, "..") {
+			return false
+		}
+		for _, w := range cmd.Args[1:] {
+			if argEscapesBuildFolder(w.Value) {
 				return false
 			}
 		}
@@ -596,41 +643,536 @@ func ChildEnv() []string {
 	return env
 }
 
-// Segments cuts a chained command into the pieces a shell would run.
-func Segments(command string) [][]string {
-	pieces, buf := []string{}, strings.Builder{}
-	for _, ch := range command {
-		if ch == '|' || ch == ';' || ch == '&' || ch == '\n' {
-			pieces = append(pieces, buf.String())
-			buf.Reset()
-		} else {
-			buf.WriteRune(ch)
+// ---- POSIX shell AST parsing ------------------------------------------------
+
+type parsedAssign struct {
+	Name    string
+	Value   string
+	Dynamic bool
+	Reason  string
+}
+
+type parsedWord struct {
+	Value   string
+	Dynamic bool
+	Reason  string
+}
+
+type parsedRedir struct {
+	Op      string
+	Target  string
+	Dynamic bool
+	Reason  string
+}
+
+type parsedCmd struct {
+	Assigns []parsedAssign
+	Args    []parsedWord
+	Redirs  []parsedRedir
+}
+
+func unescapeUnquotedLit(s string) string {
+	if !strings.ContainsRune(s, '\\') {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+1 < len(s) {
+			if s[i+1] == '\n' {
+				i++
+				continue
+			}
+			i++
+			b.WriteByte(s[i])
+			continue
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
+func unescapeDblQuotedLit(s string) string {
+	if !strings.ContainsRune(s, '\\') {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+1 < len(s) {
+			nxt := s[i+1]
+			if nxt == '\n' {
+				i++
+				continue
+			}
+			if nxt == '"' || nxt == '\\' || nxt == '$' || nxt == '`' {
+				i++
+				b.WriteByte(nxt)
+				continue
+			}
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
+// evalWord evaluates a syntax.Word into an unquoted static string, or flags
+// variable expansion (Dynamic=true). Command/process/arithmetic substitutions
+// return a hard error string so every gate fails closed.
+func evalWord(w *syntax.Word) (parsedWord, string) {
+	if w == nil {
+		return parsedWord{}, ""
+	}
+	var b strings.Builder
+	hasParamExp := false
+	for _, part := range w.Parts {
+		switch p := part.(type) {
+		case *syntax.Lit:
+			b.WriteString(unescapeUnquotedLit(p.Value))
+		case *syntax.SglQuoted:
+			if p.Dollar {
+				return parsedWord{}, "ANSI-C quoting is not allowed"
+			}
+			b.WriteString(p.Value)
+		case *syntax.DblQuoted:
+			if p.Dollar {
+				return parsedWord{}, "localized quoting is not allowed"
+			}
+			for _, dp := range p.Parts {
+				switch d := dp.(type) {
+				case *syntax.Lit:
+					b.WriteString(unescapeDblQuotedLit(d.Value))
+				case *syntax.ParamExp:
+					hasParamExp = true
+				case *syntax.CmdSubst:
+					return parsedWord{}, "command substitution is not allowed"
+				case *syntax.ArithmExp:
+					return parsedWord{}, "arithmetic expansion is not allowed"
+				default:
+					return parsedWord{}, "unsupported shell expansion is not allowed"
+				}
+			}
+		case *syntax.ParamExp:
+			hasParamExp = true
+		case *syntax.CmdSubst:
+			return parsedWord{}, "command substitution is not allowed"
+		case *syntax.ArithmExp:
+			return parsedWord{}, "arithmetic expansion is not allowed"
+		case *syntax.ProcSubst:
+			return parsedWord{}, "process substitution is not allowed"
+		default:
+			return parsedWord{}, "unsupported shell expansion is not allowed"
 		}
 	}
-	pieces = append(pieces, buf.String())
-	out := [][]string{}
-	for _, p := range pieces {
-		if w := strings.Fields(strings.TrimSpace(p)); len(w) > 0 {
-			out = append(out, w)
+	if hasParamExp {
+		return parsedWord{Dynamic: true, Reason: "variable expansion"}, ""
+	}
+	return parsedWord{Value: b.String()}, ""
+}
+
+func extractRedirs(redirs []*syntax.Redirect) ([]parsedRedir, string) {
+	if len(redirs) == 0 {
+		return nil, ""
+	}
+	out := make([]parsedRedir, 0, len(redirs))
+	for _, r := range redirs {
+		pr := parsedRedir{Op: r.Op.String()}
+		if r.Word != nil {
+			pw, errWhy := evalWord(r.Word)
+			if errWhy != "" {
+				return nil, errWhy
+			}
+			pr.Target = pw.Value
+			pr.Dynamic = pw.Dynamic
+			pr.Reason = pw.Reason
 		}
+		if r.Hdoc != nil {
+			pw, errWhy := evalWord(r.Hdoc)
+			if errWhy != "" {
+				return nil, errWhy
+			}
+			if pw.Dynamic {
+				pr.Dynamic = true
+				pr.Reason = pw.Reason
+			}
+		}
+		out = append(out, pr)
+	}
+	return out, ""
+}
+
+func collectStmt(stmt *syntax.Stmt, out *[]parsedCmd) string {
+	if stmt == nil {
+		return ""
+	}
+	redirs, errWhy := extractRedirs(stmt.Redirs)
+	if errWhy != "" {
+		return errWhy
+	}
+	if stmt.Cmd == nil {
+		if len(redirs) > 0 {
+			*out = append(*out, parsedCmd{Redirs: redirs})
+		}
+		return ""
+	}
+	switch c := stmt.Cmd.(type) {
+	case *syntax.CallExpr:
+		pc := parsedCmd{Redirs: redirs}
+		for _, a := range c.Assigns {
+			if a.Name == nil {
+				return "unsupported assignment syntax"
+			}
+			if a.Array != nil {
+				return "array assignment is not allowed"
+			}
+			pa := parsedAssign{Name: a.Name.Value}
+			if a.Value != nil {
+				pw, why := evalWord(a.Value)
+				if why != "" {
+					return why
+				}
+				pa.Value = pw.Value
+				pa.Dynamic = pw.Dynamic
+				pa.Reason = pw.Reason
+			}
+			pc.Assigns = append(pc.Assigns, pa)
+		}
+		for _, arg := range c.Args {
+			pw, why := evalWord(arg)
+			if why != "" {
+				return why
+			}
+			pc.Args = append(pc.Args, pw)
+		}
+		*out = append(*out, pc)
+		return ""
+	case *syntax.BinaryCmd:
+		switch c.Op {
+		case syntax.AndStmt, syntax.OrStmt, syntax.Pipe:
+			if why := collectStmt(c.X, out); why != "" {
+				return why
+			}
+			if why := collectStmt(c.Y, out); why != "" {
+				return why
+			}
+			if len(redirs) > 0 {
+				*out = append(*out, parsedCmd{Redirs: redirs})
+			}
+			return ""
+		default:
+			return fmt.Sprintf("unsupported shell operator %q", c.Op.String())
+		}
+	case *syntax.Subshell:
+		return "subshell is not allowed"
+	case *syntax.FuncDecl:
+		return "function definition is not allowed"
+	case *syntax.Block:
+		return "command group block is not allowed"
+	default:
+		return "unsupported compound shell syntax is not allowed"
+	}
+}
+
+// parseShellCommands parses a POSIX shell command string into structured
+// commands. Returns a non-empty reason string on parse failure or unsupported
+// dynamic shell constructs so callers fail closed.
+func parseShellCommands(command string) ([]parsedCmd, string) {
+	parser := syntax.NewParser(syntax.Variant(syntax.LangPOSIX))
+	file, err := parser.Parse(strings.NewReader(command), "")
+	if err != nil {
+		return nil, fmt.Sprintf("unparseable shell command: %v", err)
+	}
+	var cmds []parsedCmd
+	for _, stmt := range file.Stmts {
+		if why := collectStmt(stmt, &cmds); why != "" {
+			return nil, why
+		}
+	}
+	return cmds, ""
+}
+
+// Segments parses a POSIX shell command into unquoted argument slices per
+// simple command. Returns nil if the command fails to parse or contains
+// unsupported syntax.
+func Segments(command string) [][]string {
+	cmds, why := parseShellCommands(command)
+	if why != "" {
+		return nil
+	}
+	out := make([][]string, 0, len(cmds))
+	for _, cmd := range cmds {
+		if len(cmd.Args) == 0 {
+			continue
+		}
+		words := make([]string, len(cmd.Args))
+		for i, a := range cmd.Args {
+			words[i] = a.Value
+		}
+		out = append(out, words)
 	}
 	return out
 }
 
-func baseVerb(words []string) (verb, next string) {
-	if len(words) == 0 {
-		return "", ""
+var dangerousEnvVars = map[string]bool{
+	"PATH": true, "IFS": true, "ENV": true, "BASH_ENV": true,
+	"CDPATH": true, "GLOBIGNORE": true, "SHELLOPTS": true, "BASHOPTS": true,
+	"PROMPT_COMMAND": true, "PYTHONPATH": true, "NODE_OPTIONS": true,
+	"PERL5OPT": true, "RUBYOPT": true, "GIT_SSH": true, "GIT_SSH_COMMAND": true,
+	"GIT_EXEC_PATH": true, "GIT_PAGER": true, "GIT_EXTERNAL_DIFF": true,
+	"GIT_EDITOR": true, "EDITOR": true, "VISUAL": true, "PAGER": true,
+	"LD_PRELOAD": true, "LD_LIBRARY_PATH": true,
+	"DYLD_INSERT_LIBRARIES": true, "DYLD_LIBRARY_PATH": true, "DYLD_FRAMEWORK_PATH": true,
+}
+
+func isDangerousEnv(name string) bool {
+	if dangerousEnvVars[name] {
+		return true
 	}
-	verb = filepath.Base(words[0])
-	if len(words) > 1 {
-		next = words[1]
+	return strings.HasPrefix(name, "LD_") || strings.HasPrefix(name, "DYLD_")
+}
+
+// globalValueFlags lists global flags that consume the following argument
+// token before the subcommand for flag-bearing tools.
+var globalValueFlags = map[string]map[string]bool{
+	"git": {
+		"-C": true, "-c": true, "--git-dir": true, "--work-tree": true,
+		"--namespace": true, "--exec-path": true, "--super-prefix": true,
+		"--config-env": true,
+	},
+	"npm": {
+		"--prefix": true, "-C": true, "--userconfig": true, "--globalconfig": true,
+		"--cache": true, "--registry": true, "--loglevel": true,
+		"--workspace": true, "-w": true, "--location": true,
+	},
+	"bun": {
+		"--cwd": true, "-c": true, "--config": true, "--env-file": true,
+		"--preload": true, "-r": true, "--conditions": true, "--define": true,
+		"-d": true, "--loader": true, "--main-fields": true, "--tsconfig-override": true,
+	},
+	"yarn": {
+		"--cwd": true, "--modules-folder": true, "--cache-folder": true,
+		"--preferred-cache-folder": true, "--global-folder": true,
+		"--registry": true, "--network-timeout": true, "--mutex": true,
+		"--use-yarnrc": true, "--emoji": true,
+	},
+	"pnpm": {
+		"-C": true, "--dir": true, "--filter": true, "-F": true,
+		"--workspace-concurrency": true, "--loglevel": true,
+		"--reporter": true, "--store-dir": true, "--registry": true,
+	},
+	"cargo": {
+		"-C": true, "--color": true, "--config": true, "-Z": true,
+		"--target-dir": true, "--manifest-path": true, "-j": true, "--jobs": true,
+	},
+	"go": {
+		"-C": true,
+	},
+	"pip": {
+		"--python": true, "--proxy": true, "--retries": true, "--timeout": true,
+		"--exists-action": true, "--trusted-host": true, "--cert": true,
+		"--client-cert": true, "--cache-dir": true, "--log": true,
+		"--keyring-provider": true,
+	},
+	"pip3": {
+		"--python": true, "--proxy": true, "--retries": true, "--timeout": true,
+		"--exists-action": true, "--trusted-host": true, "--cert": true,
+		"--client-cert": true, "--cache-dir": true, "--log": true,
+		"--keyring-provider": true,
+	},
+	"gem": {
+		"--config-file": true,
+	},
+	"defaults": {
+		"-currentHost": false,
+	},
+}
+
+// resolveSubcommand finds the real subcommand for flag-bearing tools by
+// skipping known global flags (and cargo +toolchain selectors). It also
+// returns the index of the subcommand in args (-1 if none) and whether a
+// dynamic word was encountered before/at the subcommand.
+func resolveSubcommand(verb string, args []parsedWord) (subcmd string, subIdx int, dynamic bool) {
+	if len(args) <= 1 {
+		return "", -1, false
 	}
-	return verb, next
+	valFlags, isTool := globalValueFlags[verb]
+	if !isTool {
+		if args[1].Dynamic {
+			return "", 1, true
+		}
+		return args[1].Value, 1, false
+	}
+	for i := 1; i < len(args); i++ {
+		if args[i].Dynamic {
+			return "", i, true
+		}
+		w := args[i].Value
+		if w == "--" {
+			if i+1 < len(args) {
+				if args[i+1].Dynamic {
+					return "", i + 1, true
+				}
+				return args[i+1].Value, i + 1, false
+			}
+			return "", -1, false
+		}
+		if verb == "cargo" && strings.HasPrefix(w, "+") {
+			continue
+		}
+		if !strings.HasPrefix(w, "-") || w == "-" {
+			return w, i, false
+		}
+		if strings.Contains(w, "=") {
+			continue
+		}
+		if valFlags[w] {
+			i++ // skip flag's value argument
+			continue
+		}
+		// Attached short value flag like -C/tmp or -cfoo=bar.
+		if len(w) > 2 && w[1] != '-' && valFlags[w[:2]] {
+			continue
+		}
+	}
+	return "", -1, false
+}
+
+// unwrapForMacBuild strips transparent command wrappers (env, command, nohup,
+// nice, time, exec) so MacBuildWhy still catches builds hidden behind them in
+// every mode, including dangerous.
+func unwrapForMacBuild(args []parsedWord) ([]parsedWord, bool) {
+	cur := args
+	for len(cur) > 0 {
+		if cur[0].Dynamic {
+			return cur, true
+		}
+		verb := filepath.Base(cur[0].Value)
+		switch verb {
+		case "env":
+			i := 1
+			for i < len(cur) {
+				if cur[i].Dynamic {
+					return cur[i:], true
+				}
+				w := cur[i].Value
+				if w == "--" {
+					i++
+					break
+				}
+				if w == "-u" || w == "--unset" || w == "-C" || w == "--chdir" || w == "-S" || w == "--split-string" {
+					i += 2
+					continue
+				}
+				if strings.HasPrefix(w, "-") {
+					i++
+					continue
+				}
+				if strings.Contains(w, "=") {
+					i++
+					continue
+				}
+				break
+			}
+			cur = cur[i:]
+		case "command":
+			i := 1
+			for i < len(cur) && !cur[i].Dynamic && strings.HasPrefix(cur[i].Value, "-") {
+				if cur[i].Value == "--" {
+					i++
+					break
+				}
+				i++
+			}
+			cur = cur[i:]
+		case "nohup":
+			cur = cur[1:]
+		case "nice":
+			i := 1
+			for i < len(cur) && !cur[i].Dynamic && strings.HasPrefix(cur[i].Value, "-") {
+				w := cur[i].Value
+				if w == "-n" || w == "--adjustment" {
+					i += 2
+					continue
+				}
+				i++
+			}
+			cur = cur[i:]
+		case "time":
+			i := 1
+			for i < len(cur) && !cur[i].Dynamic && strings.HasPrefix(cur[i].Value, "-") {
+				i++
+			}
+			cur = cur[i:]
+		case "exec":
+			i := 1
+			for i < len(cur) && !cur[i].Dynamic && strings.HasPrefix(cur[i].Value, "-") {
+				w := cur[i].Value
+				if w == "-a" {
+					i += 2
+					continue
+				}
+				if w == "--" {
+					i++
+					break
+				}
+				i++
+			}
+			cur = cur[i:]
+		default:
+			return cur, false
+		}
+	}
+	return cur, false
 }
 
 func looksLikePath(word string) bool {
 	return strings.HasPrefix(word, "/") || strings.HasPrefix(word, "~") ||
 		strings.Contains(word, "/") || word == "." || word == ".." || strings.HasPrefix(word, "../")
+}
+
+// extractPathCandidates returns path-like argument values from a command,
+// including values attached to flags via '=' or git path flags (-C, --git-dir,
+// --work-tree, --exec-path).
+func extractPathCandidates(verb string, args []parsedWord) []string {
+	var paths []string
+	expectPath := false
+	for _, a := range args[1:] {
+		if a.Dynamic {
+			continue
+		}
+		w := a.Value
+		if expectPath {
+			paths = append(paths, w)
+			expectPath = false
+			continue
+		}
+		if verb == "git" {
+			if w == "-C" || w == "--git-dir" || w == "--work-tree" || w == "--exec-path" {
+				expectPath = true
+				continue
+			}
+			if strings.HasPrefix(w, "-C") && len(w) > 2 {
+				paths = append(paths, w[2:])
+				continue
+			}
+			for _, prefix := range []string{"--git-dir=", "--work-tree=", "--exec-path="} {
+				if strings.HasPrefix(w, prefix) {
+					paths = append(paths, strings.TrimPrefix(w, prefix))
+					break
+				}
+			}
+		}
+		if strings.HasPrefix(w, "-") {
+			if _, rhs, ok := strings.Cut(w, "="); ok && looksLikePath(rhs) {
+				paths = append(paths, rhs)
+			}
+			continue
+		}
+		if looksLikePath(w) {
+			paths = append(paths, w)
+		}
+	}
+	return paths
 }
 
 // ---- what a command is allowed to be ----------------------------------------
@@ -659,6 +1201,14 @@ var denyVerbs = map[string]bool{
 	"kill": true, "brew": true, "security": true, "open": true, "osascript": true,
 	"crontab": true, "at": true, "ssh": true, "scp": true, "rsync": true,
 	"tee": true, "install": true,
+	// Shell and command wrappers.
+	"env": true, "command": true, "builtin": true, "exec": true, "eval": true,
+	"nohup": true, "nice": true, "time": true, "xargs": true, "sh": true,
+	"bash": true, "zsh": true, "dash": true, "fish": true, "ksh": true,
+	"source": true, ".": true,
+	// Inline code interpreters.
+	"python": true, "python3": true, "node": true, "bun": true,
+	"perl": true, "ruby": true, "php": true, "awk": true, "sed": true,
 }
 
 var denyGit = map[string]bool{
@@ -672,14 +1222,6 @@ var denyPairs = map[[2]string]bool{
 	{"npm", "install"}: true, {"yarn", "add"}: true, {"cargo", "install"}: true,
 	{"go", "install"}: true, {"gem", "install"}: true, {"defaults", "write"}: true,
 	{"curl", "-o"}: true, {"curl", "-O"}: true,
-}
-
-// In safe mode a redirect or substitution is arbitrary execution. awk and
-// sed are absent from safeVerbs on purpose: both can write/run.
-var safeForbidden = []string{
-	">", "<(", "$(", "`", "-delete", "-exec", "-execdir", "-ok", "| sh",
-	"| bash", "| zsh", "xargs", "sed -i", "perl -i", "tee ",
-	"-fprint", "-fls", "-fprintf", "--output",
 }
 
 // MacBuildVerbs run on a compute box, never this Mac (rule 23), in every
@@ -702,6 +1244,11 @@ var macBuildPairs = map[[2]string]bool{
 	{"pip3", "install"}: true,
 }
 
+var macBuildPairVerbs = map[string]bool{
+	"cargo": true, "bun": true, "npm": true, "yarn": true,
+	"pnpm": true, "go": true, "pip": true, "pip3": true,
+}
+
 // Boxes is the fixed list the one door to a compute box accepts.
 var Boxes = []string{"mini-arm", "compute-mini", "agents"}
 
@@ -711,52 +1258,121 @@ var boxAllow = map[string]bool{
 	"free": true, "uptime": true, "which": true, "pwd": true, "date": true,
 	"echo": true, "cd": true, "test": true, "sleep": true, "mkdir": true,
 	"cp": true, "tar": true, "unzip": true, "git": true, "godot": true,
-	"godot4": true, "python3": true, "bun": true, "node": true,
+	"godot4": true,
 }
 
-// Gate is why this command may not run in this mode, or "" when it may.
-func Gate(ctx context.Context, command string) string {
-	if Mode == "dangerous" {
-		return ""
-	}
-	for _, words := range Segments(command) {
-		verb, nxt := baseVerb(words)
-		if denyVerbs[verb] {
-			return fmt.Sprintf("%q is refused in %s mode", verb, Mode)
-		}
-		if denyPairs[[2]string{verb, nxt}] {
-			return fmt.Sprintf("%s %s is refused in %s mode", verb, nxt, Mode)
-		}
-		if verb == "git" && denyGit[nxt] {
-			return fmt.Sprintf("'git %s' is refused in %s mode", nxt, Mode)
+func hasCurlOutputFlag(args []parsedWord) string {
+	for _, a := range args[1:] {
+		w := a.Value
+		if w == "-o" || w == "-O" || w == "--output" || w == "--remote-name" || w == "--remote-name-all" ||
+			strings.HasPrefix(w, "--output=") || (strings.HasPrefix(w, "-o") && len(w) > 2) {
+			return w
 		}
 	}
-	if Mode != "safe" {
-		return ""
-	}
-	for _, bad := range safeForbidden {
-		if strings.Contains(command, bad) {
-			return fmt.Sprintf("%q is refused in safe mode: it writes or runs something else", bad)
-		}
-	}
-	for _, words := range Segments(command) {
-		verb, nxt := baseVerb(words)
-		if verb == "git" {
-			if !safeGit[nxt] {
-				return fmt.Sprintf("'git %s' is not a read-only git command", nxt)
+	return ""
+}
+
+// dangerousExecFlagWhy checks for flags on allowlisted verbs that execute
+// arbitrary commands or delete/modify files (blocked in safe, trusted, and box).
+func dangerousExecFlagWhy(verb, subcmd string, subIdx int, args []parsedWord) string {
+	switch verb {
+	case "rg":
+		for _, a := range args[1:] {
+			w := a.Value
+			if w == "--pre" || strings.HasPrefix(w, "--pre=") ||
+				w == "--pre-glob" || strings.HasPrefix(w, "--pre-glob=") {
+				return fmt.Sprintf("rg %q is refused: it executes a preprocessor command", w)
 			}
-			continue
 		}
-		if !safeVerbs[verb] {
-			return fmt.Sprintf("%q is not a read-only verb", verb)
-		}
-		for _, word := range words[1:] {
-			if !looksLikePath(word) {
-				continue
+	case "find":
+		for _, a := range args[1:] {
+			switch a.Value {
+			case "-exec", "-execdir", "-ok", "-okdir", "-delete",
+				"-fprint", "-fprint0", "-fprintf", "-fls":
+				return fmt.Sprintf("find %q is refused: it writes or executes commands", a.Value)
 			}
-			if _, err := Resolve(ctx, word); err != nil {
-				if _, ok := err.(*OutsideFolder); ok {
-					return fmt.Sprintf("%q is outside the session directory", word)
+		}
+	case "git":
+		limit := len(args)
+		if subIdx > 0 {
+			limit = subIdx
+		}
+		for i := 1; i < limit; i++ {
+			w := args[i].Value
+			if w == "-c" || strings.HasPrefix(w, "-c") && len(w) > 2 ||
+				w == "--config-env" || strings.HasPrefix(w, "--config-env=") ||
+				w == "--exec-path" || strings.HasPrefix(w, "--exec-path=") {
+				return fmt.Sprintf("git %q is refused: it can execute arbitrary commands", w)
+			}
+		}
+		if subcmd == "config" && subIdx > 0 {
+			posArgs := 0
+			for _, a := range args[subIdx+1:] {
+				w := a.Value
+				if w == "--add" || w == "--unset" || w == "--unset-all" ||
+					w == "--replace-all" || w == "--rename-section" ||
+					w == "--remove-section" || w == "--edit" || w == "-e" ||
+					w == "--global" || w == "--system" || w == "--local" || w == "--file" || w == "-f" {
+					return fmt.Sprintf("git config %q is refused", w)
+				}
+				if !strings.HasPrefix(w, "-") {
+					posArgs++
+				}
+			}
+			if posArgs >= 2 {
+				return "git config write is refused"
+			}
+		}
+	case "tar":
+		for _, a := range args[1:] {
+			w := a.Value
+			if w == "--to-command" || strings.HasPrefix(w, "--to-command=") ||
+				w == "--checkpoint-action" || strings.HasPrefix(w, "--checkpoint-action=") ||
+				w == "--use-compress-program" || strings.HasPrefix(w, "--use-compress-program=") ||
+				w == "-I" {
+				return fmt.Sprintf("tar %q is refused: it executes commands", w)
+			}
+		}
+	}
+	return ""
+}
+
+// safeModeFlagWhy checks additional write flags on read-only verbs in safe mode.
+func safeModeFlagWhy(verb, subcmd string, subIdx int, args []parsedWord) string {
+	switch verb {
+	case "sort":
+		for _, a := range args[1:] {
+			w := a.Value
+			if w == "-o" || w == "--output" || strings.HasPrefix(w, "--output=") ||
+				(strings.HasPrefix(w, "-o") && len(w) > 2) {
+				return fmt.Sprintf("sort %q is refused in safe mode: it writes to a file", w)
+			}
+		}
+	case "git":
+		if subIdx <= 0 {
+			return ""
+		}
+		subArgs := args[subIdx+1:]
+		for _, a := range subArgs {
+			w := a.Value
+			if w == "--output" || strings.HasPrefix(w, "--output=") || w == "--ext-diff" {
+				return fmt.Sprintf("git %s %q is refused in safe mode", subcmd, w)
+			}
+		}
+		switch subcmd {
+		case "branch":
+			for _, a := range subArgs {
+				switch a.Value {
+				case "-d", "-D", "-m", "-M", "-c", "-C", "--delete", "--move", "--copy",
+					"--set-upstream-to", "--unset-upstream", "--edit-description":
+					return fmt.Sprintf("git branch %q is refused in safe mode", a.Value)
+				}
+			}
+		case "remote":
+			for _, a := range subArgs {
+				switch a.Value {
+				case "add", "remove", "rm", "rename", "set-url", "set-head", "set-branches", "prune":
+					return fmt.Sprintf("git remote %q is refused in safe mode", a.Value)
 				}
 			}
 		}
@@ -764,15 +1380,121 @@ func Gate(ctx context.Context, command string) string {
 	return ""
 }
 
+// Gate is why this command may not run in this mode, or "" when it may.
+func Gate(ctx context.Context, command string) string {
+	if Mode == "dangerous" {
+		return ""
+	}
+	cmds, errWhy := parseShellCommands(command)
+	if errWhy != "" {
+		return fmt.Sprintf("%s in %s mode", errWhy, Mode)
+	}
+	for _, cmd := range cmds {
+		for _, a := range cmd.Assigns {
+			if a.Dynamic {
+				return fmt.Sprintf("%s in environment assignment is refused in %s mode", a.Reason, Mode)
+			}
+			if isDangerousEnv(a.Name) {
+				return fmt.Sprintf("environment override %q is refused in %s mode", a.Name, Mode)
+			}
+		}
+		for _, r := range cmd.Redirs {
+			if r.Dynamic {
+				return fmt.Sprintf("%s in redirection is refused in %s mode", r.Reason, Mode)
+			}
+		}
+		for _, w := range cmd.Args {
+			if w.Dynamic {
+				return fmt.Sprintf("%s is refused in %s mode", w.Reason, Mode)
+			}
+		}
+		if len(cmd.Args) == 0 {
+			if Mode == "safe" && (len(cmd.Assigns) > 0 || len(cmd.Redirs) > 0) {
+				return "bare assignment or redirection is refused in safe mode"
+			}
+			continue
+		}
+		verb := filepath.Base(cmd.Args[0].Value)
+		if verb == "export" {
+			for _, a := range cmd.Args[1:] {
+				name, _, _ := strings.Cut(a.Value, "=")
+				if isDangerousEnv(name) {
+					return fmt.Sprintf("environment override %q is refused in %s mode", name, Mode)
+				}
+			}
+		}
+		if denyVerbs[verb] {
+			return fmt.Sprintf("%q is refused in %s mode", verb, Mode)
+		}
+		subcmd, subIdx, _ := resolveSubcommand(verb, cmd.Args)
+		if verb == "curl" {
+			if bad := hasCurlOutputFlag(cmd.Args); bad != "" {
+				return fmt.Sprintf("curl %s is refused in %s mode", bad, Mode)
+			}
+		}
+		if denyPairs[[2]string{verb, subcmd}] {
+			return fmt.Sprintf("%s %s is refused in %s mode", verb, subcmd, Mode)
+		}
+		if verb == "git" && denyGit[subcmd] {
+			return fmt.Sprintf("'git %s' is refused in %s mode", subcmd, Mode)
+		}
+		if why := dangerousExecFlagWhy(verb, subcmd, subIdx, cmd.Args); why != "" {
+			return why
+		}
+		for _, p := range extractPathCandidates(verb, cmd.Args) {
+			if _, err := Resolve(ctx, p); err != nil {
+				if _, ok := err.(*OutsideFolder); ok {
+					return fmt.Sprintf("%q is outside the session directory", p)
+				}
+			}
+		}
+		if Mode != "safe" {
+			continue
+		}
+		if len(cmd.Redirs) > 0 {
+			return fmt.Sprintf("redirection %q is refused in safe mode: it writes or runs something else", cmd.Redirs[0].Op)
+		}
+		if verb == "git" {
+			if !safeGit[subcmd] {
+				return fmt.Sprintf("'git %s' is not a read-only git command", subcmd)
+			}
+		} else if !safeVerbs[verb] {
+			return fmt.Sprintf("%q is not a read-only verb", verb)
+		}
+		if why := safeModeFlagWhy(verb, subcmd, subIdx, cmd.Args); why != "" {
+			return why
+		}
+	}
+	return ""
+}
+
 // MacBuildWhy is why this command is compute, or "" when it is not.
 func MacBuildWhy(command string) string {
-	for _, words := range Segments(command) {
-		verb, nxt := baseVerb(words)
+	cmds, errWhy := parseShellCommands(command)
+	if errWhy != "" {
+		return errWhy
+	}
+	for _, cmd := range cmds {
+		if len(cmd.Args) == 0 {
+			continue
+		}
+		args, dynVerb := unwrapForMacBuild(cmd.Args)
+		if dynVerb {
+			return "dynamic command verb"
+		}
+		if len(args) == 0 {
+			continue
+		}
+		verb := filepath.Base(args[0].Value)
 		if macBuildVerbs[verb] {
 			return verb
 		}
-		if macBuildPairs[[2]string{verb, nxt}] {
-			return verb + " " + nxt
+		subcmd, _, dynSub := resolveSubcommand(verb, args)
+		if dynSub && macBuildPairVerbs[verb] {
+			return verb + " <dynamic>"
+		}
+		if macBuildPairs[[2]string{verb, subcmd}] {
+			return verb + " " + subcmd
 		}
 	}
 	return ""
@@ -780,24 +1502,46 @@ func MacBuildWhy(command string) string {
 
 // BoxGate is why this command may not run on a box, or "" when it may.
 func BoxGate(command string) string {
-	for _, bad := range []string{"$(", "`", ">", "<"} {
-		if strings.Contains(command, bad) {
-			return fmt.Sprintf("%q is not allowed in a box command; one verb per segment", bad)
-		}
+	cmds, errWhy := parseShellCommands(command)
+	if errWhy != "" {
+		return fmt.Sprintf("%s; not allowed in a box command", errWhy)
 	}
-	for _, words := range Segments(command) {
-		verb, nxt := baseVerb(words)
+	for _, cmd := range cmds {
+		if len(cmd.Redirs) > 0 {
+			return fmt.Sprintf("%q is not allowed in a box command; one verb per segment", cmd.Redirs[0].Op)
+		}
+		if len(cmd.Assigns) > 0 {
+			return fmt.Sprintf("environment prefix %q is not allowed in a box command", cmd.Assigns[0].Name)
+		}
+		if len(cmd.Args) == 0 {
+			return "empty command is not allowed on a box"
+		}
+		for _, w := range cmd.Args {
+			if w.Dynamic {
+				return fmt.Sprintf("%s is not allowed in a box command", w.Reason)
+			}
+		}
+		verb := filepath.Base(cmd.Args[0].Value)
 		if denyVerbs[verb] {
 			return fmt.Sprintf("%q is refused on a box too", verb)
 		}
-		if denyPairs[[2]string{verb, nxt}] {
-			return fmt.Sprintf("%s %s is refused on a box too", verb, nxt)
+		subcmd, subIdx, _ := resolveSubcommand(verb, cmd.Args)
+		if verb == "curl" {
+			if bad := hasCurlOutputFlag(cmd.Args); bad != "" {
+				return fmt.Sprintf("curl %s is refused on a box too", bad)
+			}
 		}
-		if verb == "git" && denyGit[nxt] {
-			return fmt.Sprintf("'git %s' is refused on a box too", nxt)
+		if denyPairs[[2]string{verb, subcmd}] {
+			return fmt.Sprintf("%s %s is refused on a box too", verb, subcmd)
+		}
+		if verb == "git" && denyGit[subcmd] {
+			return fmt.Sprintf("'git %s' is refused on a box too", subcmd)
 		}
 		if !boxAllow[verb] {
 			return fmt.Sprintf("%q is not one of the allowed box verbs", verb)
+		}
+		if why := dangerousExecFlagWhy(verb, subcmd, subIdx, cmd.Args); why != "" {
+			return why
 		}
 	}
 	return ""

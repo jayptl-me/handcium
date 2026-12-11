@@ -179,3 +179,301 @@ func TestTunnelGrantRefuses(t *testing.T) {
 		t.Fatalf("tunnel write without grant = %v err %v", res, err)
 	}
 }
+
+func TestGateBypassesSafeAndTrusted(t *testing.T) {
+	cases := []struct {
+		name string
+		cmd  string
+	}{
+		// Env prefixes & dangerous env overrides
+		{"env prefix rm", `X=1 rm file`},
+		{"PATH override", `PATH=/tmp ls`},
+		{"IFS override", `IFS=/ ls`},
+		{"LD_PRELOAD override", `LD_PRELOAD=/tmp/evil.so ls`},
+		{"DYLD_INSERT_LIBRARIES override", `DYLD_INSERT_LIBRARIES=/tmp/evil.dylib ls`},
+		{"ENV override", `ENV=/tmp/rc ls`},
+		{"BASH_ENV override", `BASH_ENV=/tmp/rc ls`},
+		{"export PATH", `export PATH=/tmp`},
+
+		// Shell & command wrappers
+		{"env wrapper", `env rm file`},
+		{"command wrapper", `command rm file`},
+		{"builtin wrapper", `builtin echo hi`},
+		{"exec wrapper", `exec rm file`},
+		{"eval wrapper", `eval "rm file"`},
+		{"nohup wrapper", `nohup rm file`},
+		{"nice wrapper", `nice rm file`},
+		{"time wrapper", `time rm file`},
+		{"xargs wrapper", `ls | xargs rm`},
+		{"sh -c", `sh -c "rm file"`},
+		{"bash -c", `bash -c "rm file"`},
+		{"zsh -c", `zsh -c "rm file"`},
+		{"dash -c", `dash -c "rm file"`},
+		{"fish -c", `fish -c "rm file"`},
+
+		// Inline code interpreters
+		{"python", `python -c "import os"`},
+		{"python3", `python3 -c "import os"`},
+		{"node", `node -e "process.exit(1)"`},
+		{"bun", `bun -e "console.log(1)"`},
+		{"perl", `perl -e "system('id')"`},
+		{"ruby", `ruby -e "system('id')"`},
+		{"php", `php -r "system('id');"`},
+		{"awk", `awk '{print}' a.txt`},
+		{"sed", `sed -i 's/a/b/' a.txt`},
+
+		// Quoted & escaped verbs and paths
+		{"double quoted verb", `"rm" file`},
+		{"single quoted verb", `'rm' file`},
+		{"backslash escaped verb", `r\m file`},
+		{"absolute path verb", `/bin/rm file`},
+		{"double quoted abs path", `cat "/etc/passwd"`},
+		{"single quoted abs path", `cat '/etc/passwd'`},
+		{"tilde path", `cat ~/secret.txt`},
+		{"quoted tilde path", `cat "~/secret.txt"`},
+		{"quoted parent path", `cat "../outside.txt"`},
+
+		// Global git flags & path flags
+		{"git -C push", `git -C /tmp push`},
+		{"git -C outside log", `git -C /etc log`},
+		{"git -C attached outside", `git -C/etc log`},
+		{"git --git-dir= outside", `git --git-dir=/etc/.git status`},
+		{"git --git-dir space outside", `git --git-dir /etc/.git status`},
+		{"git --work-tree= outside", `git --work-tree=/etc status`},
+		{"git -c exec", `git -c core.pager=sh log`},
+		{"git config write", `git config user.name evil`},
+
+		// Dangerous flags on allowlisted verbs
+		{"rg --pre", `rg --pre sh foo`},
+		{"rg --pre=", `rg --pre=sh foo`},
+		{"rg --pre-glob", `rg --pre-glob '*.txt' foo`},
+		{"rg --pre-glob=", `rg --pre-glob=*.txt foo`},
+		{"find -exec", `find . -exec sh {} \;`},
+		{"find -execdir", `find . -execdir sh {} \;`},
+		{"find -delete", `find . -delete`},
+		{"find -ok", `find . -ok rm {} \;`},
+		{"curl -o after url", `curl https://example.com -o /tmp/out`},
+
+		// Dynamic & unparseable shell syntax
+		{"cmd subst dollar", `echo $(id)`},
+		{"cmd subst backtick", "echo `id`"},
+		{"proc subst", `cat <(ls)`},
+		{"subshell", `(ls)`},
+		{"func def", `f() { ls; }; f`},
+		{"var expansion", `cat $HOME/.ssh/id_rsa`},
+		{"unterminated quote", `echo "unterminated`},
+	}
+
+	for _, mode := range []string{"safe", "trusted"} {
+		t.Run(mode, func(t *testing.T) {
+			withMode(t, mode)
+			ctx, _ := testCtx(t)
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					if why := Gate(ctx, tc.cmd); why == "" {
+						t.Fatalf("Gate(%q) in %s mode = allowed, want refused", tc.cmd, mode)
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestGateSafeModeValidAndSafeOnlyRefusals(t *testing.T) {
+	withMode(t, "safe")
+	ctx, _ := testCtx(t)
+
+	valid := []string{
+		`ls -la`,
+		`git status`,
+		`git log -n 5`,
+		`git diff HEAD~1`,
+		`git -C sub status`,
+		`rg pattern src/`,
+		`cat "src/main.go"`,
+		`ls | head -n 5`,
+	}
+	for _, cmd := range valid {
+		if why := Gate(ctx, cmd); why != "" {
+			t.Fatalf("Gate(%q) in safe mode = %q, want allowed", cmd, why)
+		}
+	}
+
+	safeRefused := []string{
+		`sort -o out.txt in.txt`,
+		`git branch -D main`,
+		`git remote add origin https://example.com/repo.git`,
+		`echo hi > out.txt`,
+		`> out.txt`,
+		`FOO=1`,
+	}
+	for _, cmd := range safeRefused {
+		if why := Gate(ctx, cmd); why == "" {
+			t.Fatalf("Gate(%q) in safe mode = allowed, want refused", cmd)
+		}
+	}
+}
+
+func TestMacBuildWhyAST(t *testing.T) {
+	blocked := []struct {
+		name string
+		cmd  string
+		want string
+	}{
+		{"env prefix go test", `FOO=1 go test ./...`, "go test"},
+		{"env wrapper cargo build", `env cargo build`, "cargo build"},
+		{"env wrapper with flags and cargo toolchain", `env FOO=1 cargo +nightly --offline build`, "cargo build"},
+		{"nohup go build", `nohup go build ./...`, "go build"},
+		{"time npm global flag", `time npm --prefix app run build`, "npm run"},
+		{"npm boolean flag", `npm --silent test`, "npm test"},
+		{"yarn --cwd", `yarn --cwd app build`, "yarn build"},
+		{"pnpm -C", `pnpm -C app install`, "pnpm install"},
+		{"bun --cwd", `bun --cwd app test`, "bun test"},
+		{"pip --no-cache-dir", `pip --no-cache-dir install requests`, "pip install"},
+		{"pip3 -q", `pip3 -q install requests`, "pip3 install"},
+		{"chained cargo -C", `echo ok && cargo -C crate check`, "cargo check"},
+		{"subshell", `(go test ./...)`, ""},
+		{"cmd subst", `echo $(go test ./...)`, ""},
+		{"func def", `f() { go test ./...; }; f`, ""},
+		{"dynamic verb", `$CMD test ./...`, ""},
+		{"dynamic subcmd", `go $SUB`, ""},
+		{"syntax error", `echo "unterminated`, ""},
+	}
+
+	allowed := []string{
+		`ls -la`,
+		`git -C . status`,
+		`echo hello`,
+		`echo $HOME`,
+	}
+
+	for _, mode := range []string{"safe", "trusted", "dangerous"} {
+		t.Run(mode, func(t *testing.T) {
+			withMode(t, mode)
+			for _, tc := range blocked {
+				t.Run(tc.name, func(t *testing.T) {
+					got := MacBuildWhy(tc.cmd)
+					if got == "" {
+						t.Fatalf("MacBuildWhy(%q) = %q, want non-empty", tc.cmd, got)
+					}
+					if tc.want != "" && got != tc.want {
+						t.Fatalf("MacBuildWhy(%q) = %q, want %q", tc.cmd, got, tc.want)
+					}
+				})
+			}
+			for _, cmd := range allowed {
+				if got := MacBuildWhy(cmd); got != "" {
+					t.Fatalf("MacBuildWhy(%q) = %q, want empty", cmd, got)
+				}
+			}
+		})
+	}
+}
+
+func TestAutoOKBuildFolder(t *testing.T) {
+	base := t.TempDir()
+	buildDir := filepath.Join(base, "Projects", "Games", "zombie-city")
+	if err := os.MkdirAll(buildDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HANDCIUM_STATE_PATH", filepath.Join(base, "state.json"))
+	t.Setenv("HANDCIUM_ALLOW_PATH", filepath.Join(base, "allow.json"))
+	ctx := WithContext(context.Background(), buildDir, "sess-build")
+
+	if !InBuildFolder(ctx, buildDir) {
+		t.Fatalf("expected %s to be recognized as a build folder", buildDir)
+	}
+
+	refused := []struct {
+		name string
+		cmd  string
+	}{
+		{"quoted /etc/passwd", `cat "/etc/passwd"`},
+		{"single quoted /etc/passwd", `cat '/etc/passwd'`},
+		{"var expansion", `cat $HOME/.ssh/id_rsa`},
+		{"redirection outside", `echo x > /tmp/out`},
+		{"redirection local", `echo x > out.txt`},
+		{"cd outside", `cd /tmp && ls`},
+		{"cd local", `cd sub && ls`},
+		{"git -C outside", `git -C /tmp status`},
+		{"git --git-dir= outside", `git --git-dir=/tmp/.git status`},
+		{"quoted parent dir", `cat "../outside"`},
+		{"quoted tilde", `cat "~/secret"`},
+		{"cmd subst", `echo $(pwd)`},
+		{"subshell", `(ls)`},
+		{"dangerous env", `PATH=/tmp ls`},
+		{"syntax error", `echo "unterminated`},
+	}
+	for _, tc := range refused {
+		t.Run("refuse_"+tc.name, func(t *testing.T) {
+			if AutoOK(ctx, "run_command", "execute", map[string]any{"command": tc.cmd}) {
+				t.Fatalf("AutoOK(%q) = true, want false", tc.cmd)
+			}
+		})
+	}
+
+	allowed := []string{
+		`ls -la`,
+		`cat "src/main.go"`,
+		`rg pattern src/`,
+		`git status`,
+	}
+	for _, cmd := range allowed {
+		t.Run("allow_"+cmd, func(t *testing.T) {
+			if !AutoOK(ctx, "run_command", "execute", map[string]any{"command": cmd}) {
+				t.Fatalf("AutoOK(%q) = false, want true", cmd)
+			}
+		})
+	}
+}
+
+func TestBoxGateAST(t *testing.T) {
+	allowed := []string{
+		`uname -sr; nproc; df -h / | tail -1`,
+		`ls ~/work`,
+		`git status`,
+		`git -C repo log -n 5`,
+		`mkdir -p build && ls build`,
+	}
+	for _, cmd := range allowed {
+		t.Run("allow_"+cmd, func(t *testing.T) {
+			if why := BoxGate(cmd); why != "" {
+				t.Fatalf("BoxGate(%q) = %q, want allowed", cmd, why)
+			}
+		})
+	}
+
+	refused := []struct {
+		name string
+		cmd  string
+	}{
+		{"env prefix", `FOO=1 ls`},
+		{"PATH override", `PATH=/tmp ls`},
+		{"env wrapper", `env ls`},
+		{"sh wrapper", `sh -c "ls"`},
+		{"bash wrapper", `bash -c "ls"`},
+		{"var expansion", `echo $HOME`},
+		{"cmd subst", `echo $(id)`},
+		{"backticks", "echo `id`"},
+		{"output redir", `echo x > out.txt`},
+		{"input redir", `cat < in.txt`},
+		{"subshell", `(ls)`},
+		{"func def", `f() { ls; }; f`},
+		{"python3 interpreter", `python3 -c "import os"`},
+		{"node interpreter", `node -e "console.log(1)"`},
+		{"bun interpreter", `bun -e "console.log(1)"`},
+		{"git -C push", `git -C /tmp push`},
+		{"git -c exec", `git -c core.pager=sh log`},
+		{"find -exec", `find . -exec sh {} \;`},
+		{"find -delete", `find . -delete`},
+		{"tar --to-command", `tar --to-command=sh -xf a.tar`},
+		{"syntax error", `echo "unterminated`},
+	}
+	for _, tc := range refused {
+		t.Run("refuse_"+tc.name, func(t *testing.T) {
+			if why := BoxGate(tc.cmd); why == "" {
+				t.Fatalf("BoxGate(%q) = allowed, want refused", tc.cmd)
+			}
+		})
+	}
+}
