@@ -159,14 +159,7 @@ var sendFunc = func(body []byte, timeout time.Duration) (map[string]any, error) 
 // NeverStarted is the bridge's proof nobody took the command, so re-sending
 // cannot repeat it: started false and withdrawn true with a timeout error.
 func NeverStarted(response map[string]any) bool {
-	if ok, _ := response["ok"].(bool); ok {
-		return false
-	}
-	errText, _ := response["error"].(string)
-	started, hasStarted := response["started"].(bool)
-	withdrawn, _ := response["withdrawn"].(bool)
-	return strings.Contains(errText, "timeout waiting for extension") &&
-		hasStarted && !started && withdrawn
+	return bridgecommand.NeverStarted(response)
 }
 
 // Post wraps every command as {"cmd": {...}, "timeout": N} and re-sends once

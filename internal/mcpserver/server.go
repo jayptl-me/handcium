@@ -305,8 +305,7 @@ func (s *Server) call(cmd map[string]any, timeout float64) (any, error) {
 	}
 	// Retry only what the bridge proves never started and can no longer start:
 	// a second send of a click that did run would click twice.
-	if !truthy(res["ok"]) && strings.Contains(strAny(res["error"]), "timeout waiting for extension") &&
-		res["started"] == false && truthy(res["withdrawn"]) {
+	if bridgecommand.NeverStarted(res) {
 		wakeDia()
 		res, err = s.bridge(cmd, math.Max(45, window))
 		if err != nil {

@@ -75,11 +75,8 @@ func (s *Server) Post(path string, payload map[string]any, timeout time.Duration
 func Call(post Poster, cmd map[string]any, timeout time.Duration) map[string]any {
 	payload := map[string]any{"cmd": cmd, "timeout": timeout.Seconds()}
 	res := post("/request", payload, timeout+10*time.Second)
-	if !truthy(res["ok"]) {
-		if started, ok := res["started"].(bool); ok && !started && truthy(res["withdrawn"]) &&
-			strings.Contains(asString(res["error"]), "timeout waiting for extension") {
-			res = post("/request", payload, timeout+10*time.Second)
-		}
+	if bridgecommand.NeverStarted(res) {
+		res = post("/request", payload, timeout+10*time.Second)
 	}
 	return res
 }
