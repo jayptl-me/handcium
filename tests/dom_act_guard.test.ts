@@ -13,12 +13,12 @@ import {
   isActablePage, SEND_LABEL, SEND_ICON,
 } from "../extension/dom-act-guard.js";
 
-test("app.devin.ai over https stays a standing named site", () => {
-  expect(isDomActSite("https://app.devin.ai/org/example/settings")).toBe(true);
+test("no standing origin bypasses ownership without a tab lease", () => {
+  expect(DOM_ACT_ORIGINS).toEqual([]);
+  expect(isDomActSite("https://app.devin.ai/org/example/settings")).toBe(false);
   expect(isDomActSite("https://app.devin.ai.evil.test/settings")).toBe(false);
   expect(isDomActSite("http://app.devin.ai/settings")).toBe(false);
   expect(isDomActSite("https://evil.test/?u=https://app.devin.ai/")).toBe(false);
-  expect(DOM_ACT_ORIGINS).toEqual(["https://app.devin.ai"]);
 });
 
 test("an act runs on any web page when the tab is ours", () => {
@@ -27,19 +27,29 @@ test("an act runs on any web page when the tab is ours", () => {
   expect(domActRefusal("dom_fill", "http://localhost:3000/", { ours: true })).toBe(null);
 });
 
-test("an act runs on the owner's tab only when he named it (force)", () => {
-  const why = domActRefusal("dom_click", "https://web.whatsapp.com/", {});
-  expect(why).toContain("Nothing was clicked or typed");
-  expect(why).toContain("force:true");
-  expect(domActRefusal("dom_click", "https://web.whatsapp.com/", { force: true })).toBe(null);
-  // the standing site needs no force, as before
-  expect(domActRefusal("dom_click", "https://app.devin.ai/settings", {})).toBe(null);
+test("unowned tabs require an explicit user-granted tab lease; force:true and standing origins do not bypass", () => {
+  const unowned = domActRefusal("dom_click", "https://web.whatsapp.com/", {});
+  expect(unowned).toContain("Nothing was clicked or typed");
+  expect(unowned).toContain("tab lease");
+
+  const forced = domActRefusal("dom_click", "https://web.whatsapp.com/", { force: true });
+  expect(forced).toContain("Nothing was clicked or typed");
+  expect(forced).toContain("force:true alone is not sufficient");
+
+  const devinUnowned = domActRefusal("dom_click", "https://app.devin.ai/settings", {});
+  expect(devinUnowned).toContain("tab lease");
+
+  const devinForced = domActRefusal("dom_click", "https://app.devin.ai/settings", { force: true });
+  expect(devinForced).toContain("tab lease");
+
+  expect(domActRefusal("dom_click", "https://web.whatsapp.com/", { leased: true })).toBe(null);
+  expect(domActRefusal("dom_click", "https://app.devin.ai/settings", { leased: true })).toBe(null);
 });
 
-test("never a privileged or non-web page, even forced", () => {
+test("never a privileged or non-web page, even owned, forced, or leased", () => {
   for (const u of ["chrome://extensions/", "chrome-extension://abc/x.html", "file:///etc/hosts", "about:blank", "", undefined]) {
     expect(isActablePage(u)).toBe(false);
-    expect(domActRefusal("dom_click", u, { force: true, ours: true })).not.toBe(null);
+    expect(domActRefusal("dom_click", u, { force: true, ours: true, leased: true })).not.toBe(null);
   }
 });
 
@@ -54,12 +64,13 @@ test("send words: a label that starts with one, never one that only contains it"
   for (const i of ["menu", "sender", "resend", ""]) expect(SEND_ICON.test(i)).toBe(false);
 });
 
-test("no act is ever a step in a batch", () => {
+test("no act is ever a step in a batch, including nested batches", () => {
   expect(domActBatchRefusal([{ type: "dom_read" }, { type: "dom_scroll" }])).toBe(null);
   expect(domActBatchRefusal([{ type: "dom_read" }, { type: "dom_collect" }])).toContain("step 1");
   expect(domActBatchRefusal([{ type: "dom_read" }, { type: "dom_click", text: "Send" }])).toContain("step 1");
   expect(domActBatchRefusal([{ type: "dom_fill", value: "x" }])).toContain("step 0");
   expect(domActBatchRefusal([{ type: "dom_key", key: "Enter" }])).toContain("step 0");
+  expect(domActBatchRefusal([{ type: "batch", cmds: [{ type: "dom_click", text: "Send" }] }])).toContain("step 0");
 });
 
 test("the act tools are dom_click, dom_fill and dom_key", () => {
