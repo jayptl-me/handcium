@@ -1531,7 +1531,19 @@ async function run(cmd) {
           startedAt: Date.now(),
         };
         if (mode === 'video') {
-          if (!(await chrome.offscreen.hasDocument().catch(() => false))) {
+          const offscreenUrl = chrome.runtime.getURL('offscreen.html');
+          let hasOffscreen = false;
+          if (typeof chrome.runtime.getContexts === 'function') {
+            const contexts = await chrome.runtime.getContexts({
+              contextTypes: ['OFFSCREEN_DOCUMENT'],
+              documentUrls: [offscreenUrl],
+            });
+            hasOffscreen = contexts.length > 0;
+          } else {
+            const matchedClients = await clients.matchAll();
+            hasOffscreen = matchedClients.some((c) => c.url === offscreenUrl);
+          }
+          if (!hasOffscreen) {
             await chrome.offscreen.createDocument({
               url: 'offscreen.html',
               reasons: ['BLOBS'],
