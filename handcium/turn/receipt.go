@@ -75,14 +75,14 @@ func ReceiptPath(siteID, session string) string {
 func ReceiptWrite(data Receipt, siteID, session string) {
 	target := ReceiptPath(siteID, session)
 	tmp := target + ".tmp"
-	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
 		return
 	}
 	payload, err := json.MarshalIndent(data, "", " ")
 	if err != nil {
 		return
 	}
-	if os.WriteFile(tmp, payload, 0o644) != nil {
+	if os.WriteFile(tmp, payload, 0o600) != nil {
 		return
 	}
 	_ = os.Rename(tmp, target)

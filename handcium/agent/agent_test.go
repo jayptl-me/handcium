@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -423,5 +424,34 @@ func TestSetModelOptionCrossSiteAndLegacy(t *testing.T) {
 	}
 	if got := modelCurrentValue(t, m2); got != "gpt-x" {
 		t.Fatalf("bare currentValue = %q want gpt-x", got)
+	}
+}
+
+func TestStateFilePermissions(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "state-dir")
+	statePath := filepath.Join(dir, "state.json")
+	var buf bytes.Buffer
+	srv := NewServer(&buf)
+	srv.StatePath = statePath
+
+	// Two mutations so state.json, state.json.bak, and state.json.lock are all created.
+	srv.mutateState(func(st map[string]any) { st["v"] = 1 })
+	srv.mutateState(func(st map[string]any) { st["v"] = 2 })
+
+	dirInfo, err := os.Stat(dir)
+	if err != nil {
+		t.Fatalf("stat state dir: %v", err)
+	}
+	if perm := dirInfo.Mode().Perm(); perm != 0o700 {
+		t.Fatalf("state dir perm = %o, want 0700", perm)
+	}
+	for _, p := range []string{statePath, statePath + ".bak", statePath + ".lock"} {
+		info, err := os.Stat(p)
+		if err != nil {
+			t.Fatalf("stat %s: %v", p, err)
+		}
+		if perm := info.Mode().Perm(); perm != 0o600 {
+			t.Fatalf("%s perm = %o, want 0600", p, perm)
+		}
 	}
 }

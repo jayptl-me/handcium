@@ -270,3 +270,25 @@ func TestAskWritesRedactedReceiptSnippet(t *testing.T) {
 		t.Fatalf("long receipt snippet should be truncated with ellipsis: %q", got.Sent)
 	}
 }
+
+func TestReceiptPermissions(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "receipts-private")
+	t.Setenv("HANDCIUM_RECEIPTS_DIR", dir)
+	ReceiptWrite(Receipt{At: float64(time.Now().UnixMilli()) / 1000.0, Site: "chatgpt", Sent: "hello"}, "chatgpt", "perm-sess")
+
+	dirInfo, err := os.Stat(dir)
+	if err != nil {
+		t.Fatalf("stat receipts dir: %v", err)
+	}
+	if perm := dirInfo.Mode().Perm(); perm != 0o700 {
+		t.Fatalf("receipts dir perm = %o, want 0700", perm)
+	}
+	path := ReceiptPath("chatgpt", "perm-sess")
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("stat receipt: %v", err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("receipt perm = %o, want 0600", perm)
+	}
+}

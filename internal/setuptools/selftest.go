@@ -517,7 +517,7 @@ func runChecks(c Config, results *[]bool) (stop *CannotRun) {
 			if path == "" {
 				path = "/tmp/dia-live-selftest.png"
 			}
-			_ = os.WriteFile(path, raw, 0o644)
+			_ = writePrivateScreenshot(path, raw)
 			appendOK("screenshot", res, fmt.Sprintf("%d bytes -> %s", len(raw), path))
 		} else {
 			appendOK("screenshot", res, "")
@@ -528,6 +528,34 @@ func runChecks(c Config, results *[]bool) (stop *CannotRun) {
 
 	res = defaultCall(map[string]any{"type": "detach"})
 	appendOK("detach (banner cleared)", res, "")
+	return nil
+}
+
+func writePrivateScreenshot(path string, raw []byte) error {
+	dir := filepath.Dir(path)
+	if dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return err
+		}
+	}
+	f, err := os.CreateTemp(dir, ".dia-selftest-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	if _, err := f.Write(raw); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
 	return nil
 }
 

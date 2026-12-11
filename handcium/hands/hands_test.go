@@ -179,3 +179,29 @@ func TestTunnelGrantRefuses(t *testing.T) {
 		t.Fatalf("tunnel write without grant = %v err %v", res, err)
 	}
 }
+
+func TestRunOnceLogPermissions(t *testing.T) {
+	ctx, _ := testCtx(t)
+	res := RunOnce(ctx, "sleep 0.3", 0.05, true, nil)
+	jobID, _ := res["job"].(string)
+	if jobID == "" {
+		t.Fatalf("expected background job, got %v", res)
+	}
+	jobs.Lock()
+	j := jobs.m[jobID]
+	jobs.Unlock()
+	if j == nil {
+		t.Fatalf("job %s not tracked", jobID)
+	}
+	t.Cleanup(func() {
+		<-j.doneCh
+		_ = os.Remove(j.path)
+	})
+	info, err := os.Stat(j.path)
+	if err != nil {
+		t.Fatalf("stat log %s: %v", j.path, err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("command log perm = %o, want 0600", perm)
+	}
+}

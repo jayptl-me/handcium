@@ -251,15 +251,16 @@ func RunOnce(ctx context.Context, argvOrShell string, timeoutS float64, shell bo
 	cmd.Env = ChildEnv()
 	cmd.Stdin = nil
 	detachProcess(cmd)
-	outPath := filepath.Join(os.TempDir(), fmt.Sprintf("dia-hands-%s.log", randHex(4)))
-	out, err := os.Create(outPath)
+	out, err := os.CreateTemp("", "dia-hands-*.log")
 	if err != nil {
 		return map[string]any{"ok": false, "error": err.Error()}
 	}
+	outPath := out.Name()
 	cmd.Stdout = out
 	cmd.Stderr = out
 	if err := cmd.Start(); err != nil {
 		out.Close()
+		_ = os.Remove(outPath)
 		return map[string]any{"ok": false, "error": err.Error()}
 	}
 	doneCh := make(chan struct{})

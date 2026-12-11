@@ -173,8 +173,13 @@ func (c *Cache) writeLocked() error {
 	if err := enc.Encode(f); err != nil {
 		return err
 	}
+	if dir := filepath.Dir(c.Path); dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return err
+		}
+	}
 	tmp := fmt.Sprintf("%s.tmp-%d", c.Path, os.Getpid())
-	if err := os.WriteFile(tmp, buf.Bytes(), 0o644); err != nil {
+	if err := os.WriteFile(tmp, buf.Bytes(), 0o600); err != nil {
 		return err
 	}
 	return os.Rename(tmp, c.Path)

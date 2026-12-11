@@ -845,3 +845,26 @@ func TestBridgeCallCarriesToken(t *testing.T) {
 		t.Fatalf("token header = %q", seenToken)
 	}
 }
+
+func TestCachePermissions(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "cache-private")
+	path := filepath.Join(dir, ".plainenglish-cache.json")
+	c := NewCache(path)
+	if err := c.Remember("https://example.com", "click continue", "e1", "button", "Continue"); err != nil {
+		t.Fatal(err)
+	}
+	dirInfo, err := os.Stat(dir)
+	if err != nil {
+		t.Fatalf("stat cache dir: %v", err)
+	}
+	if perm := dirInfo.Mode().Perm(); perm != 0o700 {
+		t.Fatalf("cache dir perm = %o, want 0700", perm)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("stat cache file: %v", err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("cache file perm = %o, want 0600", perm)
+	}
+}
