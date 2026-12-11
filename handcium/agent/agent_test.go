@@ -576,3 +576,73 @@ func TestRequestErrorTimeoutAndCancel(t *testing.T) {
 		}
 	})
 }
+
+func TestServeProcessesLinesUntilEOF(t *testing.T) {
+	var buf syncBuffer
+	srv := NewServer(&buf)
+	input := strings.Join([]string{
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"authenticate","params":{}}`,
+	}, "\n") + "\n"
+
+	if err := srv.Serve(context.Background(), strings.NewReader(input)); err != nil {
+		t.Fatalf("Serve returned error: %v", err)
+	}
+	msgs := decodeLines(t, &buf)
+	if findID(msgs, 1) == nil || findID(msgs, 2) == nil {
+		t.Fatalf("expected replies for id 1 and 2, got %+v", msgs)
+	}
+}
+
+func TestServeCancellationExitsLoopAndPropagatesBaseCtx(t *testing.T) {
+	t.Run("pre-canceled context skips lines", func(t *testing.T) {
+		var buf syncBuffer
+		srv := NewServer(&buf)
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		input := `{"jsonrpc":"2.0","id":1,"method":"authenticate","params":{}}` + "\n"
+		if err := srv.Serve(ctx, strings.NewReader(input)); err != nil {
+			t.Fatalf("Serve returned error: %v", err)
+		}
+		if got := decodeLines(t, &buf); len(got) != 0 {
+			t.Fatalf("expected no processed lines when ctx is pre-canceled, got %+v", got)
+		}
+		select {
+		case <-srv.baseCtx().Done():
+		default:
+			t.Fatal("baseCtx().Done() was not closed after Serve with canceled ctx")
+		}
+	})
+
+	t.Run("cancel mid-stream stops before next line", func(t *testing.T) {
+		var buf syncBuffer
+		srv := NewServer(&buf)
+		ctx, cancel := context.WithCancel(context.Background())
+		srv.Catalog = func(string) []Model {
+			cancel()
+			return []Model{{Slug: "auto", Label: "Auto"}}
+		}
+
+		input := strings.Join([]string{
+			`{"jsonrpc":"2.0","id":1,"method":"session/new","params":{"cwd":"/tmp/proj"}}`,
+			`{"jsonrpc":"2.0","id":2,"method":"authenticate","params":{}}`,
+		}, "\n") + "\n"
+
+		if err := srv.Serve(ctx, strings.NewReader(input)); err != nil {
+			t.Fatalf("Serve returned error: %v", err)
+		}
+		msgs := decodeLines(t, &buf)
+		if findID(msgs, 1) == nil {
+			t.Fatalf("expected first line (id 1) to be processed, got %+v", msgs)
+		}
+		if findID(msgs, 2) != nil {
+			t.Fatalf("expected Serve to exit after ctx cancellation before line 2, got %+v", msgs)
+		}
+		select {
+		case <-srv.baseCtx().Done():
+		default:
+			t.Fatal("baseCtx().Done() was not closed after Serve ctx cancellation")
+		}
+	})
+}

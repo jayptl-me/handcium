@@ -119,7 +119,7 @@ func NewServer(out io.Writer) *Server {
 	return &Server{
 		Out: out, sessions: map[string]*Session{}, cancels: map[string]context.CancelFunc{},
 		active: map[string]*turn.Conversation{}, pending: map[string]*pendingBox{},
-		caps: map[string]any{}, protocol: ProtocolVersion, ctx: context.Background(),
+		caps: map[string]any{}, protocol: ProtocolVersion,
 	}
 }
 
@@ -128,8 +128,11 @@ func (s *Server) logf(format string, args ...any) {
 }
 
 func (s *Server) baseCtx() context.Context {
-	if s.ctx != nil {
-		return s.ctx
+	s.mu.Lock()
+	ctx := s.ctx
+	s.mu.Unlock()
+	if ctx != nil {
+		return ctx
 	}
 	return context.Background()
 }
@@ -215,15 +218,22 @@ func randID(prefix string, n int) string { return prefix + randHex(n) }
 
 // Serve reads newline JSON-RPC until EOF or ctx ends.
 func (s *Server) Serve(ctx context.Context, in io.Reader) error {
-	s.mu.Lock()
-	if s.ctx == nil {
-		s.ctx = ctx
+	if ctx == nil {
+		ctx = context.Background()
 	}
+	s.mu.Lock()
+	s.ctx = ctx
 	s.mu.Unlock()
 	s.logf("started, protocol %d", ProtocolVersion)
 	reader := bufio.NewReader(in)
 	for {
+		if ctx.Err() != nil {
+			break
+		}
 		line, err := reader.ReadString('\n')
+		if ctx.Err() != nil {
+			break
+		}
 		if line != "" {
 			s.HandleLine(line)
 		}
@@ -232,11 +242,6 @@ func (s *Server) Serve(ctx context.Context, in io.Reader) error {
 				s.logf("stdin read: %v", err)
 			}
 			break
-		}
-		select {
-		case <-ctx.Done():
-			break
-		default:
 		}
 	}
 	s.logf("stdin closed, exiting")
