@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/jayptl-me/handcium/internal/lease"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -132,5 +133,64 @@ func TestToolsListAndListPages(t *testing.T) {
 	}
 	if s.uids["1_1"] != 22 || s.uids["1_2"] != 5 {
 		t.Fatalf("uid registry = %v, want ref backend ids 22 and 5", s.uids)
+	}
+}
+
+func TestDomActionStripsReservedKeysAndStampsAgent(t *testing.T) {
+	var gotCmd map[string]any
+	mux := http.NewServeMux()
+	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"pollers": 1})
+	})
+	mux.HandleFunc("/request", func(w http.ResponseWriter, r *http.Request) {
+		var payload struct {
+			Cmd map[string]any `json:"cmd"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+		gotCmd = payload.Cmd
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": map[string]any{"done": true}})
+	})
+	bridge := httptest.NewServer(mux)
+	defer bridge.Close()
+
+	s := New()
+	s.bridgeURL = bridge.URL
+	s.spawnBridge = func() {}
+
+	_, err := s.domAction(domIn{
+		Action: "click",
+		TabID:  42,
+		Args: map[string]any{
+			"selector":         "#submit",
+			"agent":            "spoofed-agent",
+			"force":            true,
+			"type":             "release",
+			"tabId":            999,
+			"includeRecovered": true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("domAction returned error: %v", err)
+	}
+	if gotCmd == nil {
+		t.Fatal("bridge did not receive command")
+	}
+	if gotCmd["type"] != "dom_click" {
+		t.Fatalf("cmd.type = %v, want dom_click", gotCmd["type"])
+	}
+	if gotCmd["tabId"] != float64(42) {
+		t.Fatalf("cmd.tabId = %v, want 42", gotCmd["tabId"])
+	}
+	if gotCmd["agent"] != lease.AgentID {
+		t.Fatalf("cmd.agent = %v, want %q", gotCmd["agent"], lease.AgentID)
+	}
+	if _, hasForce := gotCmd["force"]; hasForce {
+		t.Fatalf("cmd.force must be stripped, got %v", gotCmd)
+	}
+	if _, hasRecovered := gotCmd["includeRecovered"]; hasRecovered {
+		t.Fatalf("cmd.includeRecovered must be stripped, got %v", gotCmd)
+	}
+	if gotCmd["selector"] != "#submit" {
+		t.Fatalf("cmd.selector = %v, want #submit", gotCmd["selector"])
 	}
 }
