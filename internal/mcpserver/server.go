@@ -194,8 +194,7 @@ func (s *Server) bridge(cmd map[string]any, timeout float64) (map[string]any, er
 	}
 	req.Header.Set("content-type", "application/json")
 	req.Header.Set("x-bridge-token", bridgeToken())
-	client := *bridgecommand.Client()
-	client.Timeout = time.Duration(window+10) * time.Second
+	client := bridgecommand.ClientWithTimeout(time.Duration(window+10) * time.Second)
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("bridge unreachable (%s). Check that Dia is running with "+

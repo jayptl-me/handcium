@@ -12,11 +12,12 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/jayptl-me/handcium/internal/bridgecommand"
 )
 
 // CallWait and TabWait mirror CALL_WAIT_S and TAB_WAIT_S.
@@ -24,8 +25,6 @@ const (
 	CallWait = 90 * time.Second
 	TabWait  = 20 * time.Second
 )
-
-var loopbackHosts = map[string]bool{"127.0.0.1": true, "::1": true, "localhost": true}
 
 // TokenPath is where the bridge token file lives (DIA_BRIDGE_TOKEN wins).
 var TokenPath string
@@ -88,8 +87,7 @@ func BridgeURL() (string, error) {
 	if raw == "" {
 		raw = "http://127.0.0.1:9777"
 	}
-	parts, err := url.Parse(raw)
-	if err != nil || parts.Scheme != "http" || !loopbackHosts[strings.ToLower(parts.Hostname())] {
+	if !bridgecommand.IsLoopbackHTTP(raw) {
 		return "", fmt.Errorf("DIA_BRIDGE must be a loopback http URL (127.0.0.1, ::1 or localhost): this process sends the bridge token to it, so %q is refused. Leave DIA_BRIDGE unset when the bridge is on this machine", raw)
 	}
 	return strings.TrimRight(raw, "/"), nil
@@ -116,7 +114,7 @@ func Token() (string, error) {
 
 // No proxies, ever: a request to 127.0.0.1 carrying the token must not go to
 // a proxy named by the environment.
-var httpClient = &http.Client{Transport: &http.Transport{Proxy: nil}}
+var httpClient = bridgecommand.Client()
 
 // sendFunc is the one POST to /request, with the token. Tests swap it.
 var sendFunc = func(body []byte, timeout time.Duration) (map[string]any, error) {

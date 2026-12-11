@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -671,11 +670,10 @@ func fetchHealth(c Config) (map[string]any, error) {
 	if c.Health != nil {
 		return c.Health()
 	}
-	u, err := url.Parse(c.BridgeURL)
-	if err != nil || u.Scheme != "http" || !bridgecommand.LoopbackHosts[strings.ToLower(u.Hostname())] {
+	if !bridgecommand.IsLoopbackHTTP(c.BridgeURL) {
 		return nil, fmt.Errorf("the bridge url %q is refused: loopback http only", c.BridgeURL)
 	}
-	client := &http.Client{Transport: &http.Transport{Proxy: nil}, Timeout: 4 * time.Second}
+	client := bridgecommand.ClientWithTimeout(4 * time.Second)
 	resp, err := client.Get(strings.TrimRight(c.BridgeURL, "/") + "/health")
 	if err != nil {
 		return nil, err
