@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -13,6 +15,23 @@ import (
 	"github.com/jayptl-me/handcium/handcium/sites"
 	"github.com/jayptl-me/handcium/handcium/turn"
 )
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
 
 // fakeTab is the stubbed turn: sample/record answers by marker, no page.
 type fakeTab struct{}
@@ -92,7 +111,7 @@ type rpcMsg struct {
 	Params map[string]any `json:"params"`
 }
 
-func decodeLines(t *testing.T, buf *bytes.Buffer) []rpcMsg {
+func decodeLines(t *testing.T, buf fmt.Stringer) []rpcMsg {
 	t.Helper()
 	out := []rpcMsg{}
 	for _, line := range strings.Split(strings.TrimSpace(buf.String()), "\n") {
@@ -424,4 +443,136 @@ func TestSetModelOptionCrossSiteAndLegacy(t *testing.T) {
 	if got := modelCurrentValue(t, m2); got != "gpt-x" {
 		t.Fatalf("bare currentValue = %q want gpt-x", got)
 	}
+}
+
+func waitForPendingRequestID(t *testing.T, buf *syncBuffer) string {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		msgs := decodeLines(t, buf)
+		for _, m := range msgs {
+			if id, ok := m.ID.(string); ok && strings.HasPrefix(id, "req_") {
+				return id
+			}
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for outbound req_ id; got %q", buf.String())
+	return ""
+}
+
+func TestRequestReplyCorrelation(t *testing.T) {
+	var buf syncBuffer
+	srv := NewServer(&buf)
+
+	type reqResult struct {
+		val any
+		ok  bool
+	}
+	done := make(chan reqResult, 1)
+	go func() {
+		v, ok := srv.Request("session/request_permission", map[string]any{"sessionId": "sess_1"}, 2.0)
+		done <- reqResult{val: v, ok: ok}
+	}()
+
+	reqID := waitForPendingRequestID(t, &buf)
+	replyLine, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      reqID,
+		"result": map[string]any{
+			"outcome": map[string]any{"outcome": "selected", "optionId": "allow_once"},
+		},
+	})
+	srv.HandleLine(string(replyLine))
+
+	select {
+	case got := <-done:
+		if !got.ok {
+			t.Fatalf("Request returned ok=false, want true")
+		}
+		m, _ := got.val.(map[string]any)
+		outcome, _ := m["outcome"].(map[string]any)
+		if outcome["outcome"] != "selected" || outcome["optionId"] != "allow_once" {
+			t.Fatalf("Request result = %#v, want allow_once outcome", got.val)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("Request did not receive reply for quoted string ID")
+	}
+}
+
+func TestRequestErrorTimeoutAndCancel(t *testing.T) {
+	t.Run("client error payload", func(t *testing.T) {
+		var buf syncBuffer
+		srv := NewServer(&buf)
+
+		type reqResult struct {
+			val any
+			ok  bool
+		}
+		done := make(chan reqResult, 1)
+		go func() {
+			v, ok := srv.Request("fs/read_text_file", map[string]any{"path": "/tmp/a"}, 2.0)
+			done <- reqResult{val: v, ok: ok}
+		}()
+
+		reqID := waitForPendingRequestID(t, &buf)
+		replyLine, _ := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      reqID,
+			"error":   map[string]any{"code": -32000, "message": "permission denied"},
+		})
+		srv.HandleLine(string(replyLine))
+
+		select {
+		case got := <-done:
+			if !got.ok {
+				t.Fatalf("Request on error payload returned ok=false, want true")
+			}
+			if got.val != nil {
+				t.Fatalf("Request error payload result = %#v, want nil", got.val)
+			}
+		case <-time.After(1 * time.Second):
+			t.Fatal("Request did not receive client error reply")
+		}
+	})
+
+	t.Run("timeout", func(t *testing.T) {
+		var buf syncBuffer
+		srv := NewServer(&buf)
+		v, ok := srv.Request("fs/read_text_file", map[string]any{}, 0.03)
+		if ok || v != nil {
+			t.Fatalf("Request timeout = (%#v, %v), want (nil, false)", v, ok)
+		}
+	})
+
+	t.Run("baseCtx cancellation", func(t *testing.T) {
+		var buf syncBuffer
+		srv := NewServer(&buf)
+		ctx, cancel := context.WithCancel(context.Background())
+		srv.mu.Lock()
+		srv.ctx = ctx
+		srv.mu.Unlock()
+
+		type reqResult struct {
+			val any
+			ok  bool
+		}
+		done := make(chan reqResult, 1)
+		go func() {
+			v, ok := srv.Request("session/request_permission", map[string]any{}, 5.0)
+			done <- reqResult{val: v, ok: ok}
+		}()
+
+		_ = waitForPendingRequestID(t, &buf)
+		cancel()
+
+		select {
+		case got := <-done:
+			if got.ok || got.val != nil {
+				t.Fatalf("Request after cancel = (%#v, %v), want (nil, false)", got.val, got.ok)
+			}
+		case <-time.After(1 * time.Second):
+			t.Fatal("Request did not unblock on baseCtx cancellation")
+		}
+	})
 }

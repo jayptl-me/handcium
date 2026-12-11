@@ -285,9 +285,13 @@ func (s *Server) HandleLine(line string) {
 		s.cancelSession(params)
 	case "":
 		// A response to something we asked.
-		if rid != nil {
+		if len(rid) > 0 {
+			var key string
+			if err := json.Unmarshal(rid, &key); err != nil {
+				key = string(rid)
+			}
 			s.mu.Lock()
-			box := s.pending[string(rid)]
+			box := s.pending[key]
 			s.mu.Unlock()
 			if box != nil {
 				var res any
