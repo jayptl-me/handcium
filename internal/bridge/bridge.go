@@ -118,12 +118,12 @@ func DefaultTokenPath() string {
 		return p
 	}
 	if cwd, err := os.Getwd(); err == nil {
-		if found, ok := walkUpFor(cwd, ".bridge-token"); ok {
+		if found, ok := bridgecommand.WalkUpFile(cwd, ".bridge-token"); ok {
 			return found
 		}
 	}
 	if exe, err := os.Executable(); err == nil {
-		if found, ok := walkUpFor(filepath.Dir(exe), ".bridge-token"); ok {
+		if found, ok := bridgecommand.WalkUpFile(filepath.Dir(exe), ".bridge-token"); ok {
 			return found
 		}
 	}
@@ -132,24 +132,6 @@ func DefaultTokenPath() string {
 		return ".bridge-token"
 	}
 	return abs
-}
-
-func walkUpFor(start, name string) (string, bool) {
-	dir := start
-	if abs, err := filepath.Abs(dir); err == nil {
-		dir = abs
-	}
-	for {
-		cand := filepath.Join(dir, name)
-		if _, err := os.Stat(cand); err == nil {
-			return cand, true
-		}
-		parent := filepath.Dir(dir)
-		if parent == dir {
-			return "", false
-		}
-		dir = parent
-	}
 }
 
 // LoadToken reads and trims the token at path, failing closed when empty.

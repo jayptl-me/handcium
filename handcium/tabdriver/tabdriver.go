@@ -55,21 +55,7 @@ func defaultTokenPath() string {
 }
 
 func walkUpToken(start string) (string, bool) {
-	dir := start
-	if abs, err := filepath.Abs(dir); err == nil {
-		dir = abs
-	}
-	for {
-		cand := filepath.Join(dir, ".bridge-token")
-		if _, err := os.Stat(cand); err == nil {
-			return cand, true
-		}
-		parent := filepath.Dir(dir)
-		if parent == dir {
-			return "", false
-		}
-		dir = parent
-	}
+	return bridgecommand.WalkUpFile(start, ".bridge-token")
 }
 
 func init() {

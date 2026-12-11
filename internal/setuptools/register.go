@@ -44,12 +44,12 @@ type Config struct {
 // to the checkout root, marked by go.mod.
 func findRepoRoot() string {
 	if cwd, err := os.Getwd(); err == nil {
-		if root, ok := walkUpDir(cwd, "go.mod"); ok {
+		if root, ok := bridgecommand.WalkUpDir(cwd, "go.mod"); ok {
 			return root
 		}
 	}
 	if exe, err := os.Executable(); err == nil {
-		if root, ok := walkUpDir(filepath.Dir(exe), "go.mod"); ok {
+		if root, ok := bridgecommand.WalkUpDir(filepath.Dir(exe), "go.mod"); ok {
 			return root
 		}
 	}
@@ -58,23 +58,6 @@ func findRepoRoot() string {
 		return "."
 	}
 	return abs
-}
-
-func walkUpDir(start, name string) (string, bool) {
-	dir := start
-	if abs, err := filepath.Abs(dir); err == nil {
-		dir = abs
-	}
-	for {
-		if fileExists(filepath.Join(dir, name)) {
-			return dir, true
-		}
-		parent := filepath.Dir(dir)
-		if parent == dir {
-			return "", false
-		}
-		dir = parent
-	}
 }
 
 func (c Config) withDefaults() Config {
