@@ -32,7 +32,7 @@ type Config struct {
 	Out       io.Writer
 	Err       io.Writer
 
-	ArchiveDir     string // rotate-token archive; default ~/.local/state/dia-mcp/retired-tokens
+	ArchiveDir     string // rotate-token archive; default ~/.local/state/handcium/retired-tokens
 	Now            func() time.Time
 	Verify         func(Config) []string
 	Health         func() (map[string]any, error)
@@ -472,9 +472,9 @@ func SpliceTOML(text, key string, block map[string]any, array bool, now time.Tim
 	stamp := now.Format("2006-01-02 15:04")
 	var head string
 	if array {
-		head = fmt.Sprintf("\n# dia - written by tools/register.py, %s\n[[mcp_servers]]\nname = %q\n", stamp, key)
+		head = fmt.Sprintf("\n# dia - written by handcium register, %s\n[[mcp_servers]]\nname = %q\n", stamp, key)
 	} else {
-		head = fmt.Sprintf("\n# dia - written by tools/register.py, %s\n[mcp_servers.%s]\n", stamp, key)
+		head = fmt.Sprintf("\n# dia - written by handcium register, %s\n[mcp_servers.%s]\n", stamp, key)
 	}
 	keys := make([]string, 0, len(block))
 	for k := range block {
@@ -657,8 +657,8 @@ func Verify(c Config) []string {
 	}
 	var problems []string
 	marker := filepath.Join(c.Root, "go.mod")
-	if !fileExists(marker) && !fileExists(filepath.Join(c.Root, "mcp_server.py")) {
-		problems = append(problems, fmt.Sprintf("%s is missing - this is not a dia-mcp checkout", marker))
+	if !fileExists(marker) {
+		problems = append(problems, fmt.Sprintf("%s is missing - this is not a handcium checkout", marker))
 	}
 	if !fileExists(c.Binary) {
 		problems = append(problems, fmt.Sprintf("the binary %s is missing", c.Binary))

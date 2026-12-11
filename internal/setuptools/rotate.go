@@ -23,7 +23,7 @@ func archiveDir(c Config) string {
 	if c.ArchiveDir != "" {
 		return c.ArchiveDir
 	}
-	return filepath.Join(c.Home, ".local", "state", "dia-mcp", "retired-tokens")
+	return filepath.Join(c.Home, ".local", "state", "handcium", "retired-tokens")
 }
 
 func writeSecret(path, value string) error {
