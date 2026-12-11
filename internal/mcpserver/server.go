@@ -50,6 +50,7 @@ type Server struct {
 
 	bridgeURL   string
 	callTimeout float64 // seconds, DIA_CALL_TIMEOUT
+	fileRoot    string  // directory confining MCP file writes/uploads, DIA_FILE_ROOT
 
 	attachedTab *int64
 	current     *int64
@@ -78,9 +79,14 @@ func New() *Server {
 			callTimeout = f
 		}
 	}
+	fileRoot := strings.TrimSpace(os.Getenv("DIA_FILE_ROOT"))
+	if fileRoot == "" {
+		fileRoot = defaultFileRoot()
+	}
 	s := &Server{
 		bridgeURL:   bridgeURL,
 		callTimeout: callTimeout,
+		fileRoot:    fileRoot,
 		nextPage:    1,
 		pages:       map[int64]int64{},
 		tabToPage:   map[int64]int64{},
