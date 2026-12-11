@@ -19,6 +19,7 @@ import (
 	"github.com/jayptl-me/handcium/handcium/models"
 	"github.com/jayptl-me/handcium/handcium/tabdriver"
 	"github.com/jayptl-me/handcium/handcium/turn"
+	"github.com/jayptl-me/handcium/internal/sysutil"
 )
 
 func init() {
@@ -269,7 +270,7 @@ func ensureBridge() {
 	cmd.Stdout = nil
 	cmd.Stderr = nil
 	cmd.Stdin = nil
-	detachProcess(cmd)
+	sysutil.DetachProcess(cmd)
 	if err := cmd.Start(); err != nil {
 		return
 	}

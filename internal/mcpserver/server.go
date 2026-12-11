@@ -29,6 +29,7 @@ import (
 
 	"github.com/jayptl-me/handcium/internal/bridgecommand"
 	"github.com/jayptl-me/handcium/internal/lease"
+	"github.com/jayptl-me/handcium/internal/sysutil"
 )
 
 const serverName = "handcium"
@@ -102,7 +103,7 @@ func (s *Server) defaultSpawnBridge() {
 	cmd.Stdout = io.Discard
 	cmd.Stderr = io.Discard
 	cmd.Stdin = nil
-	detach(cmd)
+	sysutil.DetachProcess(cmd)
 	if err := cmd.Start(); err != nil {
 		return
 	}

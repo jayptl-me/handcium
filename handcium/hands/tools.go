@@ -14,6 +14,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/jayptl-me/handcium/internal/sysutil"
 )
 
 // Seams core fills in production; nil defaults keep the honest refusal
@@ -250,7 +252,7 @@ func RunOnce(ctx context.Context, argvOrShell string, timeoutS float64, shell bo
 	cmd.Dir = wd
 	cmd.Env = ChildEnv()
 	cmd.Stdin = nil
-	detachProcess(cmd)
+	sysutil.DetachProcess(cmd)
 	outPath := filepath.Join(os.TempDir(), fmt.Sprintf("dia-hands-%s.log", randHex(4)))
 	out, err := os.Create(outPath)
 	if err != nil {
