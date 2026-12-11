@@ -245,17 +245,34 @@ func marshalNoEscape(v any) string {
 
 var secretKeyRe = regexp.MustCompile(`(?i)(token|key|secret|password|auth|cookie|bearer)`)
 var maskRe = regexp.MustCompile(`"([^"]{1,40})"\s*:\s*"(?:[^"\\]|\\.){6,}"`)
+var tomlDoubleMaskRe = regexp.MustCompile(`([A-Za-z0-9_.\-]{1,40}|"[^"]{1,40}"|'[^']{1,40}')(\s*=\s*)"(?:[^"\\]|\\.){6,}"`)
+var tomlSingleMaskRe = regexp.MustCompile(`([A-Za-z0-9_.\-]{1,40}|"[^"]{1,40}"|'[^']{1,40}')(\s*=\s*)'[^'\n]{6,}'`)
 
 // Mask turns a secret's value into [REDACTED]; its key stays readable.
 // Nothing setuptools prints may carry a secret value.
 func Mask(text string) string {
-	return maskRe.ReplaceAllStringFunc(text, func(m string) string {
+	out := maskRe.ReplaceAllStringFunc(text, func(m string) string {
 		sub := maskRe.FindStringSubmatch(m)
 		if len(sub) < 2 || !secretKeyRe.MatchString(sub[1]) {
 			return m
 		}
 		return "\"" + sub[1] + "\": \"[REDACTED]\""
 	})
+	out = tomlDoubleMaskRe.ReplaceAllStringFunc(out, func(m string) string {
+		sub := tomlDoubleMaskRe.FindStringSubmatch(m)
+		if len(sub) < 3 || !secretKeyRe.MatchString(sub[1]) {
+			return m
+		}
+		return sub[1] + sub[2] + `"[REDACTED]"`
+	})
+	out = tomlSingleMaskRe.ReplaceAllStringFunc(out, func(m string) string {
+		sub := tomlSingleMaskRe.FindStringSubmatch(m)
+		if len(sub) < 3 || !secretKeyRe.MatchString(sub[1]) {
+			return m
+		}
+		return sub[1] + sub[2] + `'[REDACTED]'`
+	})
+	return out
 }
 
 var (

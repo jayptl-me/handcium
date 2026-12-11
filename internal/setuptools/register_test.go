@@ -330,3 +330,38 @@ func TestMaskRedactsSecretsKeepsKeys(t *testing.T) {
 		t.Fatalf("mask must keep keys and plain values readable: %s", out)
 	}
 }
+
+func TestMaskRedactsTOMLDoubleAndSingleQuotedSecrets(t *testing.T) {
+	in := strings.Join([]string{
+		`[mcp_servers.other]`,
+		`api_token = "toml-double-secret-value"`,
+		`auth_secret = 'toml-single-secret-value'`,
+		`"bearer_key" = "quoted-key-secret-value"`,
+		`theme = "darkmode"`,
+		`mode = 'readonly'`,
+		`+{"password": "json-secret-value"}`,
+	}, "\n")
+	out := Mask(in)
+	for _, leaked := range []string{
+		"toml-double-secret-value",
+		"toml-single-secret-value",
+		"quoted-key-secret-value",
+		"json-secret-value",
+	} {
+		if strings.Contains(out, leaked) {
+			t.Fatalf("mask leaked %q in:\n%s", leaked, out)
+		}
+	}
+	for _, want := range []string{
+		`api_token = "[REDACTED]"`,
+		`auth_secret = '[REDACTED]'`,
+		`"bearer_key" = "[REDACTED]"`,
+		`theme = "darkmode"`,
+		`mode = 'readonly'`,
+		`"password": "[REDACTED]"`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("mask missing %q in:\n%s", want, out)
+		}
+	}
+}
