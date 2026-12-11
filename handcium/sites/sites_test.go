@@ -151,3 +151,143 @@ func TestNormalise(t *testing.T) {
 		t.Fatalf("nil record why = %v", got["why"])
 	}
 }
+
+func TestSharedProseMirrorScripts(t *testing.T) {
+	for _, s := range []*Site{ChatGPT, Claude, Gemini, Mistral} {
+		if s.Type != proseMirrorType {
+			t.Errorf("%s.Type does not match shared proseMirrorType", s.ID)
+		}
+		if s.Clear != proseMirrorClear {
+			t.Errorf("%s.Clear does not match shared proseMirrorClear", s.ID)
+		}
+		if !strings.Contains(s.Type, "__COMPOSER__") || !strings.Contains(s.Type, "__TEXT__") {
+			t.Errorf("%s.Type missing runtime placeholders", s.ID)
+		}
+		if !strings.Contains(s.Clear, "__COMPOSER__") {
+			t.Errorf("%s.Clear missing __COMPOSER__ placeholder", s.ID)
+		}
+	}
+	if Claude.Composer != proseMirrorComposer || Mistral.Composer != proseMirrorComposer {
+		t.Error("claude and mistral must share proseMirrorComposer")
+	}
+	if ChatGPT.Composer == proseMirrorComposer || !strings.Contains(ChatGPT.Composer, "#prompt-textarea") {
+		t.Errorf("chatgpt composer must remain unchanged: %s", ChatGPT.Composer)
+	}
+	if Gemini.Composer == proseMirrorComposer || !strings.Contains(Gemini.Composer, "Enter a prompt for Gemini") {
+		t.Errorf("gemini composer must remain unchanged: %s", Gemini.Composer)
+	}
+}
+
+func TestSampleScriptPayloadAndExports(t *testing.T) {
+	if Claude.Sample != ClaudeSample {
+		t.Error("Claude.Sample must match exported ClaudeSample")
+	}
+	if Gemini.Sample != GeminiSample {
+		t.Error("Gemini.Sample must match exported GeminiSample")
+	}
+	if Mistral.Sample != MistralSample {
+		t.Error("Mistral.Sample must match exported MistralSample")
+	}
+	if ChatGPT.Record != ChatGPTRecord {
+		t.Error("ChatGPT.Record must match exported ChatGPTRecord")
+	}
+
+	requiredTokens := []string{
+		"window.__diaBeat",
+		"MutationObserver",
+		"__COMPOSER__",
+		"__BEFORE__",
+		"url: location.href,",
+		"title: (document.title || '').replace(",
+		"composer: !!c,",
+		"draft: c ? (c.innerText || '') : '',",
+		"stop: ",
+		"send: ",
+		"assistants: asst.length,",
+		"fresh: asst.length > before,",
+		"still: Math.round((Date.now() - window.__diaBeat.at) / 1000),",
+		"text: ",
+	}
+	for _, s := range []*Site{ChatGPT, Claude, Gemini, Mistral} {
+		for _, tok := range requiredTokens {
+			if !strings.Contains(s.Sample, tok) {
+				t.Errorf("%s.Sample missing %q", s.ID, tok)
+			}
+		}
+		hasStreaming := strings.Contains(s.Sample, "streaming: !!document.querySelector('[data-is-streaming=\"true\"]')")
+		if s.ID == "claude" && !hasStreaming {
+			t.Error("claude.Sample must include streaming field")
+		}
+		if s.ID != "claude" && hasStreaming {
+			t.Errorf("%s.Sample must not include claude-only streaming field", s.ID)
+		}
+	}
+	if !strings.Contains(ChatGPT.Sample, "labels.includes('Stop')") || !strings.Contains(ChatGPT.Sample, "labels.includes('Send')") {
+		t.Error("chatgpt.Sample must check exact-case form button labels")
+	}
+	if !strings.Contains(Mistral.Sample, "clean(e.innerText)") || !strings.Contains(Mistral.Sample, `button[type="submit"]`) {
+		t.Error("mistral.Sample must preserve timestamp cleaner and submitReady check")
+	}
+}
+
+func TestSendScriptConfirmation(t *testing.T) {
+	asyncCases := []struct {
+		site      *Site
+		movedExpr string
+	}{
+		{Claude, `location.pathname !== '/new' && /^\/chat\//.test(location.pathname)`},
+		{Gemini, `/^\/app\/[0-9a-f-]{8,}/.test(location.pathname)`},
+		{Mistral, `/^\/work\/[0-9a-f-]{8,}/.test(location.pathname)`},
+	}
+	for _, tc := range asyncCases {
+		for _, tok := range []string{
+			"(async () => {",
+			"__COMPOSER__",
+			"setTimeout(r, 350)",
+			tc.movedExpr,
+			"if (moved || stopping || cleared) return JSON.stringify({ok: true});",
+			"return JSON.stringify({ok: false, why: 'the click did not take yet'});",
+		} {
+			if !strings.Contains(tc.site.Send, tok) {
+				t.Errorf("%s.Send missing %q", tc.site.ID, tok)
+			}
+		}
+	}
+	if strings.Contains(ChatGPT.Send, "async") || strings.Contains(ChatGPT.Send, "setTimeout") {
+		t.Error("chatgpt.Send must stay synchronous without a 350ms wait")
+	}
+	if !strings.Contains(ChatGPT.Send, "=== 'Send'") {
+		t.Error("chatgpt.Send must match exact-case 'Send'")
+	}
+}
+
+func TestStopScriptMissingButtonResponses(t *testing.T) {
+	if !strings.Contains(Gemini.Stop, "if (!stop) return JSON.stringify({ok: true});") {
+		t.Error("gemini.Stop must return ok:true when no stop button exists")
+	}
+	if !strings.Contains(Gemini.Stop, "getBoundingClientRect().width > 0") {
+		t.Error("gemini.Stop must filter for visible buttons")
+	}
+	for _, s := range []*Site{Claude, Mistral} {
+		if !strings.Contains(s.Stop, "if (!stop) return JSON.stringify({ok: false, why: 'no stop control'});") {
+			t.Errorf("%s.Stop must return no stop control error when missing", s.ID)
+		}
+		if !strings.Contains(s.Stop, "getBoundingClientRect().width > 0") {
+			t.Errorf("%s.Stop must filter for visible buttons", s.ID)
+		}
+	}
+	for _, label := range []string{`"stop generation"`, `"stop"`, `"cancel"`, `"arrêter"`, `"annuler"`} {
+		if !strings.Contains(Mistral.Stop, label) {
+			t.Errorf("mistral.Stop missing label %s", label)
+		}
+	}
+	if !strings.Contains(ChatGPT.Stop, "if (!stop) return JSON.stringify({ok: false, why: 'no stop control'});") {
+		t.Error("chatgpt.Stop must return no stop control error when missing")
+	}
+	if !strings.Contains(ChatGPT.Stop, "=== 'Stop'") {
+		t.Error("chatgpt.Stop must match exact-case 'Stop'")
+	}
+	if strings.Contains(ChatGPT.Stop, "getBoundingClientRect") {
+		t.Error("chatgpt.Stop must not add a visibility filter")
+	}
+}
