@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -737,13 +738,29 @@ func StepForYou(ctx context.Context, command, folder, expect, why string) (map[s
 	}, nil
 }
 
+var stepIDPattern = regexp.MustCompile(`^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$`)
+
 // StepDone marks a handed-over step done or failed.
 func StepDone(stepID, result string, failed bool) map[string]any {
 	stepID = strings.TrimSpace(stepID)
 	if stepID == "" {
 		return map[string]any{"ok": false, "error": "which step? pass the `step_id` from step_for_you"}
 	}
-	path := filepath.Join(stepsDir(), stepID+".json")
+	if !stepIDPattern.MatchString(stepID) {
+		return map[string]any{"ok": false, "error": fmt.Sprintf("invalid step id %q; pass the id from step_for_you", stepID)}
+	}
+	baseDir, err := realPath(stepsDir())
+	if err != nil {
+		return map[string]any{"ok": false, "error": fmt.Sprintf("step folder could not be resolved (%v)", err)}
+	}
+	candidate := filepath.Join(baseDir, stepID+".json")
+	if fi, err := os.Lstat(candidate); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		return map[string]any{"ok": false, "error": fmt.Sprintf("step %q is a symlink and cannot be marked", stepID)}
+	}
+	path, err := realPath(candidate)
+	if err != nil || path == baseDir || !strings.HasPrefix(path, baseDir+string(filepath.Separator)) {
+		return map[string]any{"ok": false, "error": fmt.Sprintf("step %q resolves outside the steps folder", stepID)}
+	}
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return map[string]any{"ok": false, "error": fmt.Sprintf("no step with id %q; nothing was marked", stepID)}

@@ -204,3 +204,63 @@ func TestAutoOKNeverApprovesAddRelatedFolder(t *testing.T) {
 		}
 	}
 }
+
+func TestStepDoneRejectsTraversalAndSymlinks(t *testing.T) {
+	_, dir := testCtx(t)
+	outsideDir := t.TempDir()
+	outsideFile := filepath.Join(outsideDir, "victim.json")
+	orig := `{"status":"waiting","secret":"keep"}`
+	if err := os.WriteFile(outsideFile, []byte(orig), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(stepsDir(), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Relative traversal to outsideFile (without .json suffix).
+	rel, err := filepath.Rel(stepsDir(), strings.TrimSuffix(outsideFile, ".json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Symlink inside stepsDir with a valid stepID name pointing to outsideFile.
+	validID := "20261211-061500-abcdef"
+	linkPath := filepath.Join(stepsDir(), validID+".json")
+	if err := os.Symlink(outsideFile, linkPath); err != nil {
+		t.Fatal(err)
+	}
+
+	// Also put a json file directly in dir (parent of stepsDir) for simple "../" test.
+	parentFile := filepath.Join(dir, "state-victim.json")
+	if err := os.WriteFile(parentFile, []byte(orig), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	badIDs := []string{
+		"../state-victim",
+		rel,
+		strings.TrimSuffix(outsideFile, ".json"),
+		"/etc/passwd",
+		"20261211-061500-ABCDEF", // uppercase hex
+		"20261211-061500-abcde",  // too short
+		"20261211-061500-abcdefg",
+		"not-a-step-id",
+		validID, // symlink pointing outside stepsDir
+	}
+	for _, id := range badIDs {
+		res := StepDone(id, "pwned", false)
+		if res["ok"] != false {
+			t.Fatalf("StepDone(%q) must fail, got %v", id, res)
+		}
+	}
+
+	// Verify neither outside file nor parent file was modified.
+	for _, p := range []string{outsideFile, parentFile} {
+		data, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(data) != orig {
+			t.Fatalf("%s was modified: %q", p, string(data))
+		}
+	}
+}
