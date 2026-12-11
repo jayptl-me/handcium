@@ -564,3 +564,92 @@ func TestPressEnterAndConfirmSentErrors(t *testing.T) {
 		t.Fatalf("confirmSent cancel err = %v, want context.Canceled", err)
 	}
 }
+
+// ---- Commit 2: Wait hard-settle freshRecord and completed-record handling ---
+
+func TestWaitHardSettleIgnoresStaleUnfinishedRecord(t *testing.T) {
+	fastCadence(t)
+	RecordAfter = 5 * time.Second // ensure we hit settle_hard_s directly
+	tab := &fakeTab{
+		samples: []string{`{"composer":true,"stop":true,"assistants":2,"url":"https://chatgpt.com/c/abc12345","text":"Fresh page answer"}`},
+		records: []string{`{"ok":true,"status":"active","text":"stale partial","messageId":"m1"}`},
+	}
+	conv := &Conversation{Tab: tab, Site: testSite("RECORD", true, 0.04)}
+	res, err := conv.Wait(context.Background(), WaitOptions{
+		Baseline: "", LimitS: 5,
+		Base: Record{OK: true, Text: "prior", MessageID: "m1"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Outcome != "completed" || res.Source != "page" || res.Text != "Fresh page answer" || !res.Done {
+		t.Fatalf("got %+v, want completed/page ignoring stale unfinished record", res)
+	}
+}
+
+func TestWaitHardSettleReturnsFreshCompletedRecord(t *testing.T) {
+	fastCadence(t)
+	RecordAfter = 5 * time.Second // ensure we hit settle_hard_s directly
+	tab := &fakeTab{
+		samples: []string{`{"composer":true,"stop":true,"assistants":2,"url":"https://chatgpt.com/c/abc12345","text":"Page text"}`},
+		records: []string{`{"ok":true,"status":"done","text":"Exact server record","messageId":"m2"}`},
+	}
+	var lastProgress string
+	conv := &Conversation{Tab: tab, Site: testSite("RECORD", true, 0.04)}
+	res, err := conv.Wait(context.Background(), WaitOptions{
+		Baseline: "", LimitS: 5,
+		Progress: func(text string) { lastProgress = text },
+		Base:     Record{OK: true, Text: "prior", MessageID: "m1"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Outcome != "completed" || res.Source != "record" || res.Text != "Exact server record" || res.MessageID != "m2" || !res.Done {
+		t.Fatalf("got %+v, want completed/record with MessageID m2", res)
+	}
+	if lastProgress != "Exact server record" {
+		t.Fatalf("lastProgress = %q, want Exact server record", lastProgress)
+	}
+	if conv.BeforeCount() != 2 {
+		t.Fatalf("BeforeCount = %d, want 2", conv.BeforeCount())
+	}
+}
+
+func TestWaitHardSettleFreshUnfinishedStalledAndUnstated(t *testing.T) {
+	fastCadence(t)
+	RecordAfter = 5 * time.Second
+
+	// StatesCompletion=true -> stalled
+	tab1 := &fakeTab{
+		samples: []string{`{"composer":true,"stop":true,"assistants":2,"url":"https://chatgpt.com/c/abc12345","text":"Page text"}`},
+		records: []string{`{"ok":true,"status":"active","text":"  still generating  ","messageId":"m2"}`},
+	}
+	conv1 := &Conversation{Tab: tab1, Site: testSite("RECORD", true, 0.04)}
+	res1, err := conv1.Wait(context.Background(), WaitOptions{
+		Baseline: "", LimitS: 5,
+		Base: Record{OK: true, Text: "prior", MessageID: "m1"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res1.Outcome != "stalled" || res1.Source != "record" || res1.Done || res1.Text != "still generating" {
+		t.Fatalf("got %+v, want stalled/record", res1)
+	}
+
+	// StatesCompletion=false -> unstated
+	tab2 := &fakeTab{
+		samples: []string{`{"composer":true,"stop":true,"assistants":2,"url":"https://chatgpt.com/c/abc12345","text":"Page text"}`},
+		records: []string{`{"ok":true,"status":"active","text":"  partial unstated  ","messageId":"m2"}`},
+	}
+	conv2 := &Conversation{Tab: tab2, Site: testSite("RECORD", false, 0.04)}
+	res2, err := conv2.Wait(context.Background(), WaitOptions{
+		Baseline: "", LimitS: 5,
+		Base: Record{OK: true, Text: "prior", MessageID: "m1"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res2.Outcome != "unstated" || res2.Source != "record" || res2.Done || res2.Text != "partial unstated" {
+		t.Fatalf("got %+v, want unstated/record", res2)
+	}
+}

@@ -857,7 +857,17 @@ func (c *Conversation) Wait(ctx context.Context, opts WaitOptions) (Result, erro
 			}
 			if stableFor >= time.Duration(c.tuned("settle_hard_s", SettleHardS)*float64(time.Second)) {
 				msg := c.RecordState(ctx)
-				if msg.OK && !msg.Done {
+				if freshRecord(msg, base) && msg.Done && strings.TrimSpace(msg.Text) != "" {
+					if progress != nil {
+						progress(msg.Text)
+					}
+					c.tidy(ctx)
+					c.before = s.Assistants
+					Stuck.Clear(c.Session)
+					return finish(Result{Outcome: "completed", Text: msg.Text, URL: s.URL,
+						Source: "record", MessageID: msg.MessageID, Done: true})
+				}
+				if freshRecord(msg, base) && !msg.Done {
 					partial := strings.TrimSpace(msg.Text)
 					unstated := msg.Completion == "unstated"
 					why := "says this turn has not finished"
