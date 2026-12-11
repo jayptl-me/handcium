@@ -186,13 +186,26 @@ func f64p(v float64) *float64 { return &v }
 func fastCadence(t *testing.T) {
 	t.Helper()
 	oldA, oldE, oldSP := RecordAfter, RecordEvery, sendPollEvery
+	oldCP, oldCE, oldWS := composerPollEvery, composerWakeExtend, wakeSettleS
+	oldRW, oldRP, oldAA, oldBH := reloadWait, reloadPollEvery, asleepAfter, bridgeHealthEvery
+	oldBP, oldBAN := BridgePollers, BridgeAsleepNote
 	RecordAfter, RecordEvery = 10*time.Millisecond, 10*time.Millisecond
 	sendPollEvery = 1 * time.Millisecond
+	composerPollEvery = 5 * time.Millisecond
+	composerWakeExtend = 50 * time.Millisecond
+	wakeSettleS = 0
+	reloadWait = 50 * time.Millisecond
+	reloadPollEvery = 5 * time.Millisecond
+	asleepAfter = 25 * time.Millisecond
+	bridgeHealthEvery = 5 * time.Millisecond
 	one := 1
 	BridgePollers = func() *int { return &one }
+	BridgeAsleepNote = func() string { return "" }
 	t.Cleanup(func() {
 		RecordAfter, RecordEvery, sendPollEvery = oldA, oldE, oldSP
-		BridgePollers = func() *int { return nil }
+		composerPollEvery, composerWakeExtend, wakeSettleS = oldCP, oldCE, oldWS
+		reloadWait, reloadPollEvery, asleepAfter, bridgeHealthEvery = oldRW, oldRP, oldAA, oldBH
+		BridgePollers, BridgeAsleepNote = oldBP, oldBAN
 	})
 }
 
@@ -651,5 +664,241 @@ func TestWaitHardSettleFreshUnfinishedStalledAndUnstated(t *testing.T) {
 	}
 	if res2.Outcome != "unstated" || res2.Source != "record" || res2.Done || res2.Text != "partial unstated" {
 		t.Fatalf("got %+v, want unstated/record", res2)
+	}
+}
+
+// ---- Commit 3: Wait pre-reload c.before update, frozen-tab wake cap, reload -
+
+func TestWaitPreReloadRecordUpdatesBeforeCount(t *testing.T) {
+	fastCadence(t)
+	site := testSite("RECORD", true, 45)
+	site.FreezeS = f64p(1)
+	tab := &fakeTab{
+		samples: []string{`{"composer":true,"stop":false,"assistants":3,"still":5,"url":"https://chatgpt.com/c/abc12345","text":""}`},
+		records: []string{
+			`{"ok":false,"why":"not yet"}`, // consumed by empty-page check
+			`{"ok":true,"status":"done","text":"Pre-reload server answer","messageId":"m2"}`, // consumed by pre-reload check
+		},
+	}
+	var progressed string
+	conv := &Conversation{Tab: tab, Site: site, before: 1}
+	res, err := conv.Wait(context.Background(), WaitOptions{
+		Baseline: "", LimitS: 5,
+		Progress: func(text string) { progressed = text },
+		Base:     Record{OK: true, Text: "old", MessageID: "m1"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Outcome != "completed" || res.Source != "record" || res.Text != "Pre-reload server answer" || res.MessageID != "m2" || res.Reloaded {
+		t.Fatalf("got %+v, want completed/record without reload", res)
+	}
+	if progressed != "Pre-reload server answer" {
+		t.Fatalf("progressed = %q, want Pre-reload server answer", progressed)
+	}
+	if conv.BeforeCount() != 3 {
+		t.Fatalf("BeforeCount = %d, want 3 (s.Assistants)", conv.BeforeCount())
+	}
+}
+
+func TestWaitFrozenWakeCap(t *testing.T) {
+	fastCadence(t)
+	frozenErr := errors.New("eval failed: " + FrozenMarker)
+	stopErr := errors.New("sentinel to bound pre-fix loop")
+	tab := &fakeTab{
+		sampleErrs: []error{frozenErr, frozenErr, frozenErr, stopErr},
+	}
+	conv := &Conversation{Tab: tab, Site: testSite("RECORD", true, 45)}
+	_, err := conv.Wait(context.Background(), WaitOptions{LimitS: 30})
+	var te *TurnError
+	if !errors.As(err, &te) {
+		t.Fatalf("Wait on persistently frozen tab: got err=%v, want *TurnError after 2 wakes", err)
+	}
+	if !strings.Contains(te.Error(), "frozen after two reloads") {
+		t.Fatalf("unexpected TurnError message: %q", te.Error())
+	}
+	if tab.reloadCount != 2 {
+		t.Fatalf("reloadCount = %d, want 2", tab.reloadCount)
+	}
+}
+
+func TestWaitFrozenWakeRecoversAndNonFrozenErrors(t *testing.T) {
+	fastCadence(t)
+	frozenErr := errors.New("eval: " + FrozenMarker)
+	tab := &fakeTab{
+		sampleErrs: []error{frozenErr},
+		samples:    []string{`{"composer":true,"stop":true,"assistants":2,"url":"https://chatgpt.com/c/abc12345","text":"Recovered"}`},
+		records:    []string{`{"ok":true,"status":"done","text":"Recovered exact","messageId":"m2"}`},
+	}
+	conv := &Conversation{Tab: tab, Site: testSite("RECORD", true, 45)}
+	res, err := conv.Wait(context.Background(), WaitOptions{LimitS: 5, Base: Record{OK: true, MessageID: "m1"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Outcome != "completed" || res.Text != "Recovered exact" || tab.reloadCount != 1 {
+		t.Fatalf("got res=%+v reloadCount=%d", res, tab.reloadCount)
+	}
+
+	// Non-frozen sample error returns immediately without reload.
+	otherErr := errors.New("connection reset")
+	tab2 := &fakeTab{sampleErrs: []error{otherErr}}
+	conv2 := &Conversation{Tab: tab2, Site: testSite("RECORD", true, 45)}
+	if _, err := conv2.Wait(context.Background(), WaitOptions{LimitS: 5}); !errors.Is(err, otherErr) {
+		t.Fatalf("got err=%v, want %v", err, otherErr)
+	}
+	if tab2.reloadCount != 0 {
+		t.Fatalf("expected 0 reloads on non-frozen error, got %d", tab2.reloadCount)
+	}
+}
+
+func TestWaitEmptyPageRecordCompletes(t *testing.T) {
+	fastCadence(t)
+	tab := &fakeTab{
+		samples: []string{`{"composer":true,"stop":false,"assistants":2,"url":"https://chatgpt.com/c/abc12345","text":""}`},
+		records: []string{`{"ok":true,"status":"done","text":"Record-only answer","messageId":"m2"}`},
+	}
+	var progressed string
+	conv := &Conversation{Tab: tab, Site: testSite("RECORD", true, 45), before: 1}
+	res, err := conv.Wait(context.Background(), WaitOptions{
+		LimitS:   5,
+		Progress: func(text string) { progressed = text },
+		Base:     Record{OK: true, MessageID: "m1"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Outcome != "completed" || res.Source != "record" || res.Text != "Record-only answer" || !res.Done {
+		t.Fatalf("got %+v", res)
+	}
+	if progressed != "Record-only answer" || conv.BeforeCount() != 2 {
+		t.Fatalf("progressed=%q before=%d", progressed, conv.BeforeCount())
+	}
+}
+
+func TestWaitReloadCompletedStalledAndErrors(t *testing.T) {
+	fastCadence(t)
+	site := testSite("RECORD", true, 45)
+	site.FreezeS = f64p(1)
+
+	// Reload reveals new assistant text -> completed with Reloaded=true.
+	tab1 := &fakeTab{
+		samples: []string{
+			`{"composer":true,"stop":false,"assistants":1,"still":5,"url":"https://chatgpt.com/c/abc12345","text":""}`,
+			`{"composer":true,"stop":false,"assistants":2,"still":0,"url":"https://chatgpt.com/c/abc12345","text":"After reload"}`,
+			`{"composer":true,"stop":false,"assistants":2,"still":0,"url":"https://chatgpt.com/c/abc12345","text":"After reload"}`,
+		},
+		records: []string{`{"ok":false}`},
+	}
+	var progressed string
+	conv1 := &Conversation{Tab: tab1, Site: site, before: 1}
+	res1, err := conv1.Wait(context.Background(), WaitOptions{
+		LimitS:   5,
+		Progress: func(text string) { progressed = text },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res1.Outcome != "completed" || !res1.Reloaded || res1.Text != "After reload" || conv1.BeforeCount() != 2 {
+		t.Fatalf("got %+v before=%d", res1, conv1.BeforeCount())
+	}
+	if progressed != "After reload" {
+		t.Fatalf("progressed = %q", progressed)
+	}
+
+	// Reload still empty -> stalled with Reloaded=true.
+	tab2 := &fakeTab{
+		samples: []string{
+			`{"composer":true,"stop":false,"assistants":1,"still":5,"url":"https://chatgpt.com/c/abc12345","text":""}`,
+			`{"composer":true,"stop":false,"assistants":1,"still":0,"url":"https://chatgpt.com/c/abc12345","text":""}`,
+		},
+		records: []string{`{"ok":false}`},
+	}
+	conv2 := &Conversation{Tab: tab2, Site: site, before: 1}
+	res2, err := conv2.Wait(context.Background(), WaitOptions{LimitS: 5})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res2.Outcome != "stalled" || !res2.Reloaded || res2.Text != "" {
+		t.Fatalf("got %+v, want stalled/reloaded", res2)
+	}
+
+	// Page.reload CDP error returns error.
+	cdpErr := errors.New("reload cdp boom")
+	tab3 := &fakeTab{
+		samples: []string{`{"composer":true,"stop":false,"assistants":1,"still":5,"url":"https://chatgpt.com/c/abc12345","text":""}`},
+		records: []string{`{"ok":false}`},
+		cdpErrs: []error{cdpErr},
+	}
+	conv3 := &Conversation{Tab: tab3, Site: site, before: 1}
+	if _, err := conv3.Wait(context.Background(), WaitOptions{LimitS: 5}); !errors.Is(err, cdpErr) {
+		t.Fatalf("got %v, want %v", err, cdpErr)
+	}
+}
+
+func TestWaitBridgeAsleepUnreadableCancelAndTimeout(t *testing.T) {
+	fastCadence(t)
+	site := testSite("RECORD", true, 45)
+
+	// bridge_asleep when pollers == 0.
+	zero := 0
+	BridgePollers = func() *int { return &zero }
+	conv1 := &Conversation{Tab: &fakeTab{}, Site: site}
+	res1, err := conv1.Wait(context.Background(), WaitOptions{LimitS: 5})
+	if err != nil || res1.Outcome != "bridge_asleep" {
+		t.Fatalf("got res=%+v err=%v, want bridge_asleep", res1, err)
+	}
+
+	// bridge_unreadable when pollers == nil and BridgeAsleepNote == SquatterNote.
+	BridgePollers = func() *int { return nil }
+	BridgeAsleepNote = func() string { return SquatterNote }
+	res2, err := conv1.Wait(context.Background(), WaitOptions{LimitS: 5})
+	if err != nil || res2.Outcome != "bridge_unreadable" || res2.Note != SquatterNote {
+		t.Fatalf("got res=%+v err=%v, want bridge_unreadable", res2, err)
+	}
+
+	// Cancel while bridge is asleep.
+	ctx, cancel := context.WithCancel(context.Background())
+	asleepAfter = 5 * time.Second
+	bridgeHealthEvery = 50 * time.Millisecond
+	go func() {
+		time.Sleep(10 * time.Millisecond)
+		cancel()
+	}()
+	res3, err := conv1.Wait(ctx, WaitOptions{LimitS: 5})
+	if err != nil || res3.Outcome != "cancelled" {
+		t.Fatalf("got res=%+v err=%v, want cancelled", res3, err)
+	}
+
+	// Restore healthy bridge for ShouldStop and timeout tests.
+	one := 1
+	BridgePollers = func() *int { return &one }
+	res4, err := conv1.Wait(context.Background(), WaitOptions{
+		LimitS:     5,
+		ShouldStop: func() bool { return true },
+	})
+	if err != nil || res4.Outcome != "cancelled" {
+		t.Fatalf("ShouldStop: got res=%+v err=%v, want cancelled", res4, err)
+	}
+
+	// Timeout with no running/changed -> unknown.
+	tabUnknown := &fakeTab{
+		samples: []string{`{"composer":true,"stop":false,"assistants":0,"still":0,"url":"https://chatgpt.com/c/u1","text":""}`},
+		records: []string{`{"ok":false}`},
+	}
+	convUnknown := &Conversation{Tab: tabUnknown, Site: site}
+	res5, err := convUnknown.Wait(context.Background(), WaitOptions{LimitS: 0.04})
+	if err != nil || res5.Outcome != "unknown" || res5.URL != "https://chatgpt.com/c/u1" {
+		t.Fatalf("timeout unknown: got res=%+v err=%v", res5, err)
+	}
+
+	// Timeout with sawRunning -> stalled.
+	tabStalled := &fakeTab{
+		samples: []string{`{"composer":true,"stop":true,"assistants":1,"still":0,"url":"https://chatgpt.com/c/s1","text":"partial"}`},
+		records: []string{`{"ok":false}`},
+	}
+	convStalled := &Conversation{Tab: tabStalled, Site: site}
+	res6, err := convStalled.Wait(context.Background(), WaitOptions{LimitS: 0.04})
+	if err != nil || res6.Outcome != "stalled" || res6.Text != "partial" {
+		t.Fatalf("timeout stalled: got res=%+v err=%v", res6, err)
 	}
 }

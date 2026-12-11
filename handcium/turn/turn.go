@@ -39,9 +39,16 @@ const (
 // RecordAfter and RecordEvery are vars (not consts) so tests can shrink
 // the cadence; production keeps the measured values above.
 var (
-	RecordAfter   = time.Duration(RecordAfterS * float64(time.Second))
-	RecordEvery   = time.Duration(RecordEveryS * float64(time.Second))
-	sendPollEvery = 250 * time.Millisecond
+	RecordAfter        = time.Duration(RecordAfterS * float64(time.Second))
+	RecordEvery        = time.Duration(RecordEveryS * float64(time.Second))
+	sendPollEvery      = 250 * time.Millisecond
+	composerPollEvery  = 500 * time.Millisecond
+	composerWakeExtend = 20 * time.Second
+	wakeSettleS        = 2.0
+	reloadWait         = time.Duration(ReloadWaitS * float64(time.Second))
+	reloadPollEvery    = time.Second
+	asleepAfter        = time.Duration(AsleepAfterS * float64(time.Second))
+	bridgeHealthEvery  = time.Duration(BridgeHealthS * float64(time.Second))
 )
 
 // FrozenMarker is Dia's refusal for page work on a parked tab. Every
@@ -418,7 +425,7 @@ func (c *Conversation) Settled(ctx context.Context) (Sample, error) {
 	if err == nil {
 		return s, nil
 	}
-	if !isFrozen(err) || !c.Wake(ctx, 2.0) {
+	if !isFrozen(err) || !c.Wake(ctx, wakeSettleS) {
 		return Sample{}, err
 	}
 	return c.Sample(ctx)
@@ -492,7 +499,7 @@ func (c *Conversation) RecordState(ctx context.Context) Record {
 func (c *Conversation) awaitComposer(ctx context.Context, limitS float64) error {
 	deadline := time.Now().Add(time.Duration(limitS * float64(time.Second)))
 	wakes := 2
-	tick := time.NewTicker(500 * time.Millisecond)
+	tick := time.NewTicker(composerPollEvery)
 	defer tick.Stop()
 	try := func() (bool, error) {
 		s, err := c.Sample(ctx)
@@ -522,7 +529,7 @@ func (c *Conversation) awaitComposer(ctx context.Context, limitS float64) error 
 				}
 				wakes--
 				c.Wake(ctx, 0)
-				if ext := time.Now().Add(20 * time.Second); ext.After(deadline) {
+				if ext := time.Now().Add(composerWakeExtend); ext.After(deadline) {
 					deadline = ext
 				}
 			}
@@ -736,6 +743,7 @@ func (c *Conversation) Wait(ctx context.Context, opts WaitOptions) (Result, erro
 	lastRecordAt := time.Time{}
 	lastSample := Sample{}
 	haveSample := false
+	wakes := 2
 
 	finish := func(r Result) (Result, error) {
 		r.Seconds = elapsed()
@@ -762,7 +770,7 @@ func (c *Conversation) Wait(ctx context.Context, opts WaitOptions) (Result, erro
 			if asleepSince == nil {
 				asleepSince = &now
 			}
-			if now.Sub(*asleepSince) >= time.Duration(AsleepAfterS*float64(time.Second)) {
+			if now.Sub(*asleepSince) >= asleepAfter {
 				// Only a readable pollers:0 is a nap; nil asks the note.
 				note := ""
 				if pollers == nil {
@@ -777,7 +785,7 @@ func (c *Conversation) Wait(ctx context.Context, opts WaitOptions) (Result, erro
 			case <-ctx.Done():
 				c.tidy(ctx)
 				return finish(Result{Outcome: "cancelled", Text: lastText})
-			case <-time.After(time.Duration(BridgeHealthS * float64(time.Second))):
+			case <-time.After(bridgeHealthEvery):
 			}
 			continue
 		}
@@ -785,8 +793,14 @@ func (c *Conversation) Wait(ctx context.Context, opts WaitOptions) (Result, erro
 
 		s, err := c.Sample(ctx)
 		if err != nil {
-			if isFrozen(err) && c.Wake(ctx, 2.0) {
-				continue
+			if isFrozen(err) {
+				if wakes <= 0 {
+					return Result{}, turnErr("the browser kept this tab frozen after two reloads; bring the tab to the front once, then send again")
+				}
+				wakes--
+				if c.Wake(ctx, wakeSettleS) {
+					continue
+				}
 			}
 			return Result{}, err
 		}
@@ -903,6 +917,7 @@ func (c *Conversation) Wait(ctx context.Context, opts WaitOptions) (Result, erro
 					progress(msg.Text)
 				}
 				c.tidy(ctx)
+				c.before = s.Assistants
 				Stuck.Clear(c.Session)
 				r := Result{Outcome: "completed", Text: msg.Text, URL: s.URL,
 					Source: "record", MessageID: msg.MessageID, Done: true}
@@ -916,9 +931,9 @@ func (c *Conversation) Wait(ctx context.Context, opts WaitOptions) (Result, erro
 			if _, err := c.Tab.CDP(ctx, "Page.reload", map[string]any{"ignoreCache": false}); err != nil {
 				return Result{}, err
 			}
-			deadline := time.Now().Add(time.Duration(ReloadWaitS * float64(time.Second)))
+			deadline := time.Now().Add(reloadWait)
 			for time.Now().Before(deadline) {
-				if err := waitCtx(ctx, time.Second); err != nil {
+				if err := waitCtx(ctx, reloadPollEvery); err != nil {
 					return Result{}, err
 				}
 				if s2, err := c.Sample(ctx); err == nil && s2.Composer {
