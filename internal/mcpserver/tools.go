@@ -27,17 +27,42 @@ func textResult(text string) *mcp.CallToolResult {
 	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: text}}}
 }
 
-// textTool adapts a locked string-producing handler.
-func (s *Server) textTool(fn func() (string, error)) func(context.Context, *mcp.CallToolRequest, struct{}) (*mcp.CallToolResult, any, error) {
-	return func(_ context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, any, error) {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		out, err := fn()
-		if err != nil {
-			return nil, nil, err
-		}
-		return textResult(out), nil, nil
-	}
+// addTextTool registers a locked string-producing tool handler.
+func addTextTool[In any](srv *mcp.Server, s *Server, name, description string, fn func(In) (string, error)) {
+	mcp.AddTool(srv, &mcp.Tool{Name: name, Description: description},
+		func(_ context.Context, _ *mcp.CallToolRequest, in In) (*mcp.CallToolResult, any, error) {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			out, err := fn(in)
+			if err != nil {
+				return nil, nil, err
+			}
+			return textResult(out), nil, nil
+		})
+}
+
+// addDataTool registers a locked structured-data tool handler.
+func addDataTool[In, Out any](srv *mcp.Server, s *Server, name, description string, fn func(In) (Out, error)) {
+	mcp.AddTool(srv, &mcp.Tool{Name: name, Description: description},
+		func(_ context.Context, _ *mcp.CallToolRequest, in In) (*mcp.CallToolResult, any, error) {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			out, err := fn(in)
+			if err != nil {
+				return nil, nil, err
+			}
+			return nil, out, nil
+		})
+}
+
+// addResultTool registers a locked handler that builds its own CallToolResult.
+func addResultTool[In any](srv *mcp.Server, s *Server, name, description string, fn func(In) (*mcp.CallToolResult, any, error)) {
+	mcp.AddTool(srv, &mcp.Tool{Name: name, Description: description},
+		func(_ context.Context, _ *mcp.CallToolRequest, in In) (*mcp.CallToolResult, any, error) {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			return fn(in)
+		})
 }
 
 func (s *Server) snapshotSuffix(pageID int64, include bool) (string, error) {
@@ -49,201 +74,118 @@ func (s *Server) snapshotSuffix(pageID int64, include bool) (string, error) {
 
 func (s *Server) register(srv *mcp.Server) {
 	// --- pages ---
-	mcp.AddTool(srv, &mcp.Tool{Name: "list_pages", Description: "List the open pages in Dia.\n\nEach line is `pageId: title (url)`. Pass the pageId to the other tools."},
-		s.textTool(func() (string, error) { return s.pagesText() }))
+	addTextTool(srv, s, "list_pages", "List the open pages in Dia.\n\nEach line is `pageId: title (url)`. Pass the pageId to the other tools.",
+		func(_ struct{}) (string, error) { return s.pagesText() })
 
-	mcp.AddTool(srv, &mcp.Tool{Name: "new_page", Description: "Open a URL in a new tab and switch to it."},
-		func(_ context.Context, _ *mcp.CallToolRequest, in newPageIn) (*mcp.CallToolResult, any, error) {
-			s.mu.Lock()
-			defer s.mu.Unlock()
-			out, err := s.newPage(in)
-			if err != nil {
-				return nil, nil, err
-			}
-			return textResult(out), nil, nil
-		})
+	addTextTool(srv, s, "new_page", "Open a URL in a new tab and switch to it.", s.newPage)
 
-	mcp.AddTool(srv, &mcp.Tool{Name: "close_page", Description: "Close a page."},
-		func(_ context.Context, _ *mcp.CallToolRequest, in pageIDIn) (*mcp.CallToolResult, any, error) {
-			s.mu.Lock()
-			defer s.mu.Unlock()
-			out, err := s.closePage(in.PageID)
-			if err != nil {
-				return nil, nil, err
-			}
-			return textResult(out), nil, nil
-		})
+	addTextTool(srv, s, "close_page", "Close a page.",
+		func(in pageIDIn) (string, error) { return s.closePage(in.PageID) })
 
-	mcp.AddTool(srv, &mcp.Tool{Name: "select_page", Description: "Make a page the current one for later calls."},
-		func(_ context.Context, _ *mcp.CallToolRequest, in selectPageIn) (*mcp.CallToolResult, any, error) {
-			s.mu.Lock()
-			defer s.mu.Unlock()
+	addTextTool(srv, s, "select_page", "Make a page the current one for later calls.",
+		func(in selectPageIn) (string, error) {
 			if _, err := s.usePage(&in.PageID); err != nil {
-				return nil, nil, err
+				return "", err
 			}
-			return textResult(fmt.Sprintf("selected page %d", in.PageID)), nil, nil
+			return fmt.Sprintf("selected page %d", in.PageID), nil
 		})
 
-	mcp.AddTool(srv, &mcp.Tool{Name: "navigate_page", Description: "Navigate, go back, go forward, or reload a page."},
-		func(_ context.Context, _ *mcp.CallToolRequest, in navigateIn) (*mcp.CallToolResult, any, error) {
-			s.mu.Lock()
-			defer s.mu.Unlock()
-			out, err := s.navigate(in)
-			if err != nil {
-				return nil, nil, err
-			}
-			return textResult(out), nil, nil
-		})
+	addTextTool(srv, s, "navigate_page", "Navigate, go back, go forward, or reload a page.", s.navigate)
 
-	mcp.AddTool(srv, &mcp.Tool{Name: "take_snapshot", Description: "Capture the page as a list of elements with uids.\n\nUse the returned uids with click, fill, hover, upload_file and get_css_styles."},
-		func(_ context.Context, _ *mcp.CallToolRequest, in snapshotIn) (*mcp.CallToolResult, any, error) {
-			s.mu.Lock()
-			defer s.mu.Unlock()
+	addTextTool(srv, s, "take_snapshot", "Capture the page as a list of elements with uids.\n\nUse the returned uids with click, fill, hover, upload_file and get_css_styles.",
+		func(in snapshotIn) (string, error) {
 			pid, err := s.usePage(in.PageID)
 			if err != nil {
-				return nil, nil, err
+				return "", err
 			}
 			text, err := s.snapshotText(pid)
 			if err != nil {
-				return nil, nil, err
+				return "", err
 			}
 			if ptrStr(in.FilePath) != "" {
 				if err := os.WriteFile(*in.FilePath, []byte(text), 0o644); err != nil {
-					return nil, nil, err
+					return "", err
 				}
-				return textResult(fmt.Sprintf("snapshot saved to %s (%d chars)", *in.FilePath, len(text))), nil, nil
+				return fmt.Sprintf("snapshot saved to %s (%d chars)", *in.FilePath, len(text)), nil
 			}
-			return textResult(text), nil, nil
+			return text, nil
 		})
 
-	mcp.AddTool(srv, &mcp.Tool{Name: "click", Description: "Click an element."},
-		func(_ context.Context, _ *mcp.CallToolRequest, in clickIn) (*mcp.CallToolResult, any, error) {
-			s.mu.Lock()
-			defer s.mu.Unlock()
-			out, err := s.click(in)
-			if err != nil {
-				return nil, nil, err
-			}
-			return textResult(out), nil, nil
+	addTextTool(srv, s, "click", "Click an element.", s.click)
+
+	addTextTool(srv, s, "fill", "Type into an input, textarea, or contenteditable element.",
+		func(in fillIn) (string, error) {
+			return s.fill(in.PageID, in.UID, in.Value, in.IncludeSnapshot)
 		})
 
-	mcp.AddTool(srv, &mcp.Tool{Name: "fill", Description: "Type into an input, textarea, or contenteditable element."},
-		func(_ context.Context, _ *mcp.CallToolRequest, in fillIn) (*mcp.CallToolResult, any, error) {
-			s.mu.Lock()
-			defer s.mu.Unlock()
-			out, err := s.fill(in.PageID, in.UID, in.Value, in.IncludeSnapshot)
-			if err != nil {
-				return nil, nil, err
-			}
-			return textResult(out), nil, nil
-		})
+	addTextTool(srv, s, "fill_form", "Fill several fields in one call.", s.fillForm)
 
-	mcp.AddTool(srv, &mcp.Tool{Name: "fill_form", Description: "Fill several fields in one call."},
-		func(_ context.Context, _ *mcp.CallToolRequest, in fillFormIn) (*mcp.CallToolResult, any, error) {
-			s.mu.Lock()
-			defer s.mu.Unlock()
-			out, err := s.fillForm(in)
-			if err != nil {
-				return nil, nil, err
-			}
-			return textResult(out), nil, nil
-		})
-
-	mcp.AddTool(srv, &mcp.Tool{Name: "hover", Description: "Move the mouse over an element."},
-		func(_ context.Context, _ *mcp.CallToolRequest, in hoverIn) (*mcp.CallToolResult, any, error) {
-			s.mu.Lock()
-			defer s.mu.Unlock()
+	addTextTool(srv, s, "hover", "Move the mouse over an element.",
+		func(in hoverIn) (string, error) {
 			pid, err := s.usePage(in.PageID)
 			if err != nil {
-				return nil, nil, err
+				return "", err
 			}
 			backend, err := s.uidNode(in.UID)
 			if err != nil {
-				return nil, nil, err
+				return "", err
 			}
 			b, err := s.elemBox(backend)
 			if err != nil {
-				return nil, nil, err
+				return "", err
 			}
 			if err := s.mouse("mouseMoved", b.X, b.Y, "", 0); err != nil {
-				return nil, nil, err
+				return "", err
 			}
 			suf, err := s.snapshotSuffix(pid, in.IncludeSnapshot)
 			if err != nil {
-				return nil, nil, err
+				return "", err
 			}
-			return textResult(fmt.Sprintf("hovered uid=%s%s", in.UID, nl2(suf))), nil, nil
+			return fmt.Sprintf("hovered uid=%s%s", in.UID, nl2(suf)), nil
 		})
 
-	mcp.AddTool(srv, &mcp.Tool{Name: "drag", Description: "Drag one element onto another."},
-		func(_ context.Context, _ *mcp.CallToolRequest, in dragIn) (*mcp.CallToolResult, any, error) {
-			s.mu.Lock()
-			defer s.mu.Unlock()
-			out, err := s.drag(in)
-			if err != nil {
-				return nil, nil, err
-			}
-			return textResult(out), nil, nil
-		})
+	addTextTool(srv, s, "drag", "Drag one element onto another.", s.drag)
 
-	mcp.AddTool(srv, &mcp.Tool{Name: "press_key", Description: "Press a key or a combination like Control+A."},
-		func(_ context.Context, _ *mcp.CallToolRequest, in pressKeyIn) (*mcp.CallToolResult, any, error) {
-			s.mu.Lock()
-			defer s.mu.Unlock()
+	addTextTool(srv, s, "press_key", "Press a key or a combination like Control+A.",
+		func(in pressKeyIn) (string, error) {
 			pid, err := s.usePage(in.PageID)
 			if err != nil {
-				return nil, nil, err
+				return "", err
 			}
 			if err := s.pressKey(in.Key); err != nil {
-				return nil, nil, err
+				return "", err
 			}
 			suf, err := s.snapshotSuffix(pid, in.IncludeSnapshot)
 			if err != nil {
-				return nil, nil, err
+				return "", err
 			}
-			return textResult(fmt.Sprintf("pressed %s%s", in.Key, nl2(suf))), nil, nil
+			return fmt.Sprintf("pressed %s%s", in.Key, nl2(suf)), nil
 		})
 
-	mcp.AddTool(srv, &mcp.Tool{Name: "type_text", Description: "Type text into the focused element."},
-		func(_ context.Context, _ *mcp.CallToolRequest, in typeTextIn) (*mcp.CallToolResult, any, error) {
-			s.mu.Lock()
-			defer s.mu.Unlock()
+	addTextTool(srv, s, "type_text", "Type text into the focused element.",
+		func(in typeTextIn) (string, error) {
 			pid, err := s.usePage(in.PageID)
 			if err != nil {
-				return nil, nil, err
+				return "", err
 			}
 			if _, err := s.cdp("Input.insertText", map[string]any{"text": in.Text}, 0); err != nil {
-				return nil, nil, err
+				return "", err
 			}
 			if ptrStr(in.SubmitKey) != "" {
 				if err := s.pressKey(*in.SubmitKey); err != nil {
-					return nil, nil, err
+					return "", err
 				}
 			}
 			suf, err := s.snapshotSuffix(pid, in.IncludeSnapshot)
 			if err != nil {
-				return nil, nil, err
+				return "", err
 			}
-			return textResult(fmt.Sprintf("typed %d characters%s", len(in.Text), nl2(suf))), nil, nil
+			return fmt.Sprintf("typed %d characters%s", len(in.Text), nl2(suf)), nil
 		})
 
-	mcp.AddTool(srv, &mcp.Tool{Name: "evaluate_script", Description: "Run a JavaScript function in the page and return its value."},
-		func(_ context.Context, _ *mcp.CallToolRequest, in evaluateIn) (*mcp.CallToolResult, any, error) {
-			s.mu.Lock()
-			defer s.mu.Unlock()
-			out, err := s.evaluate(in)
-			if err != nil {
-				return nil, nil, err
-			}
-			return textResult(out), nil, nil
-		})
+	addTextTool(srv, s, "evaluate_script", "Run a JavaScript function in the page and return its value.", s.evaluate)
 
-	mcp.AddTool(srv, &mcp.Tool{Name: "take_screenshot", Description: "Take a screenshot of a page or of one element."},
-		func(_ context.Context, _ *mcp.CallToolRequest, in screenshotIn) (*mcp.CallToolResult, any, error) {
-			s.mu.Lock()
-			defer s.mu.Unlock()
-			return s.screenshot(in)
-		})
+	addResultTool(srv, s, "take_screenshot", "Take a screenshot of a page or of one element.", s.screenshot)
 
 	s.registerRest(srv)
 }
@@ -626,26 +568,10 @@ func (s *Server) evaluate(in evaluateIn) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		objectID, err := s.resolveObject(backend)
+		value, err = s.callOnElement(backend, fmt.Sprintf("function(){ return (%s)(this); }", in.Function), nil)
 		if err != nil {
 			return "", err
 		}
-		res, err := s.cdp("Runtime.callFunctionOn", map[string]any{
-			"objectId":            objectID,
-			"functionDeclaration": fmt.Sprintf("function(){ return (%s)(this); }", in.Function),
-			"returnByValue":       true,
-			"awaitPromise":        true,
-		}, 0)
-		if err != nil {
-			return "", err
-		}
-		if detail, has := res["exceptionDetails"]; has && detail != nil {
-			dm, _ := detail.(map[string]any)
-			exc, _ := dm["exception"].(map[string]any)
-			return "", errors.New(strAny(exc["description"]))
-		}
-		result, _ := res["result"].(map[string]any)
-		value = result["value"]
 	} else {
 		plain := make([]any, len(args))
 		for i, a := range args {
