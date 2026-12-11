@@ -337,6 +337,9 @@ func (s *Server) call(cmd map[string]any, timeout float64) (any, error) {
 }
 
 func (s *Server) cdp(method string, params map[string]any, timeout float64) (map[string]any, error) {
+	if err := cdpMethodRefusal(method); err != nil {
+		return nil, err
+	}
 	if params == nil {
 		params = map[string]any{}
 	}

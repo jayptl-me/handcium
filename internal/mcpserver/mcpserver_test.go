@@ -5,7 +5,10 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -132,5 +135,203 @@ func TestToolsListAndListPages(t *testing.T) {
 	}
 	if s.uids["1_1"] != 22 || s.uids["1_2"] != 5 {
 		t.Fatalf("uid registry = %v, want ref backend ids 22 and 5", s.uids)
+	}
+}
+
+func recordingBridge(t *testing.T) (*httptest.Server, func() []map[string]any) {
+	t.Helper()
+	var mu sync.Mutex
+	var cmds []map[string]any
+	mux := http.NewServeMux()
+	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"pollers": 1})
+	})
+	mux.HandleFunc("/request", func(w http.ResponseWriter, r *http.Request) {
+		var payload struct {
+			Cmd map[string]any `json:"cmd"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+		mu.Lock()
+		cmds = append(cmds, payload.Cmd)
+		mu.Unlock()
+		switch payload.Cmd["type"] {
+		case "list_tabs":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok": true,
+				"result": []any{
+					map[string]any{"tabId": 101, "title": "Example", "url": "https://example.com"},
+				},
+			})
+		case "snapshot":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok": true,
+				"result": map[string]any{
+					"count": 1,
+					"elements": []any{
+						map[string]any{"ref": "e42", "role": "button", "name": "Upload"},
+					},
+				},
+			})
+		case "cdp":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok":     true,
+				"result": map[string]any{"result": map[string]any{"reloaded": true}},
+			})
+		case "upload_file":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok":     true,
+				"result": map[string]any{"uploaded": true},
+			})
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": map[string]any{}})
+		}
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	return srv, func() []map[string]any {
+		mu.Lock()
+		defer mu.Unlock()
+		out := make([]map[string]any, len(cmds))
+		copy(out, cmds)
+		return out
+	}
+}
+
+func connectTestServer(t *testing.T, bridgeURL string) (*Server, *mcp.ClientSession) {
+	t.Helper()
+	s := New()
+	s.bridgeURL = bridgeURL
+	s.spawnBridge = func() {}
+
+	srv := mcp.NewServer(&mcp.Implementation{Name: serverName, Version: serverVersion},
+		&mcp.ServerOptions{Instructions: instructions})
+	s.register(srv)
+
+	ctx := context.Background()
+	t1, t2 := mcp.NewInMemoryTransports()
+	if _, err := srv.Connect(ctx, t1, nil); err != nil {
+		t.Fatal(err)
+	}
+	client := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "0"}, nil)
+	cs, err := client.Connect(ctx, t2, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cs.Close() })
+	return s, cs
+}
+
+func TestDiaCDPAllowlist(t *testing.T) {
+	bridge, recorded := recordingBridge(t)
+	_, cs := connectTestServer(t, bridge.URL)
+	ctx := context.Background()
+
+	blocked := []string{
+		"Storage.getCookies",
+		"Network.clearBrowserCookies",
+		"Network.getAllCookies",
+		"DOM.setFileInputFiles",
+		"Browser.getVersion",
+		"Target.createTarget",
+		"Fetch.enable",
+		"",
+	}
+	for _, method := range blocked {
+		res, err := cs.CallTool(ctx, &mcp.CallToolParams{
+			Name:      "dia_cdp",
+			Arguments: map[string]any{"method": method},
+		})
+		if err != nil {
+			t.Fatalf("dia_cdp(%q) transport error: %v", method, err)
+		}
+		if !res.IsError {
+			t.Fatalf("dia_cdp(%q) succeeded, want refusal error", method)
+		}
+		tc, ok := res.Content[0].(*mcp.TextContent)
+		if !ok {
+			t.Fatalf("dia_cdp(%q) content = %T, want TextContent", method, res.Content[0])
+		}
+		if !strings.Contains(tc.Text, "not allowed") || !strings.Contains(tc.Text, method) {
+			t.Fatalf("dia_cdp(%q) error = %q, want refusal naming method", method, tc.Text)
+		}
+	}
+	if got := recorded(); len(got) != 0 {
+		t.Fatalf("blocked dia_cdp calls reached bridge: %+v", got)
+	}
+
+	// Allowlisted method succeeds and forwards to the bridge.
+	res, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "dia_cdp",
+		Arguments: map[string]any{"method": "Page.reload", "params": map[string]any{"ignoreCache": true}},
+	})
+	if err != nil {
+		t.Fatalf("dia_cdp(Page.reload) transport error: %v", err)
+	}
+	if res.IsError {
+		t.Fatalf("dia_cdp(Page.reload) returned error: %+v", res.Content)
+	}
+	var sawReload bool
+	for _, cmd := range recorded() {
+		if cmd["type"] == "cdp" && cmd["method"] == "Page.reload" {
+			sawReload = true
+		}
+	}
+	if !sawReload {
+		t.Fatalf("expected bridge to receive cdp Page.reload, got %+v", recorded())
+	}
+}
+
+func TestUploadFileUsesDedicatedCommand(t *testing.T) {
+	bridge, recorded := recordingBridge(t)
+	_, cs := connectTestServer(t, bridge.URL)
+	ctx := context.Background()
+
+	// Take a snapshot to populate uid 1_1 -> backendNodeId 42.
+	snap, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "take_snapshot",
+		Arguments: map[string]any{"pageId": 1},
+	})
+	if err != nil || snap.IsError {
+		t.Fatalf("take_snapshot failed: err=%v res=%+v", err, snap)
+	}
+
+	tmp := filepath.Join(t.TempDir(), "sample.txt")
+	if err := os.WriteFile(tmp, []byte("hello"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name: "upload_file",
+		Arguments: map[string]any{
+			"pageId":   1,
+			"uid":      "1_1",
+			"filePath": tmp,
+		},
+	})
+	if err != nil {
+		t.Fatalf("upload_file transport error: %v", err)
+	}
+	if res.IsError {
+		t.Fatalf("upload_file returned error: %+v", res.Content)
+	}
+
+	var sawUpload bool
+	for _, cmd := range recorded() {
+		if cmd["type"] == "cdp" && cmd["method"] == "DOM.setFileInputFiles" {
+			t.Fatalf("upload_file must not use raw cdp DOM.setFileInputFiles: %+v", cmd)
+		}
+		if cmd["type"] == "upload_file" {
+			sawUpload = true
+			if bid, _ := cmd["backendNodeId"].(float64); int64(bid) != 42 {
+				t.Fatalf("upload_file backendNodeId = %v, want 42", cmd["backendNodeId"])
+			}
+			files, _ := cmd["files"].([]any)
+			if len(files) != 1 || files[0] != tmp {
+				t.Fatalf("upload_file files = %v, want [%s]", cmd["files"], tmp)
+			}
+		}
+	}
+	if !sawUpload {
+		t.Fatalf("expected dedicated upload_file bridge command, got %+v", recorded())
 	}
 }

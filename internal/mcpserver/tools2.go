@@ -153,8 +153,10 @@ func (s *Server) registerRest(srv *mcp.Server) {
 			if err != nil {
 				return nil, nil, err
 			}
-			if _, err := s.cdp("DOM.setFileInputFiles", map[string]any{
-				"files": []string{in.FilePath}, "backendNodeId": backend,
+			if _, err := s.call(map[string]any{
+				"type":          "upload_file",
+				"files":         []string{in.FilePath},
+				"backendNodeId": backend,
 			}, 0); err != nil {
 				return nil, nil, err
 			}
@@ -282,8 +284,11 @@ func (s *Server) registerRest(srv *mcp.Server) {
 			return nil, released, nil
 		})
 
-	mcp.AddTool(srv, &mcp.Tool{Name: "dia_cdp", Description: "Send a raw CDP command to the selected page.\n\nNot part of chrome-devtools-mcp. Escape hatch for anything the tools above do not cover."},
+	mcp.AddTool(srv, &mcp.Tool{Name: "dia_cdp", Description: "Send an allowlisted tab-scoped CDP command to the selected page.\n\nNot part of chrome-devtools-mcp. Escape hatch for allowlisted tab-scoped methods the tools above do not cover."},
 		func(_ context.Context, _ *mcp.CallToolRequest, in cdpIn) (*mcp.CallToolResult, any, error) {
+			if err := cdpMethodRefusal(in.Method); err != nil {
+				return nil, nil, err
+			}
 			s.mu.Lock()
 			defer s.mu.Unlock()
 			if _, err := s.usePage(nil); err != nil {
@@ -299,6 +304,39 @@ func (s *Server) registerRest(srv *mcp.Server) {
 			}
 			return nil, res, nil
 		})
+}
+
+// allowedCDPMethods mirrors ALLOWED_CDP_METHODS in extension/cdp-guard.js.
+// Never add Storage.*, Browser.*, Target.*, Fetch.*, Network.getAllCookies,
+// Network.clearBrowserCookies, or DOM.setFileInputFiles here.
+var allowedCDPMethods = map[string]bool{
+	"CSS.enable":                         true,
+	"CSS.getMatchedStylesForNode":        true,
+	"DOM.getBoxModel":                    true,
+	"DOM.getDocument":                    true,
+	"DOM.pushNodesByBackendIdsToFrontend": true,
+	"DOM.resolveNode":                    true,
+	"Emulation.setCPUThrottlingRate":     true,
+	"Emulation.setDeviceMetricsOverride": true,
+	"Emulation.setEmulatedMedia":         true,
+	"Emulation.setGeolocationOverride":   true,
+	"Emulation.setUserAgentOverride":     true,
+	"Input.dispatchKeyEvent":             true,
+	"Input.dispatchMouseEvent":           true,
+	"Input.insertText":                   true,
+	"Network.emulateNetworkConditions":   true,
+	"Network.setExtraHTTPHeaders":        true,
+	"Page.bringToFront":                  true,
+	"Page.captureScreenshot":             true,
+	"Page.reload":                        true,
+	"Runtime.callFunctionOn":             true,
+}
+
+func cdpMethodRefusal(method string) error {
+	if allowedCDPMethods[method] {
+		return nil
+	}
+	return fmt.Errorf("CDP method %q is not allowed; only allowlisted tab-scoped methods may be called via dia_cdp", method)
 }
 
 type netListIn struct {
