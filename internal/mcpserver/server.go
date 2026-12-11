@@ -557,13 +557,16 @@ func (s *Server) callOnElement(backendNodeID int64, function string, args []any)
 		if desc == "" {
 			desc = strAny(dm["text"])
 		}
+		if desc == "" {
+			desc = "script evaluation failed"
+		}
 		return nil, errors.New(desc)
 	}
 	result, _ := res["result"].(map[string]any)
 	return result["value"], nil
 }
 
-type box struct{ X, Y, Width, Height float64 }
+type box struct{ X, Y, Left, Top, Width, Height float64 }
 
 func (s *Server) elemBox(backendNodeID int64) (box, error) {
 	if err := s.ensureDOM(); err != nil {
@@ -587,11 +590,15 @@ func (s *Server) elemBox(backendNodeID int64) (box, error) {
 	}
 	xs := []float64{quad[0], quad[2], quad[4], quad[6]}
 	ys := []float64{quad[1], quad[3], quad[5], quad[7]}
+	minX, maxX := minF(xs), maxF(xs)
+	minY, maxY := minF(ys), maxF(ys)
 	return box{
-		X:      (minF(xs) + maxF(xs)) / 2,
-		Y:      (minF(ys) + maxF(ys)) / 2,
-		Width:  maxF(xs) - minF(xs),
-		Height: maxF(ys) - minF(ys),
+		X:      (minX + maxX) / 2,
+		Y:      (minY + maxY) / 2,
+		Left:   minX,
+		Top:    minY,
+		Width:  maxX - minX,
+		Height: maxY - minY,
 	}, nil
 }
 
