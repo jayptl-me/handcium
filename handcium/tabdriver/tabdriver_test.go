@@ -284,3 +284,71 @@ func TestCountShapes(t *testing.T) {
 		}
 	}
 }
+
+func TestTabdriverRefusesRedirectsAndNeverLeaksToken(t *testing.T) {
+	targetHit := false
+	var leakedToken string
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetHit = true
+		leakedToken = r.Header.Get("x-bridge-token")
+		fmt.Fprint(w, `{"ok":true,"pollers":1}`)
+	}))
+	defer target.Close()
+
+	redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+"/steal", http.StatusFound)
+	}))
+	defer redirector.Close()
+
+	tokFile := filepath.Join(t.TempDir(), ".bridge-token")
+	if err := os.WriteFile(tokFile, []byte("secret-tabdriver-token\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	oldTokenPath := TokenPath
+	TokenPath = tokFile
+	defer func() { TokenPath = oldTokenPath }()
+
+	t.Setenv("DIA_BRIDGE", redirector.URL)
+
+	// POST /request via sendFunc must refuse 302 and never hit target.
+	if _, err := sendFunc([]byte(`{"cmd":{"type":"status"}}`), 2*time.Second); err == nil {
+		t.Fatal("sendFunc must fail on HTTP 302 redirect")
+	}
+	if targetHit {
+		t.Fatalf("sendFunc followed redirect to target (leaked token: %q)", leakedToken)
+	}
+
+	// GET /health via fetchHealth must also refuse 302 and never hit target.
+	if got := fetchHealth(); got != NoAnswer {
+		t.Fatalf("fetchHealth on 302 = %v, want NoAnswer", got)
+	}
+	if targetHit {
+		t.Fatalf("fetchHealth followed redirect to target (leaked token: %q)", leakedToken)
+	}
+}
+
+func TestHealthSendsTokenHeader(t *testing.T) {
+	var gotToken string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotToken = r.Header.Get("x-bridge-token")
+		fmt.Fprint(w, `{"ok":true,"pollers":1}`)
+	}))
+	defer server.Close()
+
+	tokFile := filepath.Join(t.TempDir(), ".bridge-token")
+	if err := os.WriteFile(tokFile, []byte("health-secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	oldTokenPath := TokenPath
+	TokenPath = tokFile
+	defer func() { TokenPath = oldTokenPath }()
+	t.Setenv("DIA_BRIDGE", server.URL)
+
+	h := fetchHealth()
+	if HealthState(h) != "awake" {
+		t.Fatalf("HealthState = %q, want awake", HealthState(h))
+	}
+	if gotToken != "health-secret" {
+		t.Fatalf("x-bridge-token = %q, want health-secret", gotToken)
+	}
+}

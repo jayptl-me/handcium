@@ -114,9 +114,14 @@ func Token() (string, error) {
 	return strings.TrimSpace(string(b)), nil
 }
 
-// No proxies, ever: a request to 127.0.0.1 carrying the token must not go to
-// a proxy named by the environment.
-var httpClient = &http.Client{Transport: &http.Transport{Proxy: nil}}
+// No proxies and no redirects, ever: a request to 127.0.0.1 carrying the token
+// must not go to a proxy or follow an HTTP redirect.
+var httpClient = &http.Client{
+	Transport: &http.Transport{Proxy: nil},
+	CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		return fmt.Errorf("bridge client refused HTTP redirect")
+	},
+}
 
 // sendFunc is the one POST to /request, with the token. Tests swap it.
 var sendFunc = func(body []byte, timeout time.Duration) (map[string]any, error) {

@@ -239,3 +239,33 @@ func TestClientIgnoresProxyAndCarriesToken(t *testing.T) {
 		t.Fatal("client transport must have Proxy nil")
 	}
 }
+
+func TestClientRefusesRedirects(t *testing.T) {
+	targetHit := false
+	var leakedToken string
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetHit = true
+		leakedToken = r.Header.Get(TokenHeader)
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}))
+	defer target.Close()
+
+	redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+"/steal", http.StatusFound)
+	}))
+	defer redirector.Close()
+
+	req, err := NewRequestWithToken(http.MethodPost, redirector.URL+"/request",
+		strings.NewReader(`{"cmd":{"type":"status"}}`), "secret-token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := Client().Do(req)
+	if err == nil {
+		resp.Body.Close()
+		t.Fatal("expected error when server returns HTTP 302 redirect")
+	}
+	if targetHit {
+		t.Fatalf("redirect target was contacted (leaked token: %q)", leakedToken)
+	}
+}

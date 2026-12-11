@@ -7,6 +7,7 @@
 package bridgecommand
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -87,10 +88,19 @@ func URLRefusal(rawURL string) string {
 // BridgeURLRefusal mirrors the Python name bridge_url_refusal.
 func BridgeURLRefusal(rawURL string) string { return URLRefusal(rawURL) }
 
-// Client returns an HTTP client with no proxy at all, so http_proxy and
-// friends can never be handed a request carrying the bridge token.
+// RefuseRedirect refuses all HTTP redirects so the bridge token is never
+// forwarded to a redirect target.
+func RefuseRedirect(req *http.Request, via []*http.Request) error {
+	return errors.New("bridge client refused HTTP redirect")
+}
+
+// Client returns an HTTP client with no proxy and no redirects, so http_proxy
+// and HTTP 3xx responses can never be handed a request carrying the bridge token.
 func Client() *http.Client {
-	return &http.Client{Transport: &http.Transport{Proxy: nil}}
+	return &http.Client{
+		Transport:     &http.Transport{Proxy: nil},
+		CheckRedirect: RefuseRedirect,
+	}
 }
 
 // BridgeOpener mirrors the Python name bridge_opener.

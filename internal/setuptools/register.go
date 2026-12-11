@@ -675,7 +675,8 @@ func fetchHealth(c Config) (map[string]any, error) {
 	if err != nil || u.Scheme != "http" || !bridgecommand.LoopbackHosts[strings.ToLower(u.Hostname())] {
 		return nil, fmt.Errorf("the bridge url %q is refused: loopback http only", c.BridgeURL)
 	}
-	client := &http.Client{Transport: &http.Transport{Proxy: nil}, Timeout: 4 * time.Second}
+	client := bridgecommand.Client()
+	client.Timeout = 4 * time.Second
 	req, err := http.NewRequest(http.MethodGet, strings.TrimRight(c.BridgeURL, "/")+"/health", nil)
 	if err != nil {
 		return nil, err

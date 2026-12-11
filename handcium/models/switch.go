@@ -151,7 +151,13 @@ func BridgeReady(timeout time.Duration) bool {
 	if timeout <= 0 {
 		timeout = 500 * time.Millisecond
 	}
-	client := &http.Client{Transport: &http.Transport{Proxy: nil}, Timeout: timeout}
+	client := &http.Client{
+		Transport: &http.Transport{Proxy: nil},
+		Timeout:   timeout,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return fmt.Errorf("bridge client refused HTTP redirect")
+		},
+	}
 	req, err := http.NewRequest(http.MethodGet, BridgeHealth, nil)
 	if err != nil {
 		return false

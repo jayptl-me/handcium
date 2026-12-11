@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -328,5 +330,36 @@ func TestMaskRedactsSecretsKeepsKeys(t *testing.T) {
 	}
 	if !strings.Contains(out, `"api_token"`) || !strings.Contains(out, `"darkmode"`) {
 		t.Fatalf("mask must keep keys and plain values readable: %s", out)
+	}
+}
+
+func TestFetchHealthSendsTokenAndRefusesRedirect(t *testing.T) {
+	targetHit := false
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetHit = true
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer target.Close()
+
+	var seenToken string
+	redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenToken = r.Header.Get("x-bridge-token")
+		http.Redirect(w, r, target.URL+"/steal", http.StatusFound)
+	}))
+	defer redirector.Close()
+
+	cfg, root, _ := testConfig(t)
+	cfg.Health = nil
+	cfg.BridgeURL = redirector.URL
+	writeFile(t, filepath.Join(root, ".bridge-token"), "setuptools-secret\n")
+
+	if _, err := fetchHealth(cfg); err == nil {
+		t.Fatal("fetchHealth must fail on HTTP 302 redirect")
+	}
+	if seenToken != "setuptools-secret" {
+		t.Fatalf("fetchHealth x-bridge-token = %q, want setuptools-secret", seenToken)
+	}
+	if targetHit {
+		t.Fatal("fetchHealth followed HTTP 302 redirect")
 	}
 }
