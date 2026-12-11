@@ -2,6 +2,7 @@ package setuptools
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -656,20 +657,15 @@ func fetchHealth(c Config) (map[string]any, error) {
 	if !bridgecommand.IsLoopbackHTTP(c.BridgeURL) {
 		return nil, fmt.Errorf("the bridge url %q is refused: loopback http only", c.BridgeURL)
 	}
-	client := bridgecommand.ClientWithTimeout(4 * time.Second)
-	resp, err := client.Get(strings.TrimRight(c.BridgeURL, "/") + "/health")
-	if err != nil {
-		return nil, err
+	res := bridgecommand.ProbeHealth(
+		context.Background(),
+		bridgecommand.ClientWithTimeout(4*time.Second),
+		strings.TrimRight(c.BridgeURL, "/")+"/health",
+	)
+	if res.Status != bridgecommand.HealthOK {
+		return nil, res.Err
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != 200 {
-		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
-	}
-	var m map[string]any
-	if err := json.NewDecoder(resp.Body).Decode(&m); err != nil {
-		return nil, err
-	}
-	return m, nil
+	return res.Data, nil
 }
 
 func numField(m map[string]any, key string) (float64, bool) {

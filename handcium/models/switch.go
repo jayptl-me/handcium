@@ -1,10 +1,9 @@
 package models
 
 import (
-	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"os"
 	"strings"
 	"time"
@@ -151,24 +150,12 @@ func BridgeReady(timeout time.Duration) bool {
 	if timeout <= 0 {
 		timeout = 500 * time.Millisecond
 	}
-	client := bridgecommand.ClientWithTimeout(timeout)
-	resp, err := client.Get(BridgeHealth)
-	if err != nil {
+	res := bridgecommand.ProbeHealth(context.Background(), bridgecommand.ClientWithTimeout(timeout), BridgeHealth)
+	if res.Status != bridgecommand.HealthOK {
 		return false
 	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return false
-	}
-	dec := json.NewDecoder(bytes.NewReader(body))
-	dec.UseNumber()
-	var state map[string]any
-	if err := dec.Decode(&state); err != nil {
-		return false
-	}
-	ok, _ := state["ok"].(bool)
-	count, has := tabdriver.Count(state["pollers"])
+	ok, _ := res.Data["ok"].(bool)
+	count, has := tabdriver.Count(res.Data["pollers"])
 	return ok && has && count > 0
 }
 

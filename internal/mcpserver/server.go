@@ -117,12 +117,8 @@ func (s *Server) bridgeAlive() bool {
 	if bridgecommand.URLRefusal(s.bridgeURL) != "" {
 		return false
 	}
-	resp, err := bridgecommand.Client().Get(s.bridgeURL + "/health")
-	if err != nil {
-		return false
-	}
-	defer resp.Body.Close()
-	return resp.StatusCode == http.StatusOK
+	res := bridgecommand.ProbeHealth(context.Background(), bridgecommand.Client(), s.bridgeURL+"/health")
+	return res.Status == bridgecommand.HealthOK
 }
 
 func (s *Server) ensureBridge() {
@@ -222,14 +218,11 @@ func (s *Server) health() map[string]any {
 	if bridgecommand.URLRefusal(s.bridgeURL) != "" {
 		return nil
 	}
-	resp, err := bridgecommand.Client().Get(s.bridgeURL + "/health")
-	if err != nil {
+	res := bridgecommand.ProbeHealth(context.Background(), bridgecommand.Client(), s.bridgeURL+"/health")
+	if res.Status != bridgecommand.HealthOK {
 		return nil
 	}
-	defer resp.Body.Close()
-	out := map[string]any{}
-	_ = json.NewDecoder(resp.Body).Decode(&out)
-	return out
+	return res.Data
 }
 
 func (s *Server) pollerAge() *float64 {

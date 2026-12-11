@@ -227,32 +227,15 @@ func fetchHealth() any {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/health", nil)
-	if err != nil {
+	res := bridgecommand.ProbeHealth(ctx, httpClient, base+"/health")
+	switch res.Status {
+	case bridgecommand.HealthOK:
+		return res.Data
+	case bridgecommand.HealthUnreadable:
+		return Unreadable
+	default:
 		return NoAnswer
 	}
-	resp, err := httpClient.Do(req)
-	if err != nil {
-		return NoAnswer
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return Unreadable
-	}
-	body, err := io.ReadAll(resp.Body)
-	if err != nil || len(bytes.TrimSpace(body)) == 0 {
-		return Unreadable
-	}
-	dec := json.NewDecoder(bytes.NewReader(body))
-	dec.UseNumber()
-	var parsed any
-	if err := dec.Decode(&parsed); err != nil {
-		return Unreadable
-	}
-	if _, isMap := parsed.(map[string]any); !isMap {
-		return Unreadable
-	}
-	return parsed
 }
 
 // Health is the bridge's own view of the worker, as a parsed dict or marker.
