@@ -1,16 +1,10 @@
 package models
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
-	"io"
-	"net/http"
-	"os"
 	"strings"
 	"time"
-
-	"github.com/jayptl-me/handcium/handcium/tabdriver"
 )
 
 // Read scripts: one expression per read of what the page's own picker shows.
@@ -133,51 +127,6 @@ var Menus = map[string]string{
 type Tab interface {
 	JS(expression string) (any, error)
 	CDP(method string, params map[string]any) (any, error)
-}
-
-// BridgeHealth is the bridge health URL (DIA_BRIDGE_HEALTH wins).
-var BridgeHealth = bridgeHealthURL()
-
-func bridgeHealthURL() string {
-	if v := os.Getenv("DIA_BRIDGE_HEALTH"); v != "" {
-		return v
-	}
-	return "http://127.0.0.1:9777/health"
-}
-
-// BridgeReady asks whether an extension is actually polling the bridge. A
-// dead bridge must not hang a picker.
-func BridgeReady(timeout time.Duration) bool {
-	if timeout <= 0 {
-		timeout = 500 * time.Millisecond
-	}
-	client := &http.Client{Transport: &http.Transport{Proxy: nil}, Timeout: timeout}
-	resp, err := client.Get(BridgeHealth)
-	if err != nil {
-		return false
-	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return false
-	}
-	dec := json.NewDecoder(bytes.NewReader(body))
-	dec.UseNumber()
-	var state map[string]any
-	if err := dec.Decode(&state); err != nil {
-		return false
-	}
-	ok, _ := state["ok"].(bool)
-	count, has := tabdriver.Count(state["pollers"])
-	return ok && has && count > 0
-}
-
-// Attach returns a tab handle for a known tab id, or nil. Never opens a tab.
-func Attach(tabID int) Tab {
-	if tabID == 0 || !BridgeReady(500*time.Millisecond) {
-		return nil
-	}
-	return &tabdriver.Tab{ID: tabID}
 }
 
 func jsString(tab Tab, script string) (string, error) {
