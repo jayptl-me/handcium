@@ -310,14 +310,11 @@ func relatedRowFor(ctx context.Context) *relatedRow {
 func saveRelated(session, cwd string, folders []string) {
 	t := relatedTable()
 	t[session] = relatedRow{CWD: cwd, Folders: folders, At: float64(time.Now().UnixMicro()) / 1e6}
-	tmp := fmt.Sprintf("%s.%d.tmp", relatedPath(), os.Getpid())
 	data, err := json.MarshalIndent(t, "", " ")
 	if err != nil {
 		return
 	}
-	if os.WriteFile(tmp, data, 0o644) == nil {
-		_ = os.Rename(tmp, relatedPath())
-	}
+	_ = sysutil.WriteFileAtomic(relatedPath(), data, 0o644)
 }
 
 // RelatedFolders is the extra roots this thread may read.

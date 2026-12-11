@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/jayptl-me/handcium/internal/bridgecommand"
+	"github.com/jayptl-me/handcium/internal/sysutil"
 )
 
 // Config controls every setuptool. Zero fields take local defaults:
@@ -514,16 +515,7 @@ func WriteWithBackup(c Config, path, newText string) (string, error) {
 		return "", err
 	}
 	_ = os.Chtimes(bak, info.ModTime(), info.ModTime())
-	tmp := filepath.Join(filepath.Dir(path), "."+filepath.Base(path)+fmt.Sprintf(".tmp-%d", os.Getpid()))
-	if err := os.WriteFile(tmp, []byte(newText), info.Mode().Perm()); err != nil {
-		return "", err
-	}
-	if err := os.Chmod(tmp, info.Mode().Perm()); err != nil {
-		_ = os.Remove(tmp)
-		return "", err
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
+	if err := sysutil.WriteFileAtomic(path, []byte(newText), info.Mode().Perm()); err != nil {
 		return "", err
 	}
 	return bak, nil

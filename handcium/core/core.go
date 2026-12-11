@@ -8,10 +8,11 @@
 package core
 
 import (
-	"os"
 	"path/filepath"
 	"runtime"
 	"time"
+
+	"github.com/jayptl-me/handcium/internal/sysutil"
 )
 
 // Dir is this package's directory: where pacing.jsonl, recoveries/ and
@@ -42,11 +43,7 @@ func init() {
 }
 
 func writeJSONAtomic(path string, data []byte) {
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
-		return
-	}
-	_ = os.Rename(tmp, path)
+	_ = sysutil.WriteFileAtomic(path, data, 0o644)
 }
 
 func runeLen(s string) int { return len([]rune(s)) }
