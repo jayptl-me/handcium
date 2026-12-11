@@ -392,8 +392,7 @@ var outwardActions = map[string]bool{
 var outwardAmbiguous = map[string]bool{
 	"text": true, "email": true, "call": true, "message": true,
 	"save": true, "post": true, "comment": true, "share": true,
-	"heart": true, "pin": true, "order": true, "buy": true, "pay": true,
-	"purchase": true, "checkout": true,
+	"heart": true, "pin": true,
 }
 
 var readLeads = map[string]bool{
@@ -409,7 +408,9 @@ var outwardControlNames = map[string]bool{
 	"follow": true, "unfollow": true, "post": true, "tweet": true,
 	"comment": true, "message": true, "dm": true, "bookmark": true,
 	"save": true, "report": true, "block": true, "mute": true,
-	"subscribe": true,
+	"subscribe": true, "delete": true, "remove": true, "destroy": true,
+	"purchase": true, "buy": true, "pay": true, "checkout": true,
+	"order": true,
 }
 
 // GuardOptions carries guard's inputs. AllowOutward is the only way past,

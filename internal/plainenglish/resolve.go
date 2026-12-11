@@ -75,22 +75,27 @@ type Resolution struct {
 }
 
 // Resolve runs cache -> scorer -> model -> nothing and says which rung
-// answered. A cache hit counts only while its ref is still live.
+// answered. A cache hit counts only while its ref is still live with the same
+// name and role.
 func Resolve(intent string, elements []Element, site string, opts ResolveOptions) (Resolution, error) {
-	liveRefs := map[string]bool{}
+	liveByRef := map[string]Element{}
 	for _, e := range elements {
 		if e.Ref != "" {
-			liveRefs[e.Ref] = true
+			liveByRef[e.Ref] = e
 		}
 	}
 
-	if !opts.NoCache {
+	if !opts.NoCache && len(liveByRef) > 0 {
 		hit := opts.cache().Recall(site, intent)
-		if hit != nil && hit.Ref != "" && (len(liveRefs) == 0 || liveRefs[hit.Ref]) {
-			return Resolution{
-				OK: true, Via: "cache", Ref: hit.Ref, Role: hit.Role,
-				Name: hit.Name, Candidates: []Candidate{}, Intent: intent,
-			}, nil
+		if hit != nil && hit.Ref != "" {
+			if live, ok := liveByRef[hit.Ref]; ok &&
+				live.Name == hit.Name &&
+				strings.EqualFold(strings.TrimSpace(live.Role), strings.TrimSpace(hit.Role)) {
+				return Resolution{
+					OK: true, Via: "cache", Ref: live.Ref, Role: live.Role,
+					Name: live.Name, Candidates: []Candidate{}, Intent: intent,
+				}, nil
+			}
 		}
 	}
 
