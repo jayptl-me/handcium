@@ -902,3 +902,569 @@ func TestWaitBridgeAsleepUnreadableCancelAndTimeout(t *testing.T) {
 		t.Fatalf("timeout stalled: got res=%+v err=%v", res6, err)
 	}
 }
+
+// ---- Commit 4: Offline lifecycle tests & ReceiptDir -------------------------
+
+type fakeDriver struct {
+	mu           sync.Mutex
+	ensureWinID  int
+	ensureErr    error
+	claimTabs    []Tab
+	claimErrs    []error
+	claimWinIDs  []int
+	activated    []int
+	attachTab    Tab
+	attachErr    error
+	closedTabs   []int
+	tidyCalls    int
+	tidyErr      error
+}
+
+func (d *fakeDriver) EnsureWindow(_ context.Context) (int, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.ensureErr != nil {
+		return 0, d.ensureErr
+	}
+	return d.ensureWinID, nil
+}
+
+func (d *fakeDriver) Claim(_ context.Context, _ string, _ bool, windowID int) (Tab, int, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.claimWinIDs = append(d.claimWinIDs, windowID)
+	if err := popErr(&d.claimErrs); err != nil {
+		return nil, 0, err
+	}
+	if len(d.claimTabs) > 0 {
+		t := d.claimTabs[0]
+		d.claimTabs = d.claimTabs[1:]
+		return t, windowID, nil
+	}
+	return nil, windowID, nil
+}
+
+func (d *fakeDriver) ActivateTab(_ context.Context, tabID int) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.activated = append(d.activated, tabID)
+	return nil
+}
+
+func (d *fakeDriver) Attach(_ context.Context, _ int) (Tab, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.attachErr != nil {
+		return nil, d.attachErr
+	}
+	return d.attachTab, nil
+}
+
+func (d *fakeDriver) CloseTab(_ context.Context, tabID int) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.closedTabs = append(d.closedTabs, tabID)
+	return nil
+}
+
+func (d *fakeDriver) TidyWindows(_ context.Context) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.tidyCalls++
+	return d.tidyErr
+}
+
+type fakePacer struct {
+	mu          sync.Mutex
+	blockedMsg  string
+	recorded    []string
+	limitResult bool
+}
+
+func (p *fakePacer) Blocked(string) string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.blockedMsg
+}
+
+func (p *fakePacer) Record(kind, siteID string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.recorded = append(p.recorded, kind+":"+siteID)
+}
+
+func (p *fakePacer) NoteLimit(string, string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.limitResult
+}
+
+type fakeStuck struct {
+	mu      sync.Mutex
+	notes   []string
+	gaveUp  []string
+	cleared []string
+}
+
+func (s *fakeStuck) Note(session, what string, ok bool, detail string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.notes = append(s.notes, session+":"+what+":"+detail)
+}
+
+func (s *fakeStuck) GiveUp(session, why string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.gaveUp = append(s.gaveUp, session+":"+why)
+}
+
+func (s *fakeStuck) Clear(session string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.cleared = append(s.cleared, session)
+}
+
+func withFakeSeams(t *testing.T, p PacerIface, s StuckIface) {
+	t.Helper()
+	oldP, oldS := Pacer, Stuck
+	if p != nil {
+		Pacer = p
+	}
+	if s != nil {
+		Stuck = s
+	}
+	t.Cleanup(func() {
+		Pacer, Stuck = oldP, oldS
+	})
+}
+
+func TestOpenLifecycle(t *testing.T) {
+	fastCadence(t)
+	site := testSite("RECORD", true, 45)
+
+	// Nil driver returns TurnError.
+	if _, err := Open(context.Background(), nil, site, "s1", false); err == nil {
+		t.Fatal("expected error for nil driver")
+	}
+
+	// EnsureWindow succeeds, Claim succeeds, !active calls ActivateTab, Boot populates URL/ChatID/before.
+	tab := &fakeTab{
+		id:      11,
+		samples: []string{`{"composer":true,"url":"https://chatgpt.com/c/aaaabbbb","assistants":2}`},
+	}
+	drv := &fakeDriver{ensureWinID: 99, claimTabs: []Tab{tab}}
+	conv, err := Open(context.Background(), drv, site, "s1", false)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if conv.TabID() != 11 || conv.URL() != "https://chatgpt.com/c/aaaabbbb" || conv.BeforeCount() != 2 || conv.ChatID != "aaaabbbb" {
+		t.Fatalf("conv state: tab=%d url=%q before=%d chat=%q", conv.TabID(), conv.URL(), conv.BeforeCount(), conv.ChatID)
+	}
+	if len(drv.activated) != 1 || drv.activated[0] != 11 {
+		t.Fatalf("expected ActivateTab(11), got %v", drv.activated)
+	}
+
+	// EnsureWindow fails -> falls back to plain Claim(..., 0).
+	tab2 := &fakeTab{id: 12, samples: []string{`{"composer":true,"url":"https://chatgpt.com/","assistants":0}`}}
+	drv2 := &fakeDriver{ensureErr: errors.New("no window"), claimTabs: []Tab{tab2}}
+	conv2, err := Open(context.Background(), drv2, site, "s2", true)
+	if err != nil || conv2.TabID() != 12 {
+		t.Fatalf("Open fallback: conv=%v err=%v", conv2, err)
+	}
+	if len(drv2.claimWinIDs) != 1 || drv2.claimWinIDs[0] != 0 {
+		t.Fatalf("claimWinIDs = %v, want [0]", drv2.claimWinIDs)
+	}
+
+	// Plain Claim fails -> returns error.
+	claimErr := errors.New("claim failed")
+	drv3 := &fakeDriver{ensureErr: errors.New("no window"), claimErrs: []error{claimErr}}
+	if _, err := Open(context.Background(), drv3, site, "s3", false); !errors.Is(err, claimErr) {
+		t.Fatalf("Open claim err = %v, want %v", err, claimErr)
+	}
+
+	// Boot failure propagates.
+	tab4 := &fakeTab{sampleErrs: []error{ErrTabClosed}}
+	drv4 := &fakeDriver{ensureWinID: 1, claimTabs: []Tab{tab4}}
+	if _, err := Open(context.Background(), drv4, site, "s4", false); !errors.Is(err, ErrTabClosed) {
+		t.Fatalf("Open boot err = %v, want ErrTabClosed", err)
+	}
+}
+
+func TestAttachAndCloseLifecycle(t *testing.T) {
+	fastCadence(t)
+	site := testSite("RECORD", true, 45)
+
+	// Nil driver returns TurnError.
+	if _, err := Attach(context.Background(), nil, 5, 1, site, "s1"); err == nil {
+		t.Fatal("expected error for nil driver")
+	}
+
+	// Driver.Attach error propagates.
+	drvErr := &fakeDriver{attachErr: ErrTabClosed}
+	if _, err := Attach(context.Background(), drvErr, 5, 1, site, "s1"); !errors.Is(err, ErrTabClosed) {
+		t.Fatalf("Attach err = %v, want ErrTabClosed", err)
+	}
+
+	// Attach succeeds, Boot runs, Close closes tab and tidies windows.
+	tab := &fakeTab{
+		id:      21,
+		samples: []string{`{"composer":true,"url":"https://chatgpt.com/c/ccccdddd","assistants":4}`},
+	}
+	drv := &fakeDriver{attachTab: tab}
+	conv, err := Attach(context.Background(), drv, 21, 1, site, "s1")
+	if err != nil {
+		t.Fatalf("Attach: %v", err)
+	}
+	if conv.TabID() != 21 || conv.BeforeCount() != 4 || conv.ChatID != "ccccdddd" {
+		t.Fatalf("Attach state: tab=%d before=%d chat=%q", conv.TabID(), conv.BeforeCount(), conv.ChatID)
+	}
+	conv.Close(context.Background())
+	if !tab.closed || drv.tidyCalls != 1 {
+		t.Fatalf("Close: tab.closed=%v tidyCalls=%d", tab.closed, drv.tidyCalls)
+	}
+
+	// Attach boot error propagates.
+	tabBad := &fakeTab{sampleErrs: []error{ErrBridgeUnavailable}}
+	drvBad := &fakeDriver{attachTab: tabBad}
+	if _, err := Attach(context.Background(), drvBad, 22, 1, site, "s1"); !errors.Is(err, ErrBridgeUnavailable) {
+		t.Fatalf("Attach boot err = %v, want ErrBridgeUnavailable", err)
+	}
+}
+
+func TestWakeSettledAndChatTitle(t *testing.T) {
+	fastCadence(t)
+	site := testSite("RECORD", true, 45)
+	stuck := &fakeStuck{}
+	withFakeSeams(t, nil, stuck)
+
+	// Wake success with settleS > 0.
+	tab := &fakeTab{}
+	conv := &Conversation{Tab: tab, Site: site, Session: "sess1"}
+	if !conv.Wake(context.Background(), 0.005) || !tab.reloaded {
+		t.Fatal("Wake should succeed and reload tab")
+	}
+
+	// Wake reload error returns false and records Stuck.Note.
+	tabErr := &fakeTab{reloadErrs: []error{errors.New("reload refused")}}
+	convErr := &Conversation{Tab: tabErr, Site: site, Session: "sess1"}
+	if convErr.Wake(context.Background(), 0) {
+		t.Fatal("Wake must return false on reload error")
+	}
+	if len(stuck.notes) < 2 {
+		t.Fatalf("expected Stuck.Note calls, got %v", stuck.notes)
+	}
+
+	// Settled wakes once on frozen error then samples.
+	frozenErr := errors.New("eval: " + FrozenMarker)
+	tabSettled := &fakeTab{
+		sampleErrs: []error{frozenErr},
+		samples:    []string{`{"composer":true,"title":"My Chat Title","url":"https://chatgpt.com/c/12345678"}`},
+	}
+	convSettled := &Conversation{Tab: tabSettled, Site: site}
+	s, err := convSettled.Settled(context.Background())
+	if err != nil || s.Title != "My Chat Title" || tabSettled.reloadCount != 1 {
+		t.Fatalf("Settled frozen recovery: s=%+v err=%v reloads=%d", s, err, tabSettled.reloadCount)
+	}
+
+	// Settled non-frozen error does not wake.
+	plainErr := errors.New("boom")
+	tabNoWake := &fakeTab{sampleErrs: []error{plainErr}}
+	convNoWake := &Conversation{Tab: tabNoWake, Site: site}
+	if _, err := convNoWake.Settled(context.Background()); !errors.Is(err, plainErr) || tabNoWake.reloadCount != 0 {
+		t.Fatalf("Settled non-frozen: err=%v reloads=%d", err, tabNoWake.reloadCount)
+	}
+
+	// ChatTitle truncates long titles and falls back to Sample / empty on error.
+	longTitle := strings.Repeat("a", 1200)
+	tabTitle := &fakeTab{samples: []string{`{"title":"` + longTitle + `"}`}}
+	convTitle := &Conversation{Tab: tabTitle, Site: site}
+	if got := convTitle.ChatTitle(context.Background()); len([]rune(got)) != 1024 {
+		t.Fatalf("ChatTitle rune len = %d, want 1024", len([]rune(got)))
+	}
+
+	// ChatTitle fallback to Sample when Settled fails with non-frozen error.
+	tabTitleFB := &fakeTab{
+		sampleErrs: []error{errors.New("transient")},
+		samples:    []string{`{"title":"Fallback Title"}`},
+	}
+	convTitleFB := &Conversation{Tab: tabTitleFB, Site: site}
+	if got := convTitleFB.ChatTitle(context.Background()); got != "Fallback Title" {
+		t.Fatalf("ChatTitle fallback = %q, want Fallback Title", got)
+	}
+
+	// ChatTitle returns "" when both Settled and fallback Sample fail.
+	tabTitleFail := &fakeTab{sampleErrs: []error{errors.New("e1"), errors.New("e2")}}
+	convTitleFail := &Conversation{Tab: tabTitleFail, Site: site}
+	if got := convTitleFail.ChatTitle(context.Background()); got != "" {
+		t.Fatalf("ChatTitle double-fail = %q, want empty", got)
+	}
+}
+
+func TestAwaitComposerPaths(t *testing.T) {
+	fastCadence(t)
+	site := testSite("RECORD", true, 45)
+
+	// Polls until composer appears, then runs Clear script.
+	tab := &fakeTab{
+		samples: []string{
+			`{"composer":false}`,
+			`{"composer":true}`,
+		},
+	}
+	conv := &Conversation{Tab: tab, Site: site}
+	if err := conv.awaitComposer(context.Background(), 1); err != nil {
+		t.Fatalf("awaitComposer poll: %v", err)
+	}
+	if tab.clearCount != 1 {
+		t.Fatalf("clearCount = %d, want 1", tab.clearCount)
+	}
+
+	// Frozen tab wakes twice then returns TurnError on 3rd frozen error.
+	frozenErr := errors.New("eval: " + FrozenMarker)
+	tabFrozen := &fakeTab{sampleErrs: []error{frozenErr, frozenErr, frozenErr}}
+	convFrozen := &Conversation{Tab: tabFrozen, Site: site}
+	var te *TurnError
+	if err := convFrozen.awaitComposer(context.Background(), 1); !errors.As(err, &te) {
+		t.Fatalf("awaitComposer frozen cap: got %v, want *TurnError", err)
+	}
+	if tabFrozen.reloadCount != 2 {
+		t.Fatalf("reloadCount = %d, want 2", tabFrozen.reloadCount)
+	}
+
+	// Timeout returns TurnError.
+	tabTimeout := &fakeTab{samples: []string{`{"composer":false}`}}
+	convTimeout := &Conversation{Tab: tabTimeout, Site: site}
+	if err := convTimeout.awaitComposer(context.Background(), 0.02); !errors.As(err, &te) {
+		t.Fatalf("awaitComposer timeout: got %v, want *TurnError", err)
+	}
+
+	// Context cancellation returns ctx.Err().
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := convTimeout.awaitComposer(ctx, 5); !errors.Is(err, context.Canceled) {
+		t.Fatalf("awaitComposer cancel: got %v, want context.Canceled", err)
+	}
+}
+
+func TestAskLifecycleAndReceipts(t *testing.T) {
+	fastCadence(t)
+	t.Setenv("HANDCIUM_RECEIPTS_DIR", t.TempDir())
+	site := testSite("RECORD", true, 45)
+
+	// Pacer blocked refuses before any tab work.
+	pacer := &fakePacer{blockedMsg: "cooling down"}
+	withFakeSeams(t, pacer, &fakeStuck{})
+	conv := &Conversation{Tab: &fakeTab{}, Site: site, Session: "ask1"}
+	var te *TurnError
+	if _, err := conv.Ask(context.Background(), "hello", 0, nil, nil); !errors.As(err, &te) || te.Error() != "cooling down" {
+		t.Fatalf("Ask blocked: got %v", err)
+	}
+
+	// Successful Ask writes receipt, sends, waits, clears receipt, and notes limit.
+	pacer.blockedMsg = ""
+	pacer.limitResult = true
+	tab := &fakeTab{
+		id:      33,
+		types:   []string{`{"ok":true,"draft":"hello ask"}`},
+		sends:   []string{`{"ok":true}`},
+		samples: []string{
+			`{"composer":true,"stop":false,"assistants":1,"url":"https://chatgpt.com/c/abc12345","text":"old"}`, // Settled before send
+			`{"composer":true,"stop":true,"assistants":1,"url":"https://chatgpt.com/c/abc12345","text":"old"}`,  // confirmSent
+			`{"composer":true,"stop":true,"assistants":1,"url":"https://chatgpt.com/c/abc12345","text":"old"}`,  // Settled after send
+			`{"composer":true,"stop":true,"assistants":2,"url":"https://chatgpt.com/c/abc12345","text":"new"}`,  // Wait
+		},
+		records: []string{
+			`{"ok":true,"status":"done","text":"old","messageId":"m1"}`,
+			`{"ok":true,"status":"done","text":"new exact","messageId":"m2"}`,
+		},
+	}
+	conv = &Conversation{Tab: tab, Site: site, Session: "ask2", before: 1, ChatID: "abc12345"}
+	res, err := conv.Ask(context.Background(), "hello ask", 5, nil, nil)
+	if err != nil {
+		t.Fatalf("Ask: %v", err)
+	}
+	if res.Outcome != "completed" || res.Text != "new exact" || !res.Limit {
+		t.Fatalf("Ask result: %+v", res)
+	}
+	if ReceiptRead(site.ID, "ask2") != nil {
+		t.Fatal("completed Ask must clear receipt")
+	}
+	if len(pacer.recorded) != 1 || pacer.recorded[0] != "turn:testsite" {
+		t.Fatalf("pacer.recorded = %v", pacer.recorded)
+	}
+
+	// Ask error paths: Settled error and Send error.
+	settledErr := errors.New("settled failed")
+	convErr := &Conversation{Tab: &fakeTab{sampleErrs: []error{settledErr}}, Site: site, Session: "ask3"}
+	if _, err := convErr.Ask(context.Background(), "hi", 5, nil, nil); !errors.Is(err, settledErr) {
+		t.Fatalf("Ask settled err = %v, want %v", err, settledErr)
+	}
+
+	sendErr := errors.New("type failed")
+	convSendErr := &Conversation{
+		Tab:  &fakeTab{samples: []string{`{"composer":true,"url":"https://chatgpt.com/"}`}, typeErrs: []error{sendErr}},
+		Site: site, Session: "ask4",
+	}
+	if _, err := convSendErr.Ask(context.Background(), "hi", 5, nil, nil); !errors.Is(err, sendErr) {
+		t.Fatalf("Ask send err = %v, want %v", err, sendErr)
+	}
+}
+
+func TestRecoveredLifecycle(t *testing.T) {
+	fastCadence(t)
+	t.Setenv("HANDCIUM_RECEIPTS_DIR", t.TempDir())
+	site := testSite("RECORD", true, 45)
+	tabID := 44
+	baseMid := "m1"
+
+	// No receipt -> nil.
+	conv := &Conversation{Tab: &fakeTab{id: tabID}, Site: site, Session: "rec1", url: "https://chatgpt.com/c/abc12345"}
+	if got, err := conv.Recovered(context.Background()); err != nil || got != nil {
+		t.Fatalf("no receipt: got=%+v err=%v", got, err)
+	}
+
+	// Mismatched tab and URL -> nil.
+	otherTab := 99
+	ReceiptWrite(Receipt{At: float64(time.Now().UnixMicro()) / 1e6, Site: site.ID, URL: "https://other", Tab: &otherTab, MessageID: &baseMid, Sent: "q"}, site.ID, "rec1")
+	if got, err := conv.Recovered(context.Background()); err != nil || got != nil {
+		t.Fatalf("mismatched tab/url: got=%+v err=%v", got, err)
+	}
+
+	// Matching tab, record not done -> nil.
+	ReceiptWrite(Receipt{At: float64(time.Now().UnixMicro()) / 1e6, Site: site.ID, URL: conv.url, Tab: &tabID, MessageID: &baseMid, Sent: "q"}, site.ID, "rec1")
+	conv.Tab = &fakeTab{id: tabID, records: []string{`{"ok":true,"status":"active","text":"working","messageId":"m2"}`}}
+	if got, err := conv.Recovered(context.Background()); err != nil || got != nil {
+		t.Fatalf("not done: got=%+v err=%v", got, err)
+	}
+
+	// Same MessageID as receipt -> nil.
+	conv.Tab = &fakeTab{id: tabID, records: []string{`{"ok":true,"status":"done","text":"old","messageId":"m1"}`}}
+	if got, err := conv.Recovered(context.Background()); err != nil || got != nil {
+		t.Fatalf("same messageId: got=%+v err=%v", got, err)
+	}
+
+	// Empty text -> nil.
+	conv.Tab = &fakeTab{id: tabID, records: []string{`{"ok":true,"status":"done","text":"   ","messageId":"m2"}`}}
+	if got, err := conv.Recovered(context.Background()); err != nil || got != nil {
+		t.Fatalf("empty text: got=%+v err=%v", got, err)
+	}
+
+	// Fresh completed record -> returns RecoveredTurn and clears receipt.
+	conv.Tab = &fakeTab{id: tabID, records: []string{`{"ok":true,"status":"done","text":"  Recovered answer  ","messageId":"m2"}`}}
+	got, err := conv.Recovered(context.Background())
+	if err != nil || got == nil || got.Text != "Recovered answer" || got.Sent != "q" {
+		t.Fatalf("recovered: got=%+v err=%v", got, err)
+	}
+	if ReceiptRead(site.ID, "rec1") != nil {
+		t.Fatal("Recovered must clear receipt")
+	}
+}
+
+func TestStopAllPaths(t *testing.T) {
+	site := testSite("RECORD", true, 45)
+
+	// ok: true
+	conv := &Conversation{Tab: &fakeTab{stops: []string{`{"ok":true}`}}, Site: site}
+	if !conv.Stop(context.Background()) {
+		t.Fatal("Stop ok:true must return true")
+	}
+	// ok: false
+	conv = &Conversation{Tab: &fakeTab{stops: []string{`{"ok":false}`}}, Site: site}
+	if conv.Stop(context.Background()) {
+		t.Fatal("Stop ok:false must return false")
+	}
+	// eval error
+	conv = &Conversation{Tab: &fakeTab{stopErrs: []error{errors.New("err")}}, Site: site}
+	if conv.Stop(context.Background()) {
+		t.Fatal("Stop eval error must return false")
+	}
+	// bad JSON
+	conv = &Conversation{Tab: &fakeTab{stops: []string{"bad-json"}}, Site: site}
+	if conv.Stop(context.Background()) {
+		t.Fatal("Stop bad JSON must return false")
+	}
+}
+
+func TestReceiptDirVariants(t *testing.T) {
+	// Explicit HANDCIUM_RECEIPTS_DIR wins.
+	t.Setenv("HANDCIUM_RECEIPTS_DIR", "/tmp/custom-receipts")
+	t.Setenv("HANDCIUM_STATE_PATH", "/tmp/ignored/state.json")
+	if got := ReceiptDir(); got != "/tmp/custom-receipts" {
+		t.Fatalf("ReceiptDir explicit = %q", got)
+	}
+
+	// HANDCIUM_STATE_PATH with directory -> <dir>/receipts.
+	t.Setenv("HANDCIUM_RECEIPTS_DIR", "")
+	t.Setenv("HANDCIUM_STATE_PATH", "/tmp/handcium-state/state.json")
+	if got := ReceiptDir(); got != filepath.Join("/tmp/handcium-state", "receipts") {
+		t.Fatalf("ReceiptDir from state dir = %q", got)
+	}
+
+	// Bare filename or empty -> "receipts".
+	t.Setenv("HANDCIUM_STATE_PATH", "state.json")
+	if got := ReceiptDir(); got != "receipts" {
+		t.Fatalf("ReceiptDir bare = %q, want receipts", got)
+	}
+	t.Setenv("HANDCIUM_STATE_PATH", "")
+	if got := ReceiptDir(); got != "receipts" {
+		t.Fatalf("ReceiptDir empty = %q, want receipts", got)
+	}
+}
+
+func TestHelpersAccessorsAndNoopSeams(t *testing.T) {
+	// noopPacer and noopStuck defaults.
+	var np noopPacer
+	if np.Blocked("chatgpt") != "" || np.NoteLimit("limit", "chatgpt") {
+		t.Fatal("noopPacer must be inert")
+	}
+	np.Record("turn", "chatgpt")
+	var ns noopStuck
+	ns.Note("s", "w", true, "d")
+	ns.GiveUp("s", "why")
+	ns.Clear("s")
+
+	// TabID with nil Tab.
+	if (&Conversation{}).TabID() != 0 {
+		t.Fatal("nil Tab must have TabID 0")
+	}
+
+	// siteOrDefault with nil and non-nil site.
+	custom := testSite("", false, 10)
+	if siteOrDefault(custom) != custom {
+		t.Fatal("siteOrDefault should return provided site")
+	}
+	if siteOrDefault(nil) == nil {
+		t.Fatal("siteOrDefault(nil) should return default site")
+	}
+
+	// tuned: Patience override, Site overrides, and default fallback.
+	s := &sites.Site{
+		SettleS: f64p(1), SampleS: f64p(2), SettleHardS: f64p(3),
+		SendConfirmS: f64p(4), FreezeS: f64p(5), BootS: f64p(6),
+	}
+	c := &Conversation{Site: s, Patience: map[string]float64{"settle_s": 99}}
+	if c.tuned("settle_s", 0) != 99 || c.tuned("sample_s", 0) != 2 || c.tuned("settle_hard_s", 0) != 3 ||
+		c.tuned("send_confirm_s", 0) != 4 || c.tuned("freeze_s", 0) != 5 || c.tuned("boot_s", 0) != 6 ||
+		c.tuned("unknown_knob", 42) != 42 {
+		t.Fatal("tuned returned unexpected value")
+	}
+
+	// waitCtx normal expiry and cancellation.
+	if err := waitCtx(context.Background(), time.Millisecond); err != nil {
+		t.Fatalf("waitCtx: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := waitCtx(ctx, time.Second); !errors.Is(err, context.Canceled) {
+		t.Fatalf("waitCtx cancel: %v", err)
+	}
+
+	// Landed default take (<=0) and Sample bad JSON.
+	if !Landed("hello world", "hello world", 0) {
+		t.Fatal("Landed with take=0 must default to 24")
+	}
+	badSampleConv := &Conversation{Tab: &fakeTab{samples: []string{"not-json"}}, Site: custom}
+	if _, err := badSampleConv.Sample(context.Background()); err == nil {
+		t.Fatal("bad sample JSON must error")
+	}
+}
