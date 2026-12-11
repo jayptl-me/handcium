@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -53,12 +54,12 @@ func (fakeTab) Eval(_ context.Context, script string) (string, error) {
 	}
 }
 
-func stubServer(t *testing.T) (*Server, *bytes.Buffer) {
+func stubServer(t *testing.T) (*Server, *syncBuffer) {
 	t.Helper()
 	dir := t.TempDir()
 	t.Setenv("HANDCIUM_STATE_PATH", filepath.Join(dir, "state.json"))
 	t.Setenv("HANDCIUM_RECEIPTS_DIR", filepath.Join(dir, "receipts"))
-	var buf bytes.Buffer
+	var buf syncBuffer
 	srv := NewServer(&buf)
 	srv.StatePath = filepath.Join(dir, "state.json")
 	srv.Catalog = func(site string) []Model {
@@ -645,4 +646,360 @@ func TestServeCancellationExitsLoopAndPropagatesBaseCtx(t *testing.T) {
 			t.Fatal("baseCtx().Done() was not closed after Serve ctx cancellation")
 		}
 	})
+}
+
+func TestPromptConcurrentWithSetConfigOption(t *testing.T) {
+	srv, buf := stubServer(t)
+	srv.HandleLine(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}}`)
+	srv.HandleLine(`{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp/proj"}}`)
+	sessID := findID(decodeLines(t, buf), 2).Result["sessionId"].(string)
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var startOnce sync.Once
+	srv.LoopRun = func(_ context.Context, _ loop.Conv, _ string, opts loop.Options) (loop.Result, error) {
+		startOnce.Do(func() { close(started) })
+		<-release
+		// Exercise permission check (reads sessionMode) and site/effort/model reads concurrently.
+		if opts.RequestPermission != nil {
+			_ = opts.RequestPermission("call_1", "write file", "write", map[string]any{}, "write_file")
+		}
+		return loop.Result{Outcome: "completed", Text: "concurrent ok", Steps: 1}, nil
+	}
+
+	promptLine, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0", "id": 10, "method": "session/prompt",
+		"params": map[string]any{
+			"sessionId": sessID,
+			"prompt":    []any{map[string]any{"type": "text", "text": "hello"}},
+		},
+	})
+	srv.HandleLine(string(promptLine))
+	<-started
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 15; i++ {
+			_ = srv.sessionMode(sessID)
+			_ = srv.effortValue(sessID, nil)
+			_ = srv.SessionSite(sessID, nil)
+			srv.mu.Lock()
+			sess := srv.sessions[sessID]
+			srv.mu.Unlock()
+			if sess != nil {
+				_ = srv.currentModel(sess, "chatgpt")
+				srv.notifyConfig(sessID, sess)
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		modesSeq := []string{"read", "build"}
+		effortsSeq := []string{"quick", "thorough", "standard"}
+		modelsSeq := []string{"gpt-x", "claude:sonnet-5-5", "auto"}
+		for i := 0; i < 15; i++ {
+			for _, req := range []map[string]any{
+				{"jsonrpc": "2.0", "id": 100 + i*3, "method": "session/set_config_option",
+					"params": map[string]any{"sessionId": sessID, "configId": "mode", "value": modesSeq[i%len(modesSeq)]}},
+				{"jsonrpc": "2.0", "id": 101 + i*3, "method": "session/set_config_option",
+					"params": map[string]any{"sessionId": sessID, "configId": "effort", "value": effortsSeq[i%len(effortsSeq)]}},
+				{"jsonrpc": "2.0", "id": 102 + i*3, "method": "session/set_config_option",
+					"params": map[string]any{"sessionId": sessID, "configId": "model", "value": modelsSeq[i%len(modelsSeq)]}},
+			} {
+				line, _ := json.Marshal(req)
+				srv.HandleLine(string(line))
+			}
+		}
+	}()
+
+	wg.Wait()
+	close(release)
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if m := findID(decodeLines(t, buf), 10); m != nil && m.Result != nil && m.Result["stopReason"] == "end_turn" {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("prompt did not finish cleanly; output:\n%s", buf.String())
+}
+
+type recordingTab struct {
+	fakeTab
+	mu      sync.Mutex
+	scripts []string
+}
+
+func (r *recordingTab) Eval(ctx context.Context, script string) (string, error) {
+	r.mu.Lock()
+	r.scripts = append(r.scripts, script)
+	r.mu.Unlock()
+	return r.fakeTab.Eval(ctx, script)
+}
+
+type fakeDriver struct {
+	attachTab turn.Tab
+	attachErr error
+	closedIDs []int
+	closeErr  error
+}
+
+func (d *fakeDriver) EnsureWindow(context.Context) (int, error)                      { return 1, nil }
+func (d *fakeDriver) Claim(context.Context, string, bool, int) (turn.Tab, int, error) { return fakeTab{}, 1, nil }
+func (d *fakeDriver) ActivateTab(context.Context, int) error                         { return nil }
+func (d *fakeDriver) Attach(context.Context, int) (turn.Tab, error) {
+	return d.attachTab, d.attachErr
+}
+func (d *fakeDriver) CloseTab(_ context.Context, tabID int) error {
+	d.closedIDs = append(d.closedIDs, tabID)
+	return d.closeErr
+}
+func (d *fakeDriver) TidyWindows(context.Context) error { return nil }
+
+func TestCancelSession(t *testing.T) {
+	srv, _ := stubServer(t)
+	tab := &recordingTab{}
+	canceled := false
+	srv.mu.Lock()
+	srv.cancels["sess_cancel"] = func() { canceled = true }
+	srv.active["sess_cancel"] = &turn.Conversation{
+		Tab:  tab,
+		Site: &sites.Site{ID: "chatgpt", Stop: "STOP_PAGE_MARKER"},
+	}
+	srv.mu.Unlock()
+
+	srv.HandleLine(`{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"sess_cancel"}}`)
+
+	if !canceled {
+		t.Fatal("expected cancelSession to invoke session cancel func")
+	}
+	tab.mu.Lock()
+	scripts := append([]string(nil), tab.scripts...)
+	tab.mu.Unlock()
+	foundStop := false
+	for _, sc := range scripts {
+		if strings.Contains(sc, "STOP_PAGE_MARKER") {
+			foundStop = true
+			break
+		}
+	}
+	if !foundStop {
+		t.Fatalf("expected conv.Stop to evaluate Stop script, got %v", scripts)
+	}
+}
+
+func TestApplyModeAndNotifyConfig(t *testing.T) {
+	srv, buf := stubServer(t)
+	srv.HandleLine(`{"jsonrpc":"2.0","id":1,"method":"session/new","params":{"cwd":"/tmp/proj"}}`)
+	sessID := findID(decodeLines(t, buf), 1).Result["sessionId"].(string)
+
+	if srv.applyMode("sess_missing", "read") {
+		t.Fatal("applyMode on unknown session should return false")
+	}
+	if srv.applyMode(sessID, "bogus") {
+		t.Fatal("applyMode with invalid mode should return false")
+	}
+	if !srv.applyMode(sessID, "read") {
+		t.Fatal("applyMode(sessID, read) should return true")
+	}
+	if got := srv.sessionMode(sessID); got != "read" {
+		t.Fatalf("sessionMode = %q, want read", got)
+	}
+	if entry := entryOf(srv.loadState(), sessID); entry == nil || entry["mode"] != "read" {
+		t.Fatalf("persisted mode entry = %v, want mode=read", entry)
+	}
+
+	srv.mu.Lock()
+	sess := srv.sessions[sessID]
+	sess.ModelTruth = "recorded_only"
+	srv.mu.Unlock()
+	srv.notifyConfig(sessID, sess)
+
+	msgs := decodeLines(t, buf)
+	foundUpdate := false
+	for _, m := range msgs {
+		if m.Method != "session/update" {
+			continue
+		}
+		u, _ := m.Params["update"].(map[string]any)
+		if u["sessionUpdate"] == "config_option_update" {
+			foundUpdate = true
+		}
+	}
+	if !foundUpdate {
+		t.Fatalf("expected config_option_update notification, got %+v", msgs)
+	}
+}
+
+func TestAttachTabAndCloseTabByID(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("no hooks or driver", func(t *testing.T) {
+		srv := NewServer(&syncBuffer{})
+		if tab, ok := srv.attachTab(ctx, 11); ok || tab != nil {
+			t.Fatalf("attachTab without driver = (%v, %v), want (nil, false)", tab, ok)
+		}
+		if err := srv.closeTabByID(ctx, 11); err == nil || !strings.Contains(err.Error(), "no tab driver wired") {
+			t.Fatalf("closeTabByID without driver = %v, want no tab driver wired", err)
+		}
+	})
+
+	t.Run("driver fallback", func(t *testing.T) {
+		drv := &fakeDriver{attachTab: fakeTab{}}
+		srv := NewServer(&syncBuffer{})
+		srv.Driver = drv
+
+		tab, ok := srv.attachTab(ctx, 12)
+		if !ok || tab == nil || tab.ID() != 9 {
+			t.Fatalf("attachTab via driver = (%v, %v), want fakeTab", tab, ok)
+		}
+		drv.attachErr = errors.New("gone")
+		if tab, ok := srv.attachTab(ctx, 12); ok || tab != nil {
+			t.Fatalf("attachTab on driver error = (%v, %v), want (nil, false)", tab, ok)
+		}
+
+		if err := srv.closeTabByID(ctx, 12); err != nil {
+			t.Fatalf("closeTabByID via driver = %v, want nil", err)
+		}
+		if len(drv.closedIDs) != 1 || drv.closedIDs[0] != 12 {
+			t.Fatalf("driver closedIDs = %v, want [12]", drv.closedIDs)
+		}
+	})
+
+	t.Run("explicit hooks override driver", func(t *testing.T) {
+		srv := NewServer(&syncBuffer{})
+		srv.AttachTab = func(_ context.Context, tabID int) (turn.Tab, bool) {
+			return fakeTab{}, tabID == 42
+		}
+		srv.CloseTabByID = func(_ context.Context, tabID int) error {
+			if tabID != 42 {
+				return errors.New("unexpected tab")
+			}
+			return nil
+		}
+		if tab, ok := srv.attachTab(ctx, 42); !ok || tab == nil {
+			t.Fatalf("attachTab hook = (%v, %v), want (fakeTab, true)", tab, ok)
+		}
+		if err := srv.closeTabByID(ctx, 42); err != nil {
+			t.Fatalf("closeTabByID hook = %v, want nil", err)
+		}
+	})
+}
+
+func TestCloseSessionAndForgetSession(t *testing.T) {
+	srv, buf := stubServer(t)
+
+	// 1. No state recorded.
+	out := srv.forgetSession("sess_none")
+	if out["closed"] != false {
+		t.Fatalf("forgetSession(none) = %v, want closed=false", out)
+	}
+
+	// 2. Unfinished turn receipt keeps tab open.
+	srv.stateUpdate("sess_pending", map[string]any{"tabId": 55, "site": "chatgpt"}, nil)
+	turn.ReceiptWrite(turn.Receipt{
+		At:   float64(time.Now().UnixMilli()) / 1000.0,
+		Site: "chatgpt",
+		Sent: "in progress",
+	}, "chatgpt", "sess_pending")
+	out = srv.forgetSession("sess_pending")
+	if out["closed"] != false || out["tab"] != 55 {
+		t.Fatalf("forgetSession(pending receipt) = %v, want closed=false tab=55", out)
+	}
+	if entryOf(srv.loadState(), "sess_pending") == nil {
+		t.Fatal("expected pending session state entry to be preserved")
+	}
+	turn.ReceiptClear("chatgpt", "sess_pending")
+
+	// 3. Entry without tabId drops entry.
+	srv.stateUpdate("sess_notab", map[string]any{"site": "chatgpt"}, nil)
+	out = srv.forgetSession("sess_notab")
+	if out["closed"] != false {
+		t.Fatalf("forgetSession(no tab) = %v, want closed=false", out)
+	}
+	if entryOf(srv.loadState(), "sess_notab") != nil {
+		t.Fatal("expected sess_notab entry to be dropped")
+	}
+
+	// 4. CloseTabByID error preserves state entry.
+	srv.stateUpdate("sess_failclose", map[string]any{"tabId": 77, "chatId": "chat12345678"}, nil)
+	srv.CloseTabByID = func(context.Context, int) error { return errors.New("bridge down") }
+	out = srv.forgetSession("sess_failclose")
+	if out["closed"] != false || out["tab"] != 77 {
+		t.Fatalf("forgetSession(close error) = %v, want closed=false tab=77", out)
+	}
+	if entryOf(srv.loadState(), "sess_failclose") == nil {
+		t.Fatal("expected sess_failclose entry to remain on close error")
+	}
+
+	// 5. Full closeSession cancels active turn, closes tab, drops state, and replies {}.
+	srv.HandleLine(`{"jsonrpc":"2.0","id":1,"method":"session/new","params":{"cwd":"/tmp/proj"}}`)
+	sessID := findID(decodeLines(t, buf), 1).Result["sessionId"].(string)
+	srv.stateUpdate(sessID, map[string]any{"tabId": 88, "chatId": "abcdef123456"}, nil)
+
+	canceled := false
+	srv.mu.Lock()
+	srv.cancels[sessID] = func() { canceled = true }
+	srv.mu.Unlock()
+
+	closedTab := 0
+	srv.CloseTabByID = func(_ context.Context, tabID int) error {
+		closedTab = tabID
+		return nil
+	}
+
+	closeLine, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0", "id": 77, "method": "session/close",
+		"params": map[string]any{"sessionId": sessID},
+	})
+	srv.HandleLine(string(closeLine))
+
+	if !canceled {
+		t.Fatal("expected closeSession to cancel active turn")
+	}
+	if closedTab != 88 {
+		t.Fatalf("closedTab = %d, want 88", closedTab)
+	}
+	if entryOf(srv.loadState(), sessID) != nil {
+		t.Fatal("expected closeSession to drop state entry")
+	}
+	srv.mu.Lock()
+	_, stillSession := srv.sessions[sessID]
+	_, stillCancel := srv.cancels[sessID]
+	srv.mu.Unlock()
+	if stillSession || stillCancel {
+		t.Fatalf("session/cancel not cleaned up: sess=%v cancel=%v", stillSession, stillCancel)
+	}
+	if reply := findID(decodeLines(t, buf), 77); reply == nil || reply.Error != nil {
+		t.Fatalf("closeSession reply = %+v, want empty result", reply)
+	}
+}
+
+func TestSiteFor(t *testing.T) {
+	srv := NewServer(&syncBuffer{})
+	srv.mu.Lock()
+	srv.sessions["s_claude"] = &Session{ID: "s_claude", Site: "claude"}
+	srv.sessions["s_unknown"] = &Session{ID: "s_unknown", Site: "nonexistent"}
+	srv.mu.Unlock()
+
+	if site := srv.siteFor("s_claude"); site == nil || site.ID != "claude" {
+		t.Fatalf("siteFor(s_claude) = %+v, want claude", site)
+	}
+	if site := srv.siteFor("s_unknown"); site == nil || site.ID == "" {
+		t.Fatalf("siteFor(s_unknown) = %+v, want default fallback site", site)
+	}
+
+	custom := &sites.Site{ID: "custom"}
+	srv.ResolveSite = func(name string) (*sites.Site, bool) {
+		if name == "claude" {
+			return custom, true
+		}
+		return nil, false
+	}
+	if site := srv.siteFor("s_claude"); site != custom {
+		t.Fatalf("siteFor with ResolveSite hook = %+v, want custom", site)
+	}
 }

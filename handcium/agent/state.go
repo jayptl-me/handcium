@@ -287,8 +287,13 @@ func (s *Server) sessionValue(entry map[string]any, site string) string {
 // currentModel is the session's chosen slug if set, else the stored
 // entry's, else the site default.
 func (s *Server) currentModel(sess *Session, site string) string {
-	if sess != nil && sess.Model != "" {
-		return sess.Model
+	if sess != nil {
+		s.mu.Lock()
+		model := sess.Model
+		s.mu.Unlock()
+		if model != "" {
+			return model
+		}
 	}
 	return s.sessionValue(nil, site)
 }
