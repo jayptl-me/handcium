@@ -106,6 +106,7 @@ type Server struct {
 	refusedAt    time.Time
 	refusedSet   bool
 	leaseSeq     int64
+	seenNonces   map[string]time.Time
 
 	tickOnce  sync.Once
 	tickStop  chan struct{}
@@ -228,6 +229,7 @@ func New(cfg Config) (*Server, error) {
 		acked:       map[string]bool{},
 		leases:      map[string]float64{},
 		pollerConns: map[net.Conn]struct{}{},
+		seenNonces:  map[string]time.Time{},
 	}, nil
 }
 
@@ -624,8 +626,10 @@ func writeJSON(w http.ResponseWriter, code int, payload any) {
 }
 
 func (s *Server) authed(r *http.Request) bool {
-	got := r.Header.Get("x-bridge-token")
-	return subtle.ConstantTimeCompare([]byte(got), []byte(s.cfg.Token)) == 1
+	if got := r.Header.Get("x-bridge-token"); got != "" {
+		return subtle.ConstantTimeCompare([]byte(got), []byte(s.cfg.Token)) == 1
+	}
+	return s.verifyHMACRequest(r)
 }
 
 func (s *Server) forbidden(w http.ResponseWriter) {
@@ -776,7 +780,7 @@ func (s *Server) doGet(w http.ResponseWriter, r *http.Request) {
 			"refused_since_poll":       s.refusedSet && refusedUnix > lastPollUnix,
 		}
 		s.mu.Unlock()
-		writeJSON(w, http.StatusOK, payload)
+		s.writeAuthedJSON(w, r, http.StatusOK, payload)
 		return
 	}
 	if strings.HasPrefix(path, "/events") {
@@ -792,7 +796,7 @@ func (s *Server) doGet(w http.ResponseWriter, r *http.Request) {
 		out := make([]map[string]any, len(ev))
 		copy(out, ev)
 		s.mu.Unlock()
-		writeJSON(w, http.StatusOK, map[string]any{"events": out})
+		s.writeAuthedJSON(w, r, http.StatusOK, map[string]any{"events": out})
 		return
 	}
 	if strings.HasPrefix(path, "/cmd") {
@@ -807,10 +811,10 @@ func (s *Server) doGet(w http.ResponseWriter, r *http.Request) {
 // confirming poller (ack=1) must POST /ack before running what it took.
 func (s *Server) doCmd(w http.ResponseWriter, r *http.Request) {
 	if !s.authed(r) {
-		// Only a request that carried a header counts as the extension being
+		// Only a request that carried an auth credential counts as the extension being
 		// refused: a bare GET is not the extension, and nothing local may
 		// fake the stale-token state /health reports.
-		if r.Header.Get("x-bridge-token") != "" {
+		if r.Header.Get("x-bridge-token") != "" || r.Header.Get(HeaderBridgeSig) != "" {
 			s.mu.Lock()
 			s.refusedCount++
 			s.refusedAt = time.Now()
@@ -871,12 +875,13 @@ func (s *Server) doCmd(w http.ResponseWriter, r *http.Request) {
 				s.unacked[cid] = unackedEntry{at: now, cmd: stored, lease: s.leaseSeq}
 			}
 			s.mu.Unlock()
-			writeJSON(w, http.StatusOK, out)
+			s.writeAuthedJSON(w, r, http.StatusOK, out)
 			return
 		}
 		left := time.Until(deadline)
 		s.mu.Unlock()
 		if left <= 0 {
+			s.signResponseIfHMAC(w, r, nil)
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
@@ -915,7 +920,7 @@ func (s *Server) doPost(w http.ResponseWriter, r *http.Request) {
 	if route == "/ack" {
 		cid := asString(payload["id"])
 		if cid == "" {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "ack needs an id"})
+			s.writeAuthedJSON(w, r, http.StatusBadRequest, map[string]any{"ok": false, "error": "ack needs an id"})
 			return
 		}
 		lease, hasLease := asFloat(payload["lease"])
@@ -923,13 +928,13 @@ func (s *Server) doPost(w http.ResponseWriter, r *http.Request) {
 		entry, ok := s.unacked[cid]
 		if !ok || !hasLease || float64(entry.lease) != lease {
 			s.mu.Unlock()
-			writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "error": "lease is no longer live"})
+			s.writeAuthedJSON(w, r, http.StatusConflict, map[string]any{"ok": false, "error": "lease is no longer live"})
 			return
 		}
 		delete(s.unacked, cid)
 		s.acked[cid] = true
 		s.mu.Unlock()
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		s.writeAuthedJSON(w, r, http.StatusOK, map[string]any{"ok": true})
 		return
 	}
 	if route == "/result" {
@@ -950,7 +955,7 @@ func (s *Server) doPost(w http.ResponseWriter, r *http.Request) {
 		s.resultAt[cid] = now
 		s.broadcastLocked()
 		s.mu.Unlock()
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		s.writeAuthedJSON(w, r, http.StatusOK, map[string]any{"ok": true})
 		return
 	}
 	if route == "/report" {
@@ -966,7 +971,7 @@ func (s *Server) doPost(w http.ResponseWriter, r *http.Request) {
 			}
 			fmt.Fprintf(s.cfg.Out, "[event] %s\n", text)
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		s.writeAuthedJSON(w, r, http.StatusOK, map[string]any{"ok": true})
 		return
 	}
 	if route == "/request" {
@@ -981,7 +986,7 @@ func (s *Server) doPost(w http.ResponseWriter, r *http.Request) {
 		s.mu.Unlock()
 		force, _ := cmd["force"].(bool)
 		if refusal := bridgecommand.ReloadRefusal(cmd, inflightN, force); refusal != "" {
-			writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "error": refusal})
+			s.writeAuthedJSON(w, r, http.StatusConflict, map[string]any{"ok": false, "error": refusal})
 			return
 		}
 		timeout := s.cfg.CallWait
@@ -993,7 +998,7 @@ func (s *Server) doPost(w http.ResponseWriter, r *http.Request) {
 		if _, ok := res["id"]; !ok {
 			res["id"] = cid
 		}
-		writeJSON(w, http.StatusOK, res)
+		s.writeAuthedJSON(w, r, http.StatusOK, res)
 		return
 	}
 	writeJSON(w, http.StatusNotFound, map[string]any{"error": "not found"})

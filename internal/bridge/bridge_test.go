@@ -634,3 +634,164 @@ func TestPostUnknownOrUnauthedDoesNotReadBody(t *testing.T) {
 		t.Fatal("POST /request read request body before verifying authentication")
 	}
 }
+
+func hmacRequest(method, rawURL, pathAndQuery string, body []byte, token, nonce, ts string) *http.Request {
+	var rdr io.Reader
+	if body != nil {
+		rdr = bytes.NewReader(body)
+	}
+	req, _ := http.NewRequest(method, rawURL, rdr)
+	if body != nil {
+		req.Header.Set("content-type", "application/json")
+	}
+	req.Header.Set(HeaderBridgeNonce, nonce)
+	req.Header.Set(HeaderBridgeTimestamp, ts)
+	req.Header.Set(HeaderBridgeSig, ComputeRequestSig(token, method, pathAndQuery, ts, nonce))
+	return req
+}
+
+func TestHMACMutualAuthRoundTrip(t *testing.T) {
+	f := newFixture(t, 500*time.Millisecond, 500*time.Millisecond)
+	ts := func() string { return strings.TrimSpace(time.Now().Format("2006")) }
+	_ = ts
+
+	// Fixed cross-language test vector (mirrored in tests/bridge_auth.test.ts).
+	wantReqSig := ComputeRequestSig("vector-secret", "GET", "/cmd?ack=1", "1700000000", "0123456789abcdef0123456789abcdef")
+	if len(wantReqSig) != 64 {
+		t.Fatalf("unexpected sig length: %q", wantReqSig)
+	}
+
+	// Empty poll -> 204 with valid X-Bridge-Sig over empty body.
+	nonce204 := "11111111111111111111111111111111"
+	nowStr := func() string { return strings.TrimSpace(asString(time.Now().Unix())) }
+	resp204, err := f.client.Do(hmacRequest(http.MethodGet, f.url("/cmd?ack=1"), "/cmd?ack=1", nil, testToken, nonce204, nowStr()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw204, _ := io.ReadAll(resp204.Body)
+	resp204.Body.Close()
+	if resp204.StatusCode != http.StatusNoContent {
+		t.Fatalf("empty poll status = %d, want 204", resp204.StatusCode)
+	}
+	if got := resp204.Header.Get(HeaderBridgeSig); got != ComputeResponseSig(testToken, nonce204, raw204) {
+		t.Fatalf("204 X-Bridge-Sig = %q, want %q", got, ComputeResponseSig(testToken, nonce204, raw204))
+	}
+
+	// Full round-trip: caller POST /request, extension polls /cmd?ack=1, /ack, /result via HMAC.
+	done := make(chan map[string]any, 1)
+	go func() {
+		_, res := f.postErr2("/request", map[string]any{
+			"cmd": map[string]any{"type": "status"}, "timeout": 4.0,
+		})
+		done <- res
+	}()
+
+	nonceCmd := "22222222222222222222222222222222"
+	respCmd, err := f.client.Do(hmacRequest(http.MethodGet, f.url("/cmd?ack=1"), "/cmd?ack=1", nil, testToken, nonceCmd, nowStr()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawCmd, _ := io.ReadAll(respCmd.Body)
+	respCmd.Body.Close()
+	if respCmd.StatusCode != http.StatusOK {
+		t.Fatalf("/cmd status = %d, want 200", respCmd.StatusCode)
+	}
+	if got := respCmd.Header.Get(HeaderBridgeSig); got != ComputeResponseSig(testToken, nonceCmd, rawCmd) {
+		t.Fatalf("/cmd X-Bridge-Sig mismatch: got %q", got)
+	}
+	var cmd map[string]any
+	if err := json.Unmarshal(rawCmd, &cmd); err != nil {
+		t.Fatal(err)
+	}
+
+	// POST /ack via HMAC
+	nonceAck := "33333333333333333333333333333333"
+	ackBody, _ := json.Marshal(map[string]any{"id": cmd["id"], "lease": cmd["lease"]})
+	respAck, err := f.client.Do(hmacRequest(http.MethodPost, f.url("/ack"), "/ack", ackBody, testToken, nonceAck, nowStr()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawAck, _ := io.ReadAll(respAck.Body)
+	respAck.Body.Close()
+	if respAck.StatusCode != http.StatusOK {
+		t.Fatalf("/ack status = %d, want 200", respAck.StatusCode)
+	}
+	if got := respAck.Header.Get(HeaderBridgeSig); got != ComputeResponseSig(testToken, nonceAck, rawAck) {
+		t.Fatalf("/ack X-Bridge-Sig mismatch: got %q", got)
+	}
+
+	// POST /result via HMAC
+	nonceRes := "44444444444444444444444444444444"
+	resBody, _ := json.Marshal(map[string]any{"id": cmd["id"], "ok": true, "result": "hmac-ok"})
+	respRes, err := f.client.Do(hmacRequest(http.MethodPost, f.url("/result"), "/result", resBody, testToken, nonceRes, nowStr()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawRes, _ := io.ReadAll(respRes.Body)
+	respRes.Body.Close()
+	if respRes.StatusCode != http.StatusOK {
+		t.Fatalf("/result status = %d, want 200", respRes.StatusCode)
+	}
+	if got := respRes.Header.Get(HeaderBridgeSig); got != ComputeResponseSig(testToken, nonceRes, rawRes) {
+		t.Fatalf("/result X-Bridge-Sig mismatch: got %q", got)
+	}
+
+	out := <-done
+	if !truthy(out["ok"]) || out["result"] != "hmac-ok" {
+		t.Fatalf("round-trip result = %v", out)
+	}
+}
+
+func TestHMACRejectsReplayExpiredAndBadSig(t *testing.T) {
+	f := newFixture(t, 500*time.Millisecond, 3*time.Second)
+	nowStr := asString(time.Now().Unix())
+
+	// First use of nonce succeeds on /health.
+	nonce := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	resp1, err := f.client.Do(hmacRequest(http.MethodGet, f.url("/health"), "/health", nil, testToken, nonce, nowStr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp1.Body.Close()
+	if resp1.StatusCode != http.StatusOK {
+		t.Fatalf("first HMAC /health = %d, want 200", resp1.StatusCode)
+	}
+
+	// Replaying the exact same nonce must be rejected with 403 and no X-Bridge-Sig.
+	resp2, err := f.client.Do(hmacRequest(http.MethodGet, f.url("/health"), "/health", nil, testToken, nonce, nowStr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp2.Body.Close()
+	if resp2.StatusCode != http.StatusForbidden {
+		t.Fatalf("replayed nonce status = %d, want 403", resp2.StatusCode)
+	}
+	if sig := resp2.Header.Get(HeaderBridgeSig); sig != "" {
+		t.Fatalf("403 must not carry X-Bridge-Sig, got %q", sig)
+	}
+
+	// Expired timestamp (> 60s old) must be rejected with 403.
+	oldTs := asString(time.Now().Add(-2 * time.Minute).Unix())
+	resp3, err := f.client.Do(hmacRequest(http.MethodGet, f.url("/health"), "/health", nil, testToken, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", oldTs))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp3.Body.Close()
+	if resp3.StatusCode != http.StatusForbidden {
+		t.Fatalf("expired timestamp status = %d, want 403", resp3.StatusCode)
+	}
+
+	// Wrong token HMAC poll on /cmd must be rejected with 403 and increment refused_polls.
+	resp4, err := f.client.Do(hmacRequest(http.MethodGet, f.url("/cmd?ack=1"), "/cmd?ack=1", nil, "wrong-token", "cccccccccccccccccccccccccccccccc", nowStr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp4.Body.Close()
+	if resp4.StatusCode != http.StatusForbidden {
+		t.Fatalf("bad HMAC /cmd status = %d, want 403", resp4.StatusCode)
+	}
+	_, health := f.get("/health", testToken)
+	if health["refused_polls"] != float64(1) {
+		t.Fatalf("refused_polls = %v, want 1 after bad HMAC poll", health["refused_polls"])
+	}
+}
