@@ -21,6 +21,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/jayptl-me/handcium/handcium/core"
 	"github.com/jayptl-me/handcium/handcium/hands"
 	"github.com/jayptl-me/handcium/handcium/turn"
 )
@@ -522,7 +523,7 @@ func cutObservation(text string) string {
 
 // Observation is one tool result as one chat message.
 func Observation(result map[string]any) string {
-	return "RESULT\n" + cutObservation(jsonText(result)) +
+	return "RESULT\n" + cutObservation(core.Redact(jsonText(result))) +
 		"\n\nContinue with the next tool, or reply with the answer itself."
 }
 
@@ -532,7 +533,7 @@ func ObservationMany(pairs []Pair) string {
 	for _, p := range pairs {
 		payload = append(payload, map[string]any{"call": p.Name, "result": p.Result})
 	}
-	text := cutObservation(jsonText(payload))
+	text := cutObservation(core.Redact(jsonText(payload)))
 	return fmt.Sprintf("RESULTS (%d tool calls, in order)\n%s\n\nContinue with the next tool, or reply with the answer itself.", len(pairs), text)
 }
 

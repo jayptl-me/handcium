@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jayptl-me/handcium/handcium/core"
 	"github.com/jayptl-me/handcium/handcium/sites"
 )
 
@@ -971,7 +972,7 @@ func (c *Conversation) Ask(ctx context.Context, text string, limitS float64, pro
 	tabID := c.TabID()
 	now := float64(time.Now().UnixMicro()) / 1e6
 	ReceiptWrite(Receipt{At: now, Site: c.Site.ID, URL: c.url, Tab: &tabID,
-		MessageID: baseID, Sent: truncateRunes(text, 400)}, c.Site.ID, c.Session)
+		MessageID: baseID, Sent: core.Snippet(text, 400)}, c.Site.ID, c.Session)
 	if err := c.Send(ctx, text); err != nil {
 		return Result{}, err
 	}
@@ -979,7 +980,7 @@ func (c *Conversation) Ask(ctx context.Context, text string, limitS float64, pro
 		c.url = s.URL
 	}
 	ReceiptWrite(Receipt{At: float64(time.Now().UnixMicro()) / 1e6, Site: c.Site.ID, URL: c.url,
-		MessageID: baseID, Sent: truncateRunes(text, 400)}, c.Site.ID, c.Session)
+		MessageID: baseID, Sent: core.Snippet(text, 400)}, c.Site.ID, c.Session)
 	result, err := c.Wait(ctx, WaitOptions{
 		Baseline: baseline, LimitS: limitS, Progress: progress,
 		ShouldStop: shouldStop, Base: base,
