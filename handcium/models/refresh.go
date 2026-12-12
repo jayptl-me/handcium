@@ -19,6 +19,8 @@ import (
 	"sync"
 	"time"
 	"unicode"
+
+	"github.com/jayptl-me/handcium/internal/sysutil"
 )
 
 // CachedEntry is one picker row as a page showed it.
@@ -98,11 +100,7 @@ func SaveCache(c Cache) error {
 	if err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
+	return sysutil.WriteFileAtomic(path, data, 0o644)
 }
 
 // CacheEntries converts model rows to their cached form.

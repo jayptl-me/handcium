@@ -7,9 +7,14 @@
 package bridgecommand
 
 import (
+	"bytes"
+	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -72,11 +77,16 @@ func splitSchemeNetloc(raw string) (scheme, netloc string) {
 	return scheme, rest
 }
 
+// IsLoopbackHTTP reports whether rawURL is a plain http URL on a loopback host.
+func IsLoopbackHTTP(rawURL string) bool {
+	scheme, _ := splitSchemeNetloc(rawURL)
+	return scheme == "http" && LoopbackHosts[HostOf(rawURL)]
+}
+
 // URLRefusal returns "" when rawURL is this machine's bridge over plain
 // http, else the one sentence saying why not. Nothing was sent in that case.
 func URLRefusal(rawURL string) string {
-	scheme, _ := splitSchemeNetloc(rawURL)
-	if scheme == "http" && LoopbackHosts[HostOf(rawURL)] {
+	if IsLoopbackHTTP(rawURL) {
 		return ""
 	}
 	return fmt.Sprintf("the bridge url %s is refused: the bridge answers only on this machine, over plain "+
@@ -93,8 +103,129 @@ func Client() *http.Client {
 	return &http.Client{Transport: &http.Transport{Proxy: nil}}
 }
 
+// ClientWithTimeout returns a no-proxy HTTP client with an explicit timeout.
+func ClientWithTimeout(timeout time.Duration) *http.Client {
+	c := Client()
+	c.Timeout = timeout
+	return c
+}
+
 // BridgeOpener mirrors the Python name bridge_opener.
 func BridgeOpener() *http.Client { return Client() }
+
+// NeverStarted reports whether response is the bridge's proof that a timed-out
+// command never started (started: false, withdrawn: true, not ok), so re-sending
+// once cannot execute it twice.
+func NeverStarted(response map[string]any) bool {
+	if ok, _ := response["ok"].(bool); ok {
+		return false
+	}
+	errText, _ := response["error"].(string)
+	started, hasStarted := response["started"].(bool)
+	withdrawn, _ := response["withdrawn"].(bool)
+	return strings.Contains(errText, "timeout waiting for extension") &&
+		hasStarted && !started && withdrawn
+}
+
+// WalkUp walks upward from start until it finds an entry named name, returning
+// the containing directory and full entry path.
+func WalkUp(start, name string) (dir, filePath string, ok bool) {
+	dir = start
+	if abs, err := filepath.Abs(dir); err == nil {
+		dir = abs
+	}
+	for {
+		cand := filepath.Join(dir, name)
+		if _, err := os.Stat(cand); err == nil {
+			return dir, cand, true
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return "", "", false
+		}
+		dir = parent
+	}
+}
+
+// WalkUpFile walks upward from start and returns the full path to the first
+// entry named name.
+func WalkUpFile(start, name string) (string, bool) {
+	_, filePath, ok := WalkUp(start, name)
+	return filePath, ok
+}
+
+// WalkUpDir walks upward from start and returns the first directory containing
+// an entry named name.
+func WalkUpDir(start, name string) (string, bool) {
+	dir, _, ok := WalkUp(start, name)
+	return dir, ok
+}
+
+// HealthStatus classifies the outcome of a /health probe.
+type HealthStatus int
+
+const (
+	HealthOK HealthStatus = iota
+	HealthUnreachable
+	HealthUnreadable
+)
+
+// HealthProbe is the typed result of ProbeHealth.
+type HealthProbe struct {
+	Status     HealthStatus
+	Data       map[string]any
+	StatusCode int
+	Err        error
+}
+
+// ProbeHealth fetches healthURL with client (defaulting to Client() when nil),
+// decodes a JSON object with json.UseNumber(), and reports a typed outcome.
+func ProbeHealth(ctx context.Context, client *http.Client, healthURL string) HealthProbe {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if client == nil {
+		client = Client()
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, healthURL, nil)
+	if err != nil {
+		return HealthProbe{Status: HealthUnreachable, Err: err}
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return HealthProbe{Status: HealthUnreachable, Err: err}
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return HealthProbe{
+			Status:     HealthUnreadable,
+			StatusCode: resp.StatusCode,
+			Err:        fmt.Errorf("HTTP %d", resp.StatusCode),
+		}
+	}
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return HealthProbe{Status: HealthUnreadable, StatusCode: resp.StatusCode, Err: err}
+	}
+	if len(bytes.TrimSpace(body)) == 0 {
+		return HealthProbe{Status: HealthUnreadable, StatusCode: resp.StatusCode, Err: io.EOF}
+	}
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.UseNumber()
+	var parsed any
+	if err := dec.Decode(&parsed); err != nil {
+		return HealthProbe{Status: HealthUnreadable, StatusCode: resp.StatusCode, Err: err}
+	}
+	m, ok := parsed.(map[string]any)
+	if !ok {
+		return HealthProbe{
+			Status:     HealthUnreadable,
+			StatusCode: resp.StatusCode,
+			Err:        fmt.Errorf("expected JSON object, got %T", parsed),
+		}
+	}
+	return HealthProbe{Status: HealthOK, Data: m, StatusCode: resp.StatusCode}
+}
 
 // TokenHeader is the header every bridge command carries.
 const TokenHeader = "x-bridge-token"
@@ -299,6 +430,9 @@ func numValue(v any) (float64, bool) {
 		return float64(n), true
 	case uint64:
 		return float64(n), true
+	case json.Number:
+		f, err := n.Float64()
+		return f, err == nil
 	case bool:
 		if n {
 			return 1, true

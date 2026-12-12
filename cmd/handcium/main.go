@@ -32,7 +32,13 @@ func main() {
 	os.Exit(run(os.Args))
 }
 
+const usageFmt = "usage: %s [serve|bridge|agent|hands|models|setup|register|rotate-token|selftest]\n"
+
 func run(argv []string) int {
+	if len(argv) == 0 {
+		fmt.Fprintf(os.Stderr, usageFmt, "handcium")
+		return 2
+	}
 	prog := filepath.Base(argv[0])
 	prog = strings.TrimSuffix(prog, ".exe")
 	args := argv[1:]
@@ -83,7 +89,7 @@ func run(argv []string) int {
 	case "selftest":
 		return setuptools.RunSelftest(args)
 	default:
-		fmt.Fprintf(os.Stderr, "usage: %s [serve|bridge|agent|hands|setup|register|rotate-token|selftest]\n", prog)
+		fmt.Fprintf(os.Stderr, usageFmt, prog)
 		return 2
 	}
 }

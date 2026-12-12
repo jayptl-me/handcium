@@ -2,13 +2,13 @@ package setuptools
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"net"
-	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/jayptl-me/handcium/internal/bridgecommand"
+	"github.com/jayptl-me/handcium/internal/sysutil"
 )
 
 // Config controls every setuptool. Zero fields take local defaults:
@@ -45,12 +46,12 @@ type Config struct {
 // to the checkout root, marked by go.mod.
 func findRepoRoot() string {
 	if cwd, err := os.Getwd(); err == nil {
-		if root, ok := walkUpDir(cwd, "go.mod"); ok {
+		if root, ok := bridgecommand.WalkUpDir(cwd, "go.mod"); ok {
 			return root
 		}
 	}
 	if exe, err := os.Executable(); err == nil {
-		if root, ok := walkUpDir(filepath.Dir(exe), "go.mod"); ok {
+		if root, ok := bridgecommand.WalkUpDir(filepath.Dir(exe), "go.mod"); ok {
 			return root
 		}
 	}
@@ -59,23 +60,6 @@ func findRepoRoot() string {
 		return "."
 	}
 	return abs
-}
-
-func walkUpDir(start, name string) (string, bool) {
-	dir := start
-	if abs, err := filepath.Abs(dir); err == nil {
-		dir = abs
-	}
-	for {
-		if fileExists(filepath.Join(dir, name)) {
-			return dir, true
-		}
-		parent := filepath.Dir(dir)
-		if parent == dir {
-			return "", false
-		}
-		dir = parent
-	}
 }
 
 func (c Config) withDefaults() Config {
@@ -258,25 +242,96 @@ func Mask(text string) string {
 	})
 }
 
-var (
-	lineCommentRe  = regexp.MustCompile(`(?m)^[ \t]*//.*$`)
-	blockCommentRe = regexp.MustCompile(`(?s)/\*.*?\*/`)
-	trailingComma  = regexp.MustCompile(`,(\s*[}\]])`)
-)
+// stripJSONC removes // line comments, /* ... */ block comments, and trailing
+// commas outside double-quoted strings. Block comment newlines are preserved,
+// and unterminated /* blocks are left intact so JSON decoding rejects them.
+func stripJSONC(text string) string {
+	// Pass 1: strip // and terminated /* ... */ comments outside strings.
+	var noComments strings.Builder
+	noComments.Grow(len(text))
+	for i := 0; i < len(text); {
+		if text[i] == '"' {
+			noComments.WriteByte('"')
+			i++
+			for i < len(text) {
+				ch := text[i]
+				noComments.WriteByte(ch)
+				i++
+				if ch == '\\' && i < len(text) {
+					noComments.WriteByte(text[i])
+					i++
+					continue
+				}
+				if ch == '"' {
+					break
+				}
+			}
+			continue
+		}
+		if i+1 < len(text) && text[i] == '/' && text[i+1] == '/' {
+			i += 2
+			for i < len(text) && text[i] != '\n' {
+				i++
+			}
+			continue
+		}
+		if i+1 < len(text) && text[i] == '/' && text[i+1] == '*' {
+			end := strings.Index(text[i+2:], "*/")
+			if end < 0 {
+				// Leave unterminated block comment intact so parseJSONAny fails cleanly.
+				noComments.WriteString(text[i:])
+				break
+			}
+			body := text[i+2 : i+2+end]
+			for j := 0; j < len(body); j++ {
+				if body[j] == '\n' {
+					noComments.WriteByte('\n')
+				}
+			}
+			i = i + 2 + end + 2
+			continue
+		}
+		noComments.WriteByte(text[i])
+		i++
+	}
+	cleaned := noComments.String()
 
-// stripJSONCSetup reads JSONC as setup.py does: block comments, then
-// whole-line comments, then a comma before } or ].
-func stripJSONCSetup(text string) string {
-	text = blockCommentRe.ReplaceAllString(text, "")
-	text = regexp.MustCompile(`(?m)^\s*//.*$`).ReplaceAllString(text, "")
-	return trailingComma.ReplaceAllString(text, "$1")
-}
-
-// stripLineBlock reads JSONC as register.py's readers do (line comments first).
-func stripLineBlock(text string) string {
-	text = lineCommentRe.ReplaceAllString(text, "")
-	text = blockCommentRe.ReplaceAllString(text, "")
-	return trailingComma.ReplaceAllString(text, "$1")
+	// Pass 2: strip trailing commas before } or ] outside strings.
+	var out strings.Builder
+	out.Grow(len(cleaned))
+	for i := 0; i < len(cleaned); {
+		if cleaned[i] == '"' {
+			out.WriteByte('"')
+			i++
+			for i < len(cleaned) {
+				ch := cleaned[i]
+				out.WriteByte(ch)
+				i++
+				if ch == '\\' && i < len(cleaned) {
+					out.WriteByte(cleaned[i])
+					i++
+					continue
+				}
+				if ch == '"' {
+					break
+				}
+			}
+			continue
+		}
+		if cleaned[i] == ',' {
+			j := i + 1
+			for j < len(cleaned) && (cleaned[j] == ' ' || cleaned[j] == '\t' || cleaned[j] == '\r' || cleaned[j] == '\n') {
+				j++
+			}
+			if j < len(cleaned) && (cleaned[j] == '}' || cleaned[j] == ']') {
+				i++
+				continue
+			}
+		}
+		out.WriteByte(cleaned[i])
+		i++
+	}
+	return out.String()
 }
 
 func parseJSONAny(text string) (any, error) {
@@ -296,7 +351,7 @@ func Validate(format, text string) error {
 			return fmt.Errorf("refusing: the file would not parse after the edit (%v); nothing was written.", err)
 		}
 	case "jsonc":
-		if _, err := parseJSONAny(stripLineBlock(text)); err != nil {
+		if _, err := parseJSONAny(stripJSONC(text)); err != nil {
 			return fmt.Errorf("refusing: the file would not parse after the edit (%v); nothing was written.", err)
 		}
 	case "toml", "toml-array":
@@ -514,16 +569,7 @@ func WriteWithBackup(c Config, path, newText string) (string, error) {
 		return "", err
 	}
 	_ = os.Chtimes(bak, info.ModTime(), info.ModTime())
-	tmp := filepath.Join(filepath.Dir(path), "."+filepath.Base(path)+fmt.Sprintf(".tmp-%d", os.Getpid()))
-	if err := os.WriteFile(tmp, []byte(newText), info.Mode().Perm()); err != nil {
-		return "", err
-	}
-	if err := os.Chmod(tmp, info.Mode().Perm()); err != nil {
-		_ = os.Remove(tmp)
-		return "", err
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
+	if err := sysutil.WriteFileAtomic(path, []byte(newText), info.Mode().Perm()); err != nil {
 		return "", err
 	}
 	return bak, nil
@@ -614,7 +660,7 @@ func Already(path string, parent []string) bool {
 	text := string(data)
 	trimmed := strings.TrimLeft(text, " \t\r\n")
 	if strings.HasPrefix(trimmed, "{") {
-		obj, err := parseJSONAny(stripLineBlock(text))
+		obj, err := parseJSONAny(stripJSONC(text))
 		if err != nil {
 			return false
 		}
@@ -671,24 +717,18 @@ func fetchHealth(c Config) (map[string]any, error) {
 	if c.Health != nil {
 		return c.Health()
 	}
-	u, err := url.Parse(c.BridgeURL)
-	if err != nil || u.Scheme != "http" || !bridgecommand.LoopbackHosts[strings.ToLower(u.Hostname())] {
+	if !bridgecommand.IsLoopbackHTTP(c.BridgeURL) {
 		return nil, fmt.Errorf("the bridge url %q is refused: loopback http only", c.BridgeURL)
 	}
-	client := &http.Client{Transport: &http.Transport{Proxy: nil}, Timeout: 4 * time.Second}
-	resp, err := client.Get(strings.TrimRight(c.BridgeURL, "/") + "/health")
-	if err != nil {
-		return nil, err
+	res := bridgecommand.ProbeHealth(
+		context.Background(),
+		bridgecommand.ClientWithTimeout(4*time.Second),
+		strings.TrimRight(c.BridgeURL, "/")+"/health",
+	)
+	if res.Status != bridgecommand.HealthOK {
+		return nil, res.Err
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != 200 {
-		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
-	}
-	var m map[string]any
-	if err := json.NewDecoder(resp.Body).Decode(&m); err != nil {
-		return nil, err
-	}
-	return m, nil
+	return res.Data, nil
 }
 
 func numField(m map[string]any, key string) (float64, bool) {
@@ -1104,6 +1144,9 @@ func RegisterMain(args []string, c Config) int {
 	case writeAll:
 		var keys []string
 		for _, h := range Harnesses(c) {
+			if !h.Proved && !force {
+				continue
+			}
 			if _, found := Find(c, h); found {
 				keys = append(keys, h.Key)
 			}

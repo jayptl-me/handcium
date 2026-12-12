@@ -1,10 +1,13 @@
 package core
 
 import (
+	"context"
 	"fmt"
-	"path/filepath"
+	"os"
 	"strings"
 	"time"
+
+	"github.com/jayptl-me/handcium/handcium/hands"
 )
 
 // Native hands: the same file and command tools, asked of the ACP client
@@ -101,14 +104,20 @@ func (n *Native) ask(method string, params map[string]any) any {
 	return answer
 }
 
-func absPath(workdir, path string) string {
-	if filepath.IsAbs(path) {
-		return path
+func (n *Native) resolveCtx(ctx context.Context) (context.Context, error) {
+	if ctx != nil {
+		if _, err := hands.WorkingDir(ctx); err == nil {
+			return ctx, nil
+		}
 	}
-	if workdir == "" {
-		workdir = "."
+	if n.WorkDir == "" {
+		return nil, fmt.Errorf("working directory is not set")
 	}
-	return filepath.Join(workdir, path)
+	st, err := os.Stat(n.WorkDir)
+	if err != nil || !st.IsDir() {
+		return nil, fmt.Errorf("working directory %q is not a usable directory", n.WorkDir)
+	}
+	return hands.WithContext(context.Background(), n.WorkDir, n.SessionID), nil
 }
 
 func intArg(args map[string]any, key string, fallback int) int {
@@ -125,10 +134,21 @@ func intArg(args map[string]any, key string, fallback int) int {
 
 // ReadFile asks the client for a file, or returns nil to fall back.
 func (n *Native) ReadFile(path string, startLine, maxLines int) map[string]any {
+	return n.readFile(nil, path, startLine, maxLines)
+}
+
+func (n *Native) readFile(ctx context.Context, path string, startLine, maxLines int) map[string]any {
 	if !n.Can("read") {
 		return nil
 	}
-	full := absPath(n.WorkDir, path)
+	hctx, err := n.resolveCtx(ctx)
+	if err != nil {
+		return map[string]any{"ok": false, "error": err.Error()}
+	}
+	full, err := hands.ResolveRead(hctx, path)
+	if err != nil {
+		return map[string]any{"ok": false, "error": err.Error()}
+	}
 	got := n.ask(FSRead, map[string]any{
 		"sessionId": n.SessionID, "path": full, "line": 1, "limit": 100000,
 	})
@@ -169,10 +189,21 @@ func (n *Native) ReadFile(path string, startLine, maxLines int) map[string]any {
 
 // WriteFile asks the client to write a file, or returns nil to fall back.
 func (n *Native) WriteFile(path, content string) map[string]any {
+	return n.writeFile(nil, path, content)
+}
+
+func (n *Native) writeFile(ctx context.Context, path, content string) map[string]any {
 	if !n.Can("write") {
 		return nil
 	}
-	full := absPath(n.WorkDir, path)
+	hctx, err := n.resolveCtx(ctx)
+	if err != nil {
+		return map[string]any{"ok": false, "error": err.Error()}
+	}
+	full, err := hands.Resolve(hctx, path)
+	if err != nil {
+		return map[string]any{"ok": false, "error": err.Error()}
+	}
 	got := n.ask(FSWrite, map[string]any{
 		"sessionId": n.SessionID, "path": full, "content": content,
 	})
@@ -189,13 +220,28 @@ func (n *Native) WriteFile(path, content string) map[string]any {
 // RunCommand asks the client's terminal to run one command, or nil to fall
 // back. timeoutS is accepted for parity; each ask is bounded by AskTimeout.
 func (n *Native) RunCommand(command string, timeoutS float64) map[string]any {
+	return n.runCommand(nil, command, timeoutS)
+}
+
+func (n *Native) runCommand(ctx context.Context, command string, timeoutS float64) map[string]any {
 	_ = timeoutS
 	if !n.Can("terminal") {
 		return nil
 	}
+	hctx, err := n.resolveCtx(ctx)
+	if err != nil {
+		return map[string]any{"ok": false, "error": err.Error()}
+	}
+	if refused := hands.CheckCommand(hctx, command); refused != nil {
+		return refused
+	}
+	cwd, err := hands.WorkingDir(hctx)
+	if err != nil || cwd == "" {
+		cwd = n.WorkDir
+	}
 	made := n.ask(TermCreate, map[string]any{
 		"sessionId": n.SessionID, "command": command, "args": []any{},
-		"cwd": n.WorkDir, "env": []any{}, "outputByteLimit": 200000,
+		"cwd": cwd, "env": []any{}, "outputByteLimit": 200000,
 	})
 	madeMap, _ := made.(map[string]any)
 	tid := ""
@@ -240,6 +286,12 @@ var RoutedNames = map[string]string{
 // Call routes one tool call to the client, or returns nil so the caller uses
 // the in-process hands.
 func (n *Native) Call(name string, arguments map[string]any) map[string]any {
+	return n.CallContext(nil, name, arguments)
+}
+
+// CallContext routes one tool call to the client using ctx for hands
+// confinement checks, or returns nil so the caller uses the in-process hands.
+func (n *Native) CallContext(ctx context.Context, name string, arguments map[string]any) map[string]any {
 	if _, ok := RoutedNames[name]; !ok {
 		return nil
 	}
@@ -250,18 +302,18 @@ func (n *Native) Call(name string, arguments map[string]any) map[string]any {
 	switch name {
 	case "read_file":
 		path, _ := args["path"].(string)
-		return n.ReadFile(path, intArg(args, "start_line", 1), intArg(args, "max_lines", 2000))
+		return n.readFile(ctx, path, intArg(args, "start_line", 1), intArg(args, "max_lines", 2000))
 	case "write_file":
 		path, _ := args["path"].(string)
 		content, _ := args["content"].(string)
-		return n.WriteFile(path, content)
+		return n.writeFile(ctx, path, content)
 	default:
 		command, _ := args["command"].(string)
 		timeout := 100.0
 		if v, isNum := args["timeout_s"].(float64); isNum {
 			timeout = v
 		}
-		return n.RunCommand(command, timeout)
+		return n.runCommand(ctx, command, timeout)
 	}
 }
 
