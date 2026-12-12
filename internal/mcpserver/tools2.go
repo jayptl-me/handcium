@@ -298,9 +298,11 @@ func (s *Server) domAction(in domIn) (any, error) {
 	}
 	cmd := map[string]any{}
 	for k, v := range in.Args {
-		if k != "type" && k != "tabId" {
-			cmd[k] = v
+		switch k {
+		case "type", "tabId", "agent", "force", "includeRecovered":
+			continue
 		}
+		cmd[k] = v
 	}
 	cmd["type"] = "dom_" + in.Action
 	cmd["tabId"] = in.TabID

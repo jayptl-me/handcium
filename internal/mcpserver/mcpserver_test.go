@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/jayptl-me/handcium/internal/lease"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -92,30 +93,6 @@ func connectTestClient(t *testing.T, bridge *httptest.Server) (*Server, *mcp.Cli
 	}
 	t.Cleanup(func() { _ = cs.Close() })
 	return s, cs
-}
-
-func callToolText(t *testing.T, cs *mcp.ClientSession, name string, args map[string]any) string {
-	t.Helper()
-	res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: name, Arguments: args})
-	if err != nil {
-		t.Fatalf("%s call failed: %v", name, err)
-	}
-	if res.IsError {
-		if len(res.Content) > 0 {
-			if tc, ok := res.Content[0].(*mcp.TextContent); ok {
-				t.Fatalf("%s returned tool error: %s", name, tc.Text)
-			}
-		}
-		t.Fatalf("%s returned tool error: %+v", name, res.Content)
-	}
-	if len(res.Content) == 0 {
-		t.Fatalf("%s returned empty content", name)
-	}
-	tc, ok := res.Content[0].(*mcp.TextContent)
-	if !ok {
-		t.Fatalf("%s content is %T, want *mcp.TextContent", name, res.Content[0])
-	}
-	return tc.Text
 }
 
 func TestToolsListAndListPages(t *testing.T) {
@@ -545,7 +522,7 @@ func TestEvaluateScriptOnElement(t *testing.T) {
 	// Populate uid 1_1 -> backendNodeId 22.
 	_ = callToolText(t, cs, "take_snapshot", map[string]any{"pageId": 1})
 	pageID := int64(1)
-	uidArg := []json.RawMessage{json.RawMessage(`{"uid":"1_1"}`)}
+	uidArg := []any{map[string]any{"uid": "1_1"}}
 
 	// Happy path: element function returns value.
 	callFnResult = map[string]any{"result": map[string]any{"value": "Learn more"}}
@@ -604,5 +581,64 @@ func TestEvaluateScriptOnElement(t *testing.T) {
 	})
 	if err == nil || !strings.Contains(err.Error(), "Uncaught syntax error") {
 		t.Fatalf("expected fallback text error, got %v", err)
+	}
+}
+
+func TestDomActionStripsReservedKeysAndStampsAgent(t *testing.T) {
+	var gotCmd map[string]any
+	mux := http.NewServeMux()
+	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"pollers": 1})
+	})
+	mux.HandleFunc("/request", func(w http.ResponseWriter, r *http.Request) {
+		var payload struct {
+			Cmd map[string]any `json:"cmd"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+		gotCmd = payload.Cmd
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": map[string]any{"done": true}})
+	})
+	bridge := httptest.NewServer(mux)
+	defer bridge.Close()
+
+	s := New()
+	s.bridgeURL = bridge.URL
+	s.spawnBridge = func() {}
+
+	_, err := s.domAction(domIn{
+		Action: "click",
+		TabID:  42,
+		Args: map[string]any{
+			"selector":         "#submit",
+			"agent":            "spoofed-agent",
+			"force":            true,
+			"type":             "release",
+			"tabId":            999,
+			"includeRecovered": true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("domAction returned error: %v", err)
+	}
+	if gotCmd == nil {
+		t.Fatal("bridge did not receive command")
+	}
+	if gotCmd["type"] != "dom_click" {
+		t.Fatalf("cmd.type = %v, want dom_click", gotCmd["type"])
+	}
+	if gotCmd["tabId"] != float64(42) {
+		t.Fatalf("cmd.tabId = %v, want 42", gotCmd["tabId"])
+	}
+	if gotCmd["agent"] != lease.AgentID {
+		t.Fatalf("cmd.agent = %v, want %q", gotCmd["agent"], lease.AgentID)
+	}
+	if _, hasForce := gotCmd["force"]; hasForce {
+		t.Fatalf("cmd.force must be stripped, got %v", gotCmd)
+	}
+	if _, hasRecovered := gotCmd["includeRecovered"]; hasRecovered {
+		t.Fatalf("cmd.includeRecovered must be stripped, got %v", gotCmd)
+	}
+	if gotCmd["selector"] != "#submit" {
+		t.Fatalf("cmd.selector = %v, want #submit", gotCmd["selector"])
 	}
 }
