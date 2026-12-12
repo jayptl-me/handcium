@@ -140,70 +140,72 @@ func (s *Server) conversationFor(ctx context.Context, sessionID, cwd string) (*t
 }
 
 func (s *Server) conversationForReal(ctx context.Context, sessionID, cwd string) (*turn.Conversation, bool, error) {
-	state := s.loadState()
-	sessions := sessionsOf(state)
-	entry, _ := sessions[sessionID].(map[string]any)
-	if entry == nil {
-		entry = map[string]any{}
-	}
-	if cwd != "" {
-		entry["cwd"] = cwd
-	}
-	entry["touchedAt"] = nowUnix()
-	// Closed tabs leave dead entries; keep the file small. The current
-	// session was touched just now, so it is never the one dropped.
-	if len(sessions) > 20 {
-		keys := make([]string, 0, len(sessions))
-		for k := range sessions {
-			keys = append(keys, k)
+	var (
+		siteID   string
+		patience map[string]float64
+		tabID    int
+		hasTab   bool
+	)
+	s.mutateState(func(state map[string]any) {
+		sessions := sessionsOf(state)
+		entry, _ := sessions[sessionID].(map[string]any)
+		if entry == nil {
+			entry = map[string]any{}
 		}
-		sort.Slice(keys, func(i, j int) bool {
-			ei, _ := sessions[keys[i]].(map[string]any)
-			ej, _ := sessions[keys[j]].(map[string]any)
-			return floatField(ei, "touchedAt") < floatField(ej, "touchedAt")
-		})
-		for _, k := range keys[:len(keys)-20] {
-			if k != sessionID {
-				delete(sessions, k)
+		if cwd != "" {
+			entry["cwd"] = cwd
+		}
+		entry["touchedAt"] = nowUnix()
+		siteID = s.SessionSite(sessionID, entry)
+		entry["site"] = siteID
+		patience = PatienceFor(s.effortValue(sessionID, entry))
+		tabID, hasTab = intField(entry, "tabId")
+		sessions[sessionID] = entry
+		// Closed tabs leave dead entries; keep the file small. The current
+		// session was touched just now, so it is never the one dropped.
+		if len(sessions) > 20 {
+			keys := make([]string, 0, len(sessions))
+			for k := range sessions {
+				keys = append(keys, k)
+			}
+			sort.Slice(keys, func(i, j int) bool {
+				ei, _ := sessions[keys[i]].(map[string]any)
+				ej, _ := sessions[keys[j]].(map[string]any)
+				return floatField(ei, "touchedAt") < floatField(ej, "touchedAt")
+			})
+			for _, k := range keys[:len(keys)-20] {
+				if k != sessionID {
+					delete(sessions, k)
+				}
 			}
 		}
-	}
-	sessions[sessionID] = entry
-	// hands.py has no idea which thread it serves: the last turn's
-	// directory wins in the shared state file.
-	wd := strField(entry, "cwd")
-	if wd == "" {
-		wd, _ = os.Getwd()
-	}
-	state["sessions"] = sessions
-	state["hands"] = map[string]any{"cwd": wd, "sessionId": sessionID, "updatedAt": nowUnix()}
-	s.saveState(state)
+		// hands.py has no idea which thread it serves: the last turn's
+		// directory wins in the shared state file.
+		wd := strField(entry, "cwd")
+		if wd == "" {
+			wd, _ = os.Getwd()
+		}
+		state["sessions"] = sessions
+		state["hands"] = map[string]any{"cwd": wd, "sessionId": sessionID, "updatedAt": nowUnix()}
+	})
 
-	siteID := s.SessionSite(sessionID, entry)
-	entry["site"] = siteID
-	site := s.siteFor(sessionID)
-	patience := PatienceFor(s.effortValue(sessionID, entry))
+	site := s.siteByID(siteID)
 
-	if tabID, ok := intField(entry, "tabId"); ok && s.Driver != nil {
+	if hasTab && s.Driver != nil {
 		conv, err := turn.Attach(ctx, s.Driver, tabID, 20.0, site, sessionID)
 		if err == nil {
 			conv.Patience = patience
-			s.saveState(state)
 			return conv, false, nil
 		}
 		if errors.Is(err, turn.ErrTabClosed) {
 			s.logf("tab %d is gone (%v); opening a new chat", tabID, err)
-			delete(entry, "tabId")
-			delete(entry, "spoke")
-			sessions[sessionID] = entry
-			state["sessions"] = sessions
+			s.stateUpdate(sessionID, nil, []string{"tabId", "spoke"})
 			conv2, oerr := turn.Open(ctx, s.Driver, site, sessionID, false)
 			if oerr != nil {
 				return nil, true, oerr
 			}
 			conv2.Patience = patience
-			entry["tabId"] = conv2.TabID()
-			s.saveState(state)
+			s.stateUpdate(sessionID, map[string]any{"tabId": conv2.TabID()}, nil)
 			return conv2, true, nil
 		}
 		return nil, false, err
@@ -214,8 +216,7 @@ func (s *Server) conversationForReal(ctx context.Context, sessionID, cwd string)
 		return nil, false, err
 	}
 	conv2.Patience = patience
-	entry["tabId"] = conv2.TabID()
-	s.saveState(state)
+	s.stateUpdate(sessionID, map[string]any{"tabId": conv2.TabID()}, nil)
 	return conv2, false, nil
 }
 
