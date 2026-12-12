@@ -16,56 +16,18 @@ import (
 
 // registerRest adds the network, console, dialog, emulation and dia_* tools.
 func (s *Server) registerRest(srv *mcp.Server) {
-	mcp.AddTool(srv, &mcp.Tool{Name: "list_network_requests", Description: "List the network requests a page has made since you attached."},
-		func(_ context.Context, _ *mcp.CallToolRequest, in netListIn) (*mcp.CallToolResult, any, error) {
-			s.mu.Lock()
-			defer s.mu.Unlock()
-			out, err := s.listNetwork(in)
-			if err != nil {
-				return nil, nil, err
-			}
-			return textResult(out), nil, nil
-		})
+	addTextTool(srv, s, "list_network_requests", "List the network requests a page has made since you attached.", s.listNetwork)
 
-	mcp.AddTool(srv, &mcp.Tool{Name: "get_network_request", Description: "Show one captured request with headers and response body."},
-		func(_ context.Context, _ *mcp.CallToolRequest, in netGetIn) (*mcp.CallToolResult, any, error) {
-			s.mu.Lock()
-			defer s.mu.Unlock()
-			out, err := s.getNetwork(in)
-			if err != nil {
-				return nil, nil, err
-			}
-			return textResult(out), nil, nil
-		})
+	addTextTool(srv, s, "get_network_request", "Show one captured request with headers and response body.", s.getNetwork)
 
-	mcp.AddTool(srv, &mcp.Tool{Name: "list_console_messages", Description: "List console messages and JavaScript errors."},
-		func(_ context.Context, _ *mcp.CallToolRequest, in consoleListIn) (*mcp.CallToolResult, any, error) {
-			s.mu.Lock()
-			defer s.mu.Unlock()
-			out, err := s.listConsole(in)
-			if err != nil {
-				return nil, nil, err
-			}
-			return textResult(out), nil, nil
-		})
+	addTextTool(srv, s, "list_console_messages", "List console messages and JavaScript errors.", s.listConsole)
 
-	mcp.AddTool(srv, &mcp.Tool{Name: "get_console_message", Description: "Show one console message in full."},
-		func(_ context.Context, _ *mcp.CallToolRequest, in consoleGetIn) (*mcp.CallToolResult, any, error) {
-			s.mu.Lock()
-			defer s.mu.Unlock()
-			out, err := s.getConsole(in)
-			if err != nil {
-				return nil, nil, err
-			}
-			return textResult(out), nil, nil
-		})
+	addTextTool(srv, s, "get_console_message", "Show one console message in full.", s.getConsole)
 
-	mcp.AddTool(srv, &mcp.Tool{Name: "handle_dialog", Description: "Answer a JavaScript dialog that is blocking the page."},
-		func(_ context.Context, _ *mcp.CallToolRequest, in dialogIn) (*mcp.CallToolResult, any, error) {
-			s.mu.Lock()
-			defer s.mu.Unlock()
+	addTextTool(srv, s, "handle_dialog", "Answer a JavaScript dialog that is blocking the page.",
+		func(in dialogIn) (string, error) {
 			if _, err := s.usePage(in.PageID); err != nil {
-				return nil, nil, err
+				return "", err
 			}
 			action := in.Action
 			if action == "" {
@@ -76,40 +38,20 @@ func (s *Server) registerRest(srv *mcp.Server) {
 				params["promptText"] = *in.PromptText
 			}
 			if _, err := s.call(params, 20); err != nil {
-				return nil, nil, err
+				return "", err
 			}
-			return textResult(fmt.Sprintf("dialog %sed", action)), nil, nil
+			return fmt.Sprintf("dialog %sed", action), nil
 		})
 
-	mcp.AddTool(srv, &mcp.Tool{Name: "wait_for", Description: "Wait until any of the given strings appears on the page."},
-		func(_ context.Context, _ *mcp.CallToolRequest, in waitIn) (*mcp.CallToolResult, any, error) {
-			s.mu.Lock()
-			defer s.mu.Unlock()
-			out, err := s.waitFor(in)
-			if err != nil {
-				return nil, nil, err
-			}
-			return textResult(out), nil, nil
-		})
+	addTextTool(srv, s, "wait_for", "Wait until any of the given strings appears on the page.", s.waitFor)
 
-	mcp.AddTool(srv, &mcp.Tool{Name: "emulate", Description: "Emulate device and network conditions."},
-		func(_ context.Context, _ *mcp.CallToolRequest, in emulateIn) (*mcp.CallToolResult, any, error) {
-			s.mu.Lock()
-			defer s.mu.Unlock()
-			out, err := s.emulate(in)
-			if err != nil {
-				return nil, nil, err
-			}
-			return textResult(out), nil, nil
-		})
+	addTextTool(srv, s, "emulate", "Emulate device and network conditions.", s.emulate)
 
-	mcp.AddTool(srv, &mcp.Tool{Name: "resize_page", Description: "Set the page viewport size.\n\nDia rejects window resizing, so this emulates device metrics instead."},
-		func(_ context.Context, _ *mcp.CallToolRequest, in resizeIn) (*mcp.CallToolResult, any, error) {
-			s.mu.Lock()
-			defer s.mu.Unlock()
+	addTextTool(srv, s, "resize_page", "Set the page viewport size.\n\nDia rejects window resizing, so this emulates device metrics instead.",
+		func(in resizeIn) (string, error) {
 			pid, err := s.usePage(in.PageID)
 			if err != nil {
-				return nil, nil, err
+				return "", err
 			}
 			w, h := in.Width, in.Height
 			if w == 0 {
@@ -121,45 +63,34 @@ func (s *Server) registerRest(srv *mcp.Server) {
 			if _, err := s.cdp("Emulation.setDeviceMetricsOverride", map[string]any{
 				"width": w, "height": h, "deviceScaleFactor": 1, "mobile": false,
 			}, 0); err != nil {
-				return nil, nil, err
+				return "", err
 			}
-			return textResult(fmt.Sprintf("page %d viewport is now %dx%d", pid, w, h)), nil, nil
+			return fmt.Sprintf("page %d viewport is now %dx%d", pid, w, h), nil
 		})
 
-	mcp.AddTool(srv, &mcp.Tool{Name: "get_css_styles", Description: "Show the CSS rules that apply to an element."},
-		func(_ context.Context, _ *mcp.CallToolRequest, in cssIn) (*mcp.CallToolResult, any, error) {
-			s.mu.Lock()
-			defer s.mu.Unlock()
-			out, err := s.cssStyles(in)
-			if err != nil {
-				return nil, nil, err
-			}
-			return textResult(out), nil, nil
-		})
+	addTextTool(srv, s, "get_css_styles", "Show the CSS rules that apply to an element.", s.cssStyles)
 
-	mcp.AddTool(srv, &mcp.Tool{Name: "upload_file", Description: "Attach a local file to a file input element."},
-		func(_ context.Context, _ *mcp.CallToolRequest, in uploadIn) (*mcp.CallToolResult, any, error) {
-			s.mu.Lock()
-			defer s.mu.Unlock()
+	addTextTool(srv, s, "upload_file", "Attach a local file to a file input element.",
+		func(in uploadIn) (string, error) {
 			if _, err := s.usePage(in.PageID); err != nil {
-				return nil, nil, err
+				return "", err
 			}
 			if in.FilePath == "" {
-				return nil, nil, fmt.Errorf("file not found: %s", in.FilePath)
+				return "", fmt.Errorf("file not found: %s", in.FilePath)
 			}
 			if _, err := os.Stat(in.FilePath); err != nil {
-				return nil, nil, fmt.Errorf("file not found: %s", in.FilePath)
+				return "", fmt.Errorf("file not found: %s", in.FilePath)
 			}
 			backend, err := s.uidNode(in.UID)
 			if err != nil {
-				return nil, nil, err
+				return "", err
 			}
 			if _, err := s.cdp("DOM.setFileInputFiles", map[string]any{
 				"files": []string{in.FilePath}, "backendNodeId": backend,
 			}, 0); err != nil {
-				return nil, nil, err
+				return "", err
 			}
-			return textResult(fmt.Sprintf("attached %s to uid=%s", in.FilePath, in.UID)), nil, nil
+			return fmt.Sprintf("attached %s to uid=%s", in.FilePath, in.UID), nil
 		})
 
 	// Tools Dia cannot support, kept so the surface matches chrome-devtools-mcp.
@@ -194,17 +125,15 @@ func (s *Server) registerRest(srv *mcp.Server) {
 	}
 
 	// Extras beyond the chrome-devtools-mcp surface.
-	mcp.AddTool(srv, &mcp.Tool{Name: "dia_status", Description: "Diagnostics: attachment state, buffered traffic, page id map.\n\nNot part of chrome-devtools-mcp; useful when something looks wrong."},
-		func(_ context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, any, error) {
-			s.mu.Lock()
-			defer s.mu.Unlock()
+	addDataTool(srv, s, "dia_status", "Diagnostics: attachment state, buffered traffic, page id map.\n\nNot part of chrome-devtools-mcp; useful when something looks wrong.",
+		func(_ struct{}) (map[string]any, error) {
 			resAny, err := s.call(map[string]any{"type": "status"}, 20)
 			if err != nil {
-				return nil, nil, err
+				return nil, err
 			}
 			pages, err := s.refreshPages()
 			if err != nil {
-				return nil, nil, err
+				return nil, err
 			}
 			var attached any
 			if s.attachedTab != nil {
@@ -214,91 +143,47 @@ func (s *Server) registerRest(srv *mcp.Server) {
 			if s.current != nil {
 				selected = *s.current
 			}
-			out := map[string]any{
+			return map[string]any{
 				"attached_tab":  attached,
 				"selected_page": selected,
 				"pages":         pages,
 				"bridge":        resAny,
-			}
-			return nil, out, nil
+			}, nil
 		})
 
-	mcp.AddTool(srv, &mcp.Tool{Name: "dia_detach", Description: "Detach from the page and clear the debug banner.\n\nNot part of chrome-devtools-mcp. Call it when you are done so the user can open DevTools on that tab again."},
-		s.textTool(func() (string, error) {
-			s.attachedTab = nil
-			s.current = nil
-			s.uids = map[string]int64{}
-			_, err := s.call(map[string]any{"type": "detach"}, 20)
-			if err != nil {
-				return "", err
-			}
-			return "detached", nil
-		}))
+	addTextTool(srv, s, "dia_detach", "Detach from the page and clear the debug banner.\n\nNot part of chrome-devtools-mcp. Call it when you are done so the user can open DevTools on that tab again.",
+		func(_ struct{}) (string, error) { return s.callDetachLocked() })
 
-	mcp.AddTool(srv, &mcp.Tool{Name: "dia_dom", Description: "Drive a tab WITHOUT the debugger, for tabs where attach fails (WhatsApp Web, or any tab another extension's frame is in). Runs the extension's dom_<action> command."},
-		func(_ context.Context, _ *mcp.CallToolRequest, in domIn) (*mcp.CallToolResult, any, error) {
-			s.mu.Lock()
-			defer s.mu.Unlock()
-			out, err := s.domAction(in)
-			if err != nil {
-				return nil, nil, err
-			}
-			return nil, out, nil
-		})
+	addDataTool(srv, s, "dia_dom", "Drive a tab WITHOUT the debugger, for tabs where attach fails (WhatsApp Web, or any tab another extension's frame is in). Runs the extension's dom_<action> command.", s.domAction)
 
-	mcp.AddTool(srv, &mcp.Tool{Name: "dia_claim", Description: "Take a page of this session's own, and own it until `dia_release`.\n\nWith `tab_id`, attach to that tab. It must already be one of ours (`dia_list_tabs` marks ours `ours: true`): the extension refuses a tab this server did not open, and nothing here sends `force`. Without `tab_id`, the extension opens a tab - on `url`, or on its own blank shell - inside the session's window, attaches to it, and hands back where it landed.\n\nCall it at the start of the work, and `dia_close_session` at the end: a page claimed and never released outlives the session that opened it."},
-		func(_ context.Context, _ *mcp.CallToolRequest, in claimIn) (*mcp.CallToolResult, any, error) {
-			s.mu.Lock()
-			defer s.mu.Unlock()
-			out, err := s.claim(in)
-			if err != nil {
-				return nil, nil, err
-			}
-			return nil, out, nil
-		})
+	addDataTool(srv, s, "dia_claim", "Take a page of this session's own, and own it until `dia_release`.\n\nWith `tab_id`, attach to that tab. It must already be one of ours (`dia_list_tabs` marks ours `ours: true`): the extension refuses a tab this server did not open, and nothing here sends `force`. Without `tab_id`, the extension opens a tab - on `url`, or on its own blank shell - inside the session's window, attaches to it, and hands back where it landed.\n\nCall it at the start of the work, and `dia_close_session` at the end: a page claimed and never released outlives the session that opened it.", s.claim)
 
-	mcp.AddTool(srv, &mcp.Tool{Name: "dia_release", Description: "Give back every page this session opened, and the window it borrowed.\n\nOnly the caller's own tabs close: every command carries this process's agent id (stamped in `_bridge`), and the extension looks the tabs up by it (`extension/owners.js`). Another session's tab and a tab no one claimed are left alone.\n\n`unattributed` names owned tabs this call could not close because no live owner holds them - normally a leftover of a worker restart. It is returned whenever it is non-empty, including on a refused window, so a session never reads `closed: []` as \"nothing of mine is open\" while its tabs are still there.\n\n`include_recovered=True` also closes the tabs a worker restart re-owned under the reserved `recovered` id. It is opt-in and explicit: the default release never closes such a tab, and no setting of this flag reaches another live agent's tab. Only pass it when those leftovers in the shared window are the ones you mean to clear.\n\nThe window is named too, and only one this session borrowed. Call it when the work is done. Twice is harmless - the second call closes nothing and says so - and a session that claimed nothing releases nothing without raising."},
-		func(_ context.Context, _ *mcp.CallToolRequest, in releaseIn) (*mcp.CallToolResult, any, error) {
-			s.mu.Lock()
-			defer s.mu.Unlock()
-			out, err := s.release(in.IncludeRecovered)
-			if err != nil {
-				return nil, nil, err
-			}
-			return nil, out, nil
-		})
+	addDataTool(srv, s, "dia_release", "Give back every page this session opened, and the window it borrowed.\n\nOnly the caller's own tabs close: every command carries this process's agent id (stamped in `_bridge`), and the extension looks the tabs up by it (`extension/owners.js`). Another session's tab and a tab no one claimed are left alone.\n\n`unattributed` names owned tabs this call could not close because no live owner holds them - normally a leftover of a worker restart. It is returned whenever it is non-empty, including on a refused window, so a session never reads `closed: []` as \"nothing of mine is open\" while its tabs are still there.\n\n`include_recovered=True` also closes the tabs a worker restart re-owned under the reserved `recovered` id. It is opt-in and explicit: the default release never closes such a tab, and no setting of this flag reaches another live agent's tab. Only pass it when those leftovers in the shared window are the ones you mean to clear.\n\nThe window is named too, and only one this session borrowed. Call it when the work is done. Twice is harmless - the second call closes nothing and says so - and a session that claimed nothing releases nothing without raising.",
+		func(in releaseIn) (map[string]any, error) { return s.release(in.IncludeRecovered) })
 
-	mcp.AddTool(srv, &mcp.Tool{Name: "dia_close_session", Description: "End the session's page hands: release its tabs, then detach. Call it last.\n\nIt closes only the tabs this process opened - another session's tabs are never touched, because the agent id travels with every command - and then detaches so the user can open DevTools on the tab again. What was closed is returned. The reply is the release answer itself, so the caller also sees `windowRemoved`, any refusal reason (`why`, `sharedWith`) and `unattributed` leftovers it could not close."},
-		func(_ context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, any, error) {
-			s.mu.Lock()
-			defer s.mu.Unlock()
+	addDataTool(srv, s, "dia_close_session", "End the session's page hands: release its tabs, then detach. Call it last.\n\nIt closes only the tabs this process opened - another session's tabs are never touched, because the agent id travels with every command - and then detaches so the user can open DevTools on the tab again. What was closed is returned. The reply is the release answer itself, so the caller also sees `windowRemoved`, any refusal reason (`why`, `sharedWith`) and `unattributed` leftovers it could not close.",
+		func(_ struct{}) (map[string]any, error) {
 			released, err := s.release(false)
 			if err != nil {
-				return nil, nil, err
+				return nil, err
 			}
 			if _, err := s.callDetachLocked(); err != nil {
-				return nil, nil, err
+				return nil, err
 			}
 			released["detached"] = "detached"
-			return nil, released, nil
+			return released, nil
 		})
 
-	mcp.AddTool(srv, &mcp.Tool{Name: "dia_cdp", Description: "Send a raw CDP command to the selected page.\n\nNot part of chrome-devtools-mcp. Escape hatch for anything the tools above do not cover."},
-		func(_ context.Context, _ *mcp.CallToolRequest, in cdpIn) (*mcp.CallToolResult, any, error) {
-			s.mu.Lock()
-			defer s.mu.Unlock()
+	addDataTool(srv, s, "dia_cdp", "Send a raw CDP command to the selected page.\n\nNot part of chrome-devtools-mcp. Escape hatch for anything the tools above do not cover.",
+		func(in cdpIn) (map[string]any, error) {
 			if _, err := s.usePage(nil); err != nil {
-				return nil, nil, err
+				return nil, err
 			}
 			params := in.Params
 			if params == nil {
 				params = map[string]any{}
 			}
-			res, err := s.cdp(in.Method, params, 0)
-			if err != nil {
-				return nil, nil, err
-			}
-			return nil, res, nil
+			return s.cdp(in.Method, params, 0)
 		})
 }
 
@@ -548,6 +433,50 @@ func intList(v any) []int64 {
 	return out
 }
 
+type indexedRecord struct {
+	idx int64
+	rec map[string]any
+}
+
+func filterAndPaginate(records []map[string]any, field string, types []string, pageSize, pageIdx int64) (window []indexedRecord, start int64, total int) {
+	indexed := make([]indexedRecord, 0, len(records))
+	for i, r := range records {
+		indexed = append(indexed, indexedRecord{idx: int64(i + 1), rec: r})
+	}
+	if len(types) > 0 {
+		wanted := make(map[string]bool, len(types))
+		for _, t := range types {
+			wanted[strings.ToLower(t)] = true
+		}
+		filtered := make([]indexedRecord, 0, len(indexed))
+		for _, p := range indexed {
+			if wanted[strings.ToLower(strAny(p.rec[field]))] {
+				filtered = append(filtered, p)
+			}
+		}
+		indexed = filtered
+	}
+	total = len(indexed)
+	if total == 0 {
+		return nil, 0, 0
+	}
+	if pageSize <= 0 {
+		pageSize = 20
+	}
+	if pageIdx < 0 {
+		pageIdx = 0
+	}
+	if pageIdx <= (int64(total)-1)/pageSize {
+		start = pageIdx * pageSize
+		end := int64(total)
+		if end-start > pageSize {
+			end = start + pageSize
+		}
+		window = indexed[start:end]
+	}
+	return window, start, total
+}
+
 func (s *Server) listNetwork(in netListIn) (string, error) {
 	pid, err := s.usePage(in.PageID)
 	if err != nil {
@@ -559,62 +488,24 @@ func (s *Server) listNetwork(in netListIn) (string, error) {
 	}
 	res, _ := resAny.(map[string]any)
 	allReqs, _ := res["requests"].([]any)
-	ids := make([]string, len(allReqs))
-	for i, r := range allReqs {
+	reqs := make([]map[string]any, 0, len(allReqs))
+	ids := make([]string, 0, len(allReqs))
+	for _, r := range allReqs {
 		if m, ok := r.(map[string]any); ok {
-			ids[i] = strAny(m["requestId"])
+			reqs = append(reqs, m)
+			ids = append(ids, strAny(m["requestId"]))
 		}
 	}
 	s.netIDs[pid] = ids
-	type pair struct {
-		idx int64
-		rec map[string]any
-	}
-	indexed := []pair{}
-	for i, r := range allReqs {
-		if m, ok := r.(map[string]any); ok {
-			indexed = append(indexed, pair{int64(i + 1), m})
-		}
-	}
-	if len(in.Types) > 0 {
-		wanted := map[string]bool{}
-		for _, t := range in.Types {
-			wanted[strings.ToLower(t)] = true
-		}
-		filtered := []pair{}
-		for _, p := range indexed {
-			if wanted[strings.ToLower(strAny(p.rec["type"]))] {
-				filtered = append(filtered, p)
-			}
-		}
-		indexed = filtered
-	}
-	if len(indexed) == 0 {
+	window, start, total := filterAndPaginate(reqs, "type", in.Types, in.PageSize, in.PageIdx)
+	if total == 0 {
 		return "## Network requests\n(none captured yet; reload the page after attaching)", nil
-	}
-	pageSize := in.PageSize
-	if pageSize <= 0 {
-		pageSize = 20
-	}
-	pageIdx := in.PageIdx
-	if pageIdx < 0 {
-		pageIdx = 0
-	}
-	var start int64
-	var window []pair
-	if pageIdx <= (int64(len(indexed))-1)/pageSize {
-		start = pageIdx * pageSize
-		end := int64(len(indexed))
-		if end-start > pageSize {
-			end = start + pageSize
-		}
-		window = indexed[start:end]
 	}
 	var header string
 	if len(window) == 0 {
-		header = fmt.Sprintf("## Network requests (showing 0 of %d)", len(indexed))
+		header = fmt.Sprintf("## Network requests (showing 0 of %d)", total)
 	} else {
-		header = fmt.Sprintf("## Network requests (showing %d-%d of %d)", start+1, start+int64(len(window)), len(indexed))
+		header = fmt.Sprintf("## Network requests (showing %d-%d of %d)", start+1, start+int64(len(window)), total)
 	}
 	lines := []string{header}
 	for _, p := range window {
@@ -709,68 +600,30 @@ func (s *Server) listConsole(in consoleListIn) (string, error) {
 	}
 	res, _ := resAny.(map[string]any)
 	entriesAny, _ := res["entries"].([]any)
-	entries := []map[string]any{}
+	entries := make([]map[string]any, 0, len(entriesAny))
 	for _, e := range entriesAny {
 		if m, ok := e.(map[string]any); ok {
 			entries = append(entries, m)
 		}
 	}
 	s.consoleIDs[pid] = entries
-	type pair struct {
-		idx   int64
-		entry map[string]any
-	}
-	indexed := []pair{}
-	for i, e := range entries {
-		indexed = append(indexed, pair{int64(i + 1), e})
-	}
-	if len(in.Types) > 0 {
-		wanted := map[string]bool{}
-		for _, t := range in.Types {
-			wanted[strings.ToLower(t)] = true
-		}
-		filtered := []pair{}
-		for _, p := range indexed {
-			if wanted[strings.ToLower(strAny(p.entry["level"]))] {
-				filtered = append(filtered, p)
-			}
-		}
-		indexed = filtered
-	}
-	if len(indexed) == 0 {
+	window, start, total := filterAndPaginate(entries, "level", in.Types, in.PageSize, in.PageIdx)
+	if total == 0 {
 		return "## Console messages\n(none)", nil
-	}
-	pageSize := in.PageSize
-	if pageSize <= 0 {
-		pageSize = 20
-	}
-	pageIdx := in.PageIdx
-	if pageIdx < 0 {
-		pageIdx = 0
-	}
-	var start int64
-	var window []pair
-	if pageIdx <= (int64(len(indexed))-1)/pageSize {
-		start = pageIdx * pageSize
-		end := int64(len(indexed))
-		if end-start > pageSize {
-			end = start + pageSize
-		}
-		window = indexed[start:end]
 	}
 	var header string
 	if len(window) == 0 {
-		header = fmt.Sprintf("## Console messages (showing 0 of %d)", len(indexed))
+		header = fmt.Sprintf("## Console messages (showing 0 of %d)", total)
 	} else {
-		header = fmt.Sprintf("## Console messages (showing %d-%d of %d)", start+1, start+int64(len(window)), len(indexed))
+		header = fmt.Sprintf("## Console messages (showing %d-%d of %d)", start+1, start+int64(len(window)), total)
 	}
 	lines := []string{header}
 	for _, p := range window {
-		text := strAny(p.entry["text"])
+		text := strAny(p.rec["text"])
 		if r := []rune(text); len(r) > 300 {
 			text = string(r[:300])
 		}
-		lines = append(lines, fmt.Sprintf("msgid=%d [%s] %s", p.idx, strAny(p.entry["level"]), text))
+		lines = append(lines, fmt.Sprintf("msgid=%d [%s] %s", p.idx, strAny(p.rec["level"]), text))
 	}
 	return strings.Join(lines, "\n"), nil
 }
