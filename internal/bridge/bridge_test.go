@@ -3,15 +3,19 @@ package bridge
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 const testToken = "test-token"
@@ -471,3 +475,375 @@ func TestMissingTokenFailsClosed(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 }
+
+func TestWalkUpForSkipsDirectories(t *testing.T) {
+	t.Setenv("DIA_BRIDGE_TOKEN_PATH", "")
+	root := t.TempDir()
+	realTok := filepath.Join(root, ".bridge-token")
+	if err := os.WriteFile(realTok, []byte("root-secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	child := filepath.Join(root, "sub", "nested")
+	if err := os.MkdirAll(filepath.Join(child, ".bridge-token"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Chdir(child)
+	got := DefaultTokenPath()
+	wantEval, _ := filepath.EvalSymlinks(realTok)
+	gotEval, _ := filepath.EvalSymlinks(got)
+	if gotEval != wantEval {
+		t.Fatalf("DefaultTokenPath = %q, want %q (must skip directory named .bridge-token)", got, realTok)
+	}
+}
+
+func TestDefaultTokenPathAndLoadToken(t *testing.T) {
+	t.Run("LoadToken trims whitespace and fails closed on missing or empty", func(t *testing.T) {
+		dir := t.TempDir()
+		valid := filepath.Join(dir, ".bridge-token")
+		if err := os.WriteFile(valid, []byte("  abc-123 \n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		tok, err := LoadToken(valid)
+		if err != nil || tok != "abc-123" {
+			t.Fatalf("LoadToken valid = (%q, %v)", tok, err)
+		}
+
+		empty := filepath.Join(dir, "empty-token")
+		if err := os.WriteFile(empty, []byte("  \n\t "), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LoadToken(empty); err == nil {
+			t.Fatal("LoadToken on whitespace-only file must fail")
+		}
+		if _, err := LoadToken(filepath.Join(dir, "nonexistent")); err == nil {
+			t.Fatal("LoadToken on missing file must fail")
+		}
+	})
+
+	t.Run("DefaultTokenPath respects DIA_BRIDGE_TOKEN_PATH", func(t *testing.T) {
+		custom := filepath.Join(t.TempDir(), "custom-token")
+		t.Setenv("DIA_BRIDGE_TOKEN_PATH", custom)
+		if got := DefaultTokenPath(); got != custom {
+			t.Fatalf("DefaultTokenPath = %q, want %q", got, custom)
+		}
+	})
+
+	t.Run("DefaultTokenPath walks up from cwd", func(t *testing.T) {
+		t.Setenv("DIA_BRIDGE_TOKEN_PATH", "")
+		root := t.TempDir()
+		tokFile := filepath.Join(root, ".bridge-token")
+		if err := os.WriteFile(tokFile, []byte("tok"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		sub := filepath.Join(root, "a", "b")
+		if err := os.MkdirAll(sub, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Chdir(sub)
+		got := DefaultTokenPath()
+		// Compare via EvalSymlinks in case /tmp is a symlink on some systems.
+		wantEval, _ := filepath.EvalSymlinks(tokFile)
+		gotEval, _ := filepath.EvalSymlinks(got)
+		if gotEval != wantEval {
+			t.Fatalf("DefaultTokenPath = %q (eval %q), want %q", got, gotEval, wantEval)
+		}
+	})
+
+	t.Run("DefaultTokenPath falls back to cwd/.bridge-token when absent", func(t *testing.T) {
+		t.Setenv("DIA_BRIDGE_TOKEN_PATH", "")
+		dir := t.TempDir()
+		t.Chdir(dir)
+		got := DefaultTokenPath()
+		if filepath.Base(got) != ".bridge-token" {
+			t.Fatalf("DefaultTokenPath = %q, want base .bridge-token", got)
+		}
+	})
+}
+
+func TestReportAndEventsCapAndUTF8Log(t *testing.T) {
+	var logBuf bytes.Buffer
+	s, err := New(Config{
+		Token:     testToken,
+		AckWait:   500 * time.Millisecond,
+		QueueWait: 2 * time.Second,
+		Out:       &logBuf,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewUnstartedServer(s.Handler())
+	ts.Config.ConnContext = s.ConnContext
+	ts.Start()
+	t.Cleanup(func() { ts.Close(); s.Close() })
+	f := &fixture{srv: s, ts: ts, port: ts.Listener.Addr().String(),
+		client: &http.Client{Transport: &http.Transport{Proxy: nil}}}
+
+	// Unauthenticated GET /events and POST /report are refused.
+	if code, _ := f.get("/events", ""); code != http.StatusForbidden {
+		t.Fatalf("GET /events without token = %d, want 403", code)
+	}
+	if code, _, err := f.postErr("/report", map[string]any{"n": 0}, "wrong"); err != nil || code != http.StatusForbidden {
+		t.Fatalf("POST /report bad token = %d err=%v, want 403", code, err)
+	}
+
+	// Send 65 events; s.events must stay capped at the latest 50.
+	for i := 1; i <= 65; i++ {
+		code, m := f.post(t, "/report", map[string]any{"seq": i})
+		if code != http.StatusOK || !truthy(m["ok"]) {
+			t.Fatalf("POST /report %d: code=%d m=%v", i, code, m)
+		}
+	}
+
+	s.mu.Lock()
+	internalLen := len(s.events)
+	s.mu.Unlock()
+	if internalLen != 50 {
+		t.Fatalf("internal s.events len = %d, want 50 (capped)", internalLen)
+	}
+
+	code, evResp := f.get("/events", testToken)
+	if code != http.StatusOK {
+		t.Fatalf("GET /events code = %d", code)
+	}
+	evs, ok := evResp["events"].([]any)
+	if !ok || len(evs) != 50 {
+		t.Fatalf("GET /events len = %d (ok=%v), want 50", len(evs), ok)
+	}
+	first := evs[0].(map[string]any)["seq"].(float64)
+	last := evs[49].(map[string]any)["seq"].(float64)
+	if first != 16 || last != 65 {
+		t.Fatalf("events range = [%v..%v], want [16..65]", first, last)
+	}
+
+	// Multi-byte UTF-8 payload crossing the 200-byte preview boundary must stay valid UTF-8.
+	logBuf.Reset()
+	longMsg := strings.Repeat("a", 190) + strings.Repeat("😀", 10)
+	f.post(t, "/report", map[string]any{"msg": longMsg})
+	line := strings.TrimSpace(logBuf.String())
+	if !strings.HasPrefix(line, "[event] ") {
+		t.Fatalf("log line = %q, want [event] prefix", line)
+	}
+	preview := strings.TrimPrefix(line, "[event] ")
+	if len(preview) > 200 || !utf8.ValidString(preview) {
+		t.Fatalf("log preview len=%d valid=%v preview=%q", len(preview), utf8.ValidString(preview), preview)
+	}
+}
+
+func TestReportCallsOnEventCallback(t *testing.T) {
+	var got map[string]any
+	s, err := New(Config{
+		Token: testToken,
+		Out:   io.Discard,
+		OnEvent: func(payload map[string]any) {
+			got = payload
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(s.Handler())
+	t.Cleanup(func() { ts.Close(); s.Close() })
+	f := &fixture{srv: s, ts: ts, port: ts.Listener.Addr().String(),
+		client: &http.Client{Transport: &http.Transport{Proxy: nil}}}
+
+	code, m := f.post(t, "/report", map[string]any{"kind": "attached"})
+	if code != http.StatusOK || !truthy(m["ok"]) {
+		t.Fatalf("code=%d m=%v", code, m)
+	}
+	if got["kind"] != "attached" {
+		t.Fatalf("OnEvent payload = %v", got)
+	}
+}
+
+func TestRequestNegativeTimeoutFallsBackToCallWait(t *testing.T) {
+	s, err := New(Config{
+		Token:     testToken,
+		AckWait:   500 * time.Millisecond,
+		QueueWait: 2 * time.Second,
+		CallWait:  2 * time.Second,
+		Out:       io.Discard,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewUnstartedServer(s.Handler())
+	ts.Config.ConnContext = s.ConnContext
+	ts.Start()
+	t.Cleanup(func() { ts.Close(); s.Close() })
+	f := &fixture{srv: s, ts: ts, port: ts.Listener.Addr().String(),
+		client: &http.Client{Transport: &http.Transport{Proxy: nil}}}
+
+	// Poller answers after 150ms; negative timeout must fall back to CallWait (2s), not time out immediately.
+	f.livePoller(true, 150*time.Millisecond)
+	code, res := f.post(t, "/request", map[string]any{
+		"cmd":     map[string]any{"type": "status"},
+		"timeout": -5.0,
+	})
+	if code != http.StatusOK || !truthy(res["ok"]) || res["result"] != "status" {
+		t.Fatalf("negative timeout should fall back to CallWait: code=%d res=%v", code, res)
+	}
+}
+
+func TestRequestReloadRefusedWhenInflight(t *testing.T) {
+	f := newFixture(t, 2*time.Second, 2*time.Second)
+
+	// Put one command inflight by letting a poller take it without posting a result yet.
+	go f.postErr2("/request", map[string]any{
+		"cmd": map[string]any{"type": "status"}, "timeout": 3.0,
+	})
+	poller := f.rawPoll("/cmd")
+	defer poller.Close()
+	_, taken := readResponse(t, poller)
+
+	// Reload without force must be refused with 409 Conflict.
+	code, m := f.post(t, "/request", map[string]any{
+		"cmd": map[string]any{"type": "reload_extension"}, "timeout": 1.0,
+	})
+	if code != http.StatusConflict || truthy(m["ok"]) || !strings.Contains(asString(m["error"]), "inflight") {
+		t.Fatalf("reload without force: code=%d res=%v, want 409 conflict", code, m)
+	}
+
+	// Reload with force:true is allowed (not 409).
+	f.livePoller(false, 50*time.Millisecond)
+	code2, m2 := f.post(t, "/request", map[string]any{
+		"cmd": map[string]any{"type": "reload_extension", "force": true}, "timeout": 2.0,
+	})
+	if code2 != http.StatusOK || !truthy(m2["ok"]) {
+		t.Fatalf("reload with force: code=%d res=%v", code2, m2)
+	}
+
+	// Finish the original inflight command cleanly.
+	f.postErr2("/result", map[string]any{"id": taken["id"], "ok": true})
+}
+
+func TestResultTTLEviction(t *testing.T) {
+	s, err := New(Config{
+		Token:     testToken,
+		ResultTTL: 40 * time.Millisecond,
+		Out:       io.Discard,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(s.Handler())
+	t.Cleanup(func() { ts.Close(); s.Close() })
+	f := &fixture{srv: s, ts: ts, port: ts.Listener.Addr().String(),
+		client: &http.Client{Transport: &http.Transport{Proxy: nil}}}
+
+	f.post(t, "/result", map[string]any{"id": "old-id", "ok": true})
+	time.Sleep(60 * time.Millisecond)
+	f.post(t, "/result", map[string]any{"id": "new-id", "ok": true})
+
+	s.mu.Lock()
+	_, oldStillPresent := s.results["old-id"]
+	_, oldAtPresent := s.resultAt["old-id"]
+	_, newPresent := s.results["new-id"]
+	s.mu.Unlock()
+
+	if oldStillPresent || oldAtPresent {
+		t.Fatalf("expired result old-id was not evicted (results=%v resultAt=%v)", oldStillPresent, oldAtPresent)
+	}
+	if !newPresent {
+		t.Fatal("fresh result new-id missing")
+	}
+}
+
+func TestServerConfigAndHTTPServer(t *testing.T) {
+	s, err := New(Config{Token: testToken, Addr: "127.0.0.1:0", Out: io.Discard})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	cfg := s.Config()
+	if cfg.Token != testToken || cfg.Addr != "127.0.0.1:0" || cfg.CallWait != CallWait {
+		t.Fatalf("Config() = %+v", cfg)
+	}
+
+	hs := s.HTTPServer()
+	if hs.Addr != "127.0.0.1:0" || hs.Handler == nil || hs.ConnContext == nil {
+		t.Fatalf("HTTPServer() = %+v", hs)
+	}
+}
+
+func TestServeContextBindAndCancellation(t *testing.T) {
+	t.Run("binds and shuts down cleanly on context cancel", func(t *testing.T) {
+		var out bytes.Buffer
+		// Point BaseURL at a port that is not serving /health so alreadyServing() returns false.
+		s, err := New(Config{
+			Token:   testToken,
+			Addr:    "127.0.0.1:0",
+			BaseURL: "http://127.0.0.1:1",
+			Out:     &out,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() {
+			done <- s.ServeContext(ctx)
+		}()
+		time.Sleep(80 * time.Millisecond)
+		cancel()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("ServeContext returned err=%v, want nil on cancel", err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("ServeContext did not exit after cancel")
+		}
+		if !strings.Contains(out.String(), "bridge on ") {
+			t.Fatalf("out = %q", out.String())
+		}
+	})
+
+	t.Run("bind failure returns error and logs message", func(t *testing.T) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+
+		var out bytes.Buffer
+		s, err := New(Config{
+			Token:   testToken,
+			Addr:    ln.Addr().String(),
+			BaseURL: "http://127.0.0.1:1",
+			Out:     &out,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.ServeContext(context.Background()); err == nil {
+			t.Fatal("ServeContext on occupied port must return error")
+		}
+		if !strings.Contains(out.String(), "could not bind") {
+			t.Fatalf("out = %q, want 'could not bind'", out.String())
+		}
+	})
+}
+
+func TestPackageServe(t *testing.T) {
+	dir := t.TempDir()
+	tokPath := filepath.Join(dir, ".bridge-token")
+	if err := os.WriteFile(tokPath, []byte("pkg-serve-tok\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DIA_BRIDGE_TOKEN_PATH", tokPath)
+
+	if err := Serve(context.Background(), []string{"help"}); err != nil {
+		t.Fatalf("Serve(help) = %v, want nil", err)
+	}
+	if err := Serve(context.Background(), []string{"not-a-mode"}); err == nil || !strings.Contains(err.Error(), "exited with code 2") {
+		t.Fatalf("Serve(not-a-mode) = %v, want exit code 2 error", err)
+	}
+
+	t.Setenv("DIA_BRIDGE_TOKEN_PATH", filepath.Join(dir, "missing-token"))
+	if err := Serve(context.Background(), nil); err == nil {
+		t.Fatal("Serve(nil) with missing token must fail closed")
+	}
+}
+

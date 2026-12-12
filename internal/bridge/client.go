@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/jayptl-me/handcium/internal/bridgecommand"
 )
@@ -45,10 +46,11 @@ func (s *Server) Post(path string, payload map[string]any, timeout time.Duration
 		return map[string]any{"ok": false, "error": err.Error()}
 	}
 	defer resp.Body.Close()
-	data, _ := io.ReadAll(resp.Body)
+	data, readErr := io.ReadAll(resp.Body)
 	var m map[string]any
-	if len(bytes.TrimSpace(data)) > 0 {
-		_ = json.Unmarshal(data, &m)
+	var unmarshalErr error
+	if readErr == nil && len(bytes.TrimSpace(data)) > 0 {
+		unmarshalErr = json.Unmarshal(data, &m)
 	}
 	if resp.StatusCode >= 400 {
 		if m == nil {
@@ -61,6 +63,12 @@ func (s *Server) Post(path string, payload map[string]any, timeout time.Duration
 			m["error"] = fmt.Sprintf("bridge refused the request (HTTP %d)", resp.StatusCode)
 		}
 		return m
+	}
+	if readErr != nil {
+		return map[string]any{"ok": false, "error": readErr.Error()}
+	}
+	if unmarshalErr != nil {
+		return map[string]any{"ok": false, "error": unmarshalErr.Error()}
 	}
 	if m == nil {
 		m = map[string]any{}
@@ -122,10 +130,16 @@ func indentJSON(v any) string {
 }
 
 func truncate(s string, n int) string {
-	if len(s) > n {
-		return s[:n]
+	if n <= 0 {
+		return ""
 	}
-	return s
+	if len(s) <= n {
+		return s
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
 }
 
 // Main is the bridge CLI: serve | cmd <type> [json] | shot [file] | eval <expr>.
@@ -208,6 +222,10 @@ func Main(args []string, cfg Config, stdout, stderr io.Writer) int {
 		b64 := ""
 		if result, ok := res["result"].(map[string]any); ok {
 			b64 = asString(result["base64"])
+		}
+		if strings.TrimSpace(b64) == "" {
+			fmt.Fprintln(out, string(marshalJSON(res)))
+			return 1
 		}
 		raw, derr := base64.StdEncoding.DecodeString(b64)
 		if derr != nil {
