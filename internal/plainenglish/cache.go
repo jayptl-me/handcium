@@ -3,12 +3,13 @@ package plainenglish
 import (
 	"bytes"
 	"encoding/json"
-	"fmt"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+
+	"github.com/jayptl-me/handcium/internal/sysutil"
 )
 
 // SiteKey is scheme+host+path, query/fragment/trailing slash stripped,
@@ -178,11 +179,7 @@ func (c *Cache) writeLocked() error {
 			return err
 		}
 	}
-	tmp := fmt.Sprintf("%s.tmp-%d", c.Path, os.Getpid())
-	if err := os.WriteFile(tmp, buf.Bytes(), 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, c.Path)
+	return sysutil.WriteFileAtomic(c.Path, buf.Bytes(), 0o600)
 }
 
 // Remember records that intent on site meant ref. Newest entry wins.

@@ -19,6 +19,7 @@ import (
 
 	"github.com/jayptl-me/handcium/handcium/core"
 	"github.com/jayptl-me/handcium/handcium/sites"
+	"github.com/jayptl-me/handcium/internal/sysutil"
 )
 
 // Timing knobs, measured on the live page (27 Nov 2026). A site may carry
@@ -171,14 +172,6 @@ func isFrozen(err error) bool {
 	return err != nil && strings.Contains(err.Error(), FrozenMarker)
 }
 
-func truncateRunes(s string, n int) string {
-	r := []rune(s)
-	if len(r) <= n {
-		return s
-	}
-	return string(r[:n])
-}
-
 // Flat collapses whitespace runs, for comparing what we typed with what
 // landed (the composer adds newlines; a literal check fails on nothing).
 func Flat(text string) string { return strings.Join(strings.Fields(text), " ") }
@@ -188,7 +181,7 @@ func Landed(text, draft string, take int) bool {
 	if take <= 0 {
 		take = 24
 	}
-	head := truncateRunes(Flat(text), take)
+	head := sysutil.TruncateRunes(Flat(text), take)
 	return head != "" && strings.Contains(Flat(draft), head)
 }
 
@@ -395,7 +388,7 @@ func (c *Conversation) Boot(ctx context.Context, limitS float64) error {
 func (c *Conversation) Wake(ctx context.Context, settleS float64) bool {
 	if err := c.Tab.Reload(ctx); err != nil {
 		logf("wake: the tab would not reload (%v)", err)
-		Stuck.Note(c.Session, "reload", false, truncateRunes(err.Error(), 160))
+		Stuck.Note(c.Session, "reload", false, sysutil.TruncateRunes(err.Error(), 160))
 		return false
 	}
 	Stuck.Note(c.Session, "reload", true, "")
@@ -444,7 +437,7 @@ func (c *Conversation) ChatTitle(ctx context.Context) string {
 		}
 		s = s2
 	}
-	return truncateRunes(s.Title, 1024)
+	return sysutil.TruncateRunes(s.Title, 1024)
 }
 
 func completionOf(site *sites.Site) string {

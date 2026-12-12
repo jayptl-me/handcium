@@ -7,6 +7,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/jayptl-me/handcium/internal/sysutil"
 )
 
 // State is state.json: which tab belongs to which T3 session (T3 spawns a
@@ -43,7 +45,6 @@ func (s *Server) saveState(state map[string]any) {
 	if dir := filepath.Dir(path); dir != "" && dir != "." {
 		_ = os.MkdirAll(dir, 0o700)
 	}
-	tmp := path + ".tmp"
 	if existing, err := os.ReadFile(path); err == nil {
 		_ = os.WriteFile(path+".bak", existing, 0o600)
 	}
@@ -52,11 +53,7 @@ func (s *Server) saveState(state map[string]any) {
 		s.logf("could not write state.json: %v", err)
 		return
 	}
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		s.logf("could not write state.json: %v", err)
-		return
-	}
-	if err := os.Rename(tmp, path); err != nil {
+	if err := sysutil.WriteFileAtomic(path, data, 0o600); err != nil {
 		s.logf("could not write state.json: %v", err)
 	}
 }
@@ -297,7 +294,11 @@ func (s *Server) currentModel(sess *Session, site string) string {
 	if sess != nil && sess.Model != "" {
 		return sess.Model
 	}
-	return s.sessionValue(nil, site)
+	var entry map[string]any
+	if sess != nil {
+		entry = entryOf(s.loadState(), sess.ID)
+	}
+	return s.sessionValue(entry, site)
 }
 
 // siteOrder is the picker order across sites: ChatGPT first (the
