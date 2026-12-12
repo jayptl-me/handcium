@@ -134,35 +134,9 @@ func sessionFrom(ctx context.Context) SessionCtx {
 	return SessionCtx{}
 }
 
-// Process-wide fallback for callers with no context (the MCP server wraps
-// these per call). Not goroutine-scoped: prefer WithContext.
-var (
-	fallbackCWD     atomic.Value // string
-	fallbackSession atomic.Value // string
-)
-
-// SetWorkingDir scopes this process's hands to one folder ("" clears).
-func SetWorkingDir(path string) {
-	real := ""
-	if path != "" {
-		if r, err := realPath(path); err == nil {
-			if st, err := os.Stat(r); err == nil && st.IsDir() {
-				real = r
-			}
-		}
-	}
-	fallbackCWD.Store(real)
-}
-
-// SetSession says which thread this process serves.
-func SetSession(id string) { fallbackSession.Store(id) }
-
 func ctxSession(ctx context.Context) string {
 	if id := sessionFrom(ctx).SessionID; id != "" {
 		return id
-	}
-	if v := fallbackSession.Load(); v != nil {
-		return v.(string)
 	}
 	return ""
 }
@@ -172,9 +146,6 @@ func ctxSession(ctx context.Context) string {
 func WorkingDir(ctx context.Context) (string, error) {
 	if cwd := sessionFrom(ctx).CWD; cwd != "" {
 		return cwd, nil
-	}
-	if v := fallbackCWD.Load(); v != nil && v.(string) != "" {
-		return v.(string), nil
 	}
 	data, err := os.ReadFile(StatePath())
 	if err != nil {

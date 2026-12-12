@@ -719,13 +719,6 @@ func num(v any, def, lo, hi float64) float64 {
 	return minF([]float64{hi, maxF([]float64{lo, f})})
 }
 
-func strPtr(v *int64) any {
-	if v == nil {
-		return nil
-	}
-	return *v
-}
-
 func cloneMap(m map[string]any) map[string]any {
 	out := make(map[string]any, len(m))
 	for k, v := range m {

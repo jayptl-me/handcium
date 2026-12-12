@@ -146,7 +146,6 @@ func blockZed(c Config) map[string]any {
 
 // Harnesses is the register table, in the Python file's order.
 func Harnesses(c Config) []Harness {
-	c = c.withDefaults()
 	j := func(parts ...string) string { return filepath.Join(parts...) }
 	return []Harness{
 		{Key: "opencode", Paths: []string{j(".config", "opencode", "opencode.jsonc")},

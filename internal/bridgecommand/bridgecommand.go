@@ -110,9 +110,6 @@ func ClientWithTimeout(timeout time.Duration) *http.Client {
 	return c
 }
 
-// BridgeOpener mirrors the Python name bridge_opener.
-func BridgeOpener() *http.Client { return Client() }
-
 // NeverStarted reports whether response is the bridge's proof that a timed-out
 // command never started (started: false, withdrawn: true, not ok), so re-sending
 // once cannot execute it twice.
