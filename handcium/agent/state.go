@@ -6,6 +6,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/jayptl-me/handcium/internal/sysutil"
 )
 
 // State is state.json: which tab belongs to which T3 session (T3 spawns a
@@ -39,7 +41,6 @@ func (s *Server) loadState() map[string]any {
 
 func (s *Server) saveState(state map[string]any) {
 	path := s.statePath()
-	tmp := path + ".tmp"
 	if existing, err := os.ReadFile(path); err == nil {
 		_ = os.WriteFile(path+".bak", existing, 0o644)
 	}
@@ -48,11 +49,7 @@ func (s *Server) saveState(state map[string]any) {
 		s.logf("could not write state.json: %v", err)
 		return
 	}
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
-		s.logf("could not write state.json: %v", err)
-		return
-	}
-	if err := os.Rename(tmp, path); err != nil {
+	if err := sysutil.WriteFileAtomic(path, data, 0o644); err != nil {
 		s.logf("could not write state.json: %v", err)
 	}
 }
