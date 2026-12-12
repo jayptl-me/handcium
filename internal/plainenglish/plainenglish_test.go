@@ -712,6 +712,100 @@ func TestRunSecondGateBlocksNamedLikeButton(t *testing.T) {
 	}
 }
 
+func TestGuardDestructiveAndFinancialTerms(t *testing.T) {
+	// Financial and destructive verbs must be refused anywhere in intent, not only as leading verb.
+	refusedIntents := []string{
+		"click the delete button",
+		"click remove account",
+		"click destroy cluster",
+		"click purchase now",
+		"click the buy button",
+		"click pay now",
+		"go to checkout",
+		"confirm order",
+	}
+	for _, intent := range refusedIntents {
+		r := Guard(intent, GuardOptions{Action: "click"})
+		if r.OK || r.Reason != "outward" || !r.Refused {
+			t.Errorf("intent %q must be refused: %+v", intent, r)
+		}
+	}
+
+	// Destructive and financial control names must be refused via TargetName even when intent is generic.
+	refusedTargets := []string{
+		"Delete", "Delete item", "Remove", "Destroy",
+		"Purchase", "Buy now", "Pay $49", "Checkout", "Order now",
+	}
+	for _, name := range refusedTargets {
+		r := Guard("click it", GuardOptions{TargetName: name})
+		if r.OK || r.Reason != "outward" || !r.Refused {
+			t.Errorf("target %q must be refused: %+v", name, r)
+		}
+	}
+}
+
+func TestResolveInvalidatesStaleCacheAndProtectsGuard(t *testing.T) {
+	t.Run("empty elements invalidates cache hit", func(t *testing.T) {
+		c, _ := tempCache(t)
+		mustRemember(t, c, "https://example.com/a", "click Continue", "e1", "button", "Continue")
+		out := mustResolve(t, "click Continue", nil, "https://example.com/a", ResolveOptions{Cache: c})
+		if out.OK || out.Via != "none" {
+			t.Fatalf("empty snapshot must not return cached ref: %+v", out)
+		}
+	})
+
+	t.Run("mutated live name invalidates cache hit", func(t *testing.T) {
+		c, _ := tempCache(t)
+		mustRemember(t, c, "https://example.com/a", "click Continue", "e1", "button", "Continue")
+		mutated := []Element{
+			{Ref: "e1", Role: "button", Name: "Delete account"},
+			{Ref: "e2", Role: "button", Name: "Continue"},
+		}
+		out := mustResolve(t, "click Continue", mutated, "https://example.com/a", ResolveOptions{Cache: c})
+		if !out.OK || out.Via != "match" || out.Ref != "e2" || out.Name != "Continue" {
+			t.Fatalf("mutated ref must fall through to live match: %+v", out)
+		}
+	})
+
+	t.Run("mutated live role invalidates cache hit", func(t *testing.T) {
+		c, _ := tempCache(t)
+		mustRemember(t, c, "https://example.com/a", "click Continue", "e1", "button", "Continue")
+		mutated := []Element{
+			{Ref: "e1", Role: "textbox", Name: "Continue"},
+			{Ref: "e2", Role: "button", Name: "Continue"},
+		}
+		out := mustResolve(t, "click Continue", mutated, "https://example.com/a", ResolveOptions{Cache: c})
+		if !out.OK || out.Via != "match" || out.Ref != "e2" {
+			t.Fatalf("mutated role must fall through to live match: %+v", out)
+		}
+	})
+
+	t.Run("stale cache cannot bypass Guard in Run when ref mutates to Delete or Buy", func(t *testing.T) {
+		c, _ := tempCache(t)
+		mustRemember(t, c, "https://example.com/a", "click Confirm", "e1", "button", "Confirm")
+		bridge := &fakeBridge{
+			small: []Element{
+				{Ref: "e1", Role: "button", Name: "Delete Confirm"},
+				{Ref: "e2", Role: "button", Name: "Cancel"},
+			},
+			actOK: true,
+		}
+		out := mustRun(t, "click Confirm", "click", nil,
+			RunOptions{Site: "https://example.com/a", Bridge: bridge.call, Cache: c})
+		if out.OK || out.Reason != "outward" || !out.Refused || out.Acted {
+			t.Fatalf("stale cache bypassed Guard: %+v", out)
+		}
+		if out.Name != "Delete Confirm" {
+			t.Fatalf("Guard must see live name, got %q", out.Name)
+		}
+		for _, cmd := range bridge.cmds {
+			if cmd["type"] == "act" {
+				t.Fatalf("destructive control was acted on: %v", cmd)
+			}
+		}
+	})
+}
+
 func lostReplyBridge(before, after string, actOK bool) BridgeFunc {
 	evals := 0
 	return func(cmd map[string]any) map[string]any {

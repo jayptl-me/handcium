@@ -6,7 +6,7 @@
 // "which build is running" on 3 Dec 2026 and a live sweep contradicted the
 // code on disk. The `status` reply's `browser` field is the second,
 // shape-level way to tell them apart; this string is the first.
-const BUILD = '2026-12-11-per-tab-cdp-state';
+const BUILD = '2026-12-11-harden-extension-guards';
 
 // Dia Live Bridge — command channel.
 // The extension long-polls the local bridge for commands and executes them against a
@@ -27,7 +27,7 @@ const BUILD = '2026-12-11-per-tab-cdp-state';
 // straight into Monaco/CodeMirror), `type` (one instant Input.insertText instead
 // of per-key events) and `press` (a shortcut instead of hunting a button).
 
-import { batchRefusal, isWhatsAppUrl, needsWhatsAppPage } from './whatsapp-guard.js';
+import { batchRefusal, isWhatsAppUrl, needsWhatsAppPage, whatsAppTabRefusal, whatsAppTypeRefusal } from './whatsapp-guard.js';
 import { domActRefusal, domActBatchRefusal, isActablePage, SEND_LABEL, SEND_ICON } from './dom-act-guard.js';
 import { collectBudgetMs, commandLimitMs, frozenTabRefusal, runWithLimit, scrollSteps, scrollWaitMs } from './run-limits.js';
 import { isEmptyShell, isWebPage, pageKind, isClosableOrphan, sweepableEmpty, tidyDecision } from './page-kind.js';
@@ -82,6 +82,18 @@ const ownedTabs = new Set();
 // persisted: an agent id dies with its process, and a stale owner must never let a new process
 // release a tab it never opened.
 const owners = new Map();   // tabId -> agentId
+// Explicit user-granted tab leases for unowned tabs (tabId -> { agent, expiresAt }).
+// Never populated by agent-supplied force:true; cleared when the tab closes or expires.
+const leasedTabs = new Map();
+function hasTabLease(tabId, agent) {
+  const lease = leasedTabs.get(tabId);
+  if (!lease) return false;
+  if (lease.expiresAt && Date.now() > lease.expiresAt) {
+    leasedTabs.delete(tabId);
+    return false;
+  }
+  return !lease.agent || lease.agent === agent;
+}
 // A worker restart wipes globals, so the list of tabs we opened lives in session
 // storage too (1 Dec 2026: after a reload, close_tab refused our own tab).
 // Windows this extension created (3 Dec 2026). A window whose last tab closes is supposed to
@@ -295,6 +307,7 @@ chrome.tabs.onRemoved.addListener(async (tabId) => {
   deleteTabState(tabStates, tabId);
   await ownedReady; // a wake restore must not re-add a tab that just closed
   forgetTab(ownedTabs, owners, tabId);
+  leasedTabs.delete(tabId);
   forgetLastTab(tabId);
   saveOwned();
 });
@@ -572,15 +585,14 @@ const TAB_AGNOSTIC = new Set([
   'dom_send', 'tab_go',
 ]);
 
-// The page check every WhatsApp-only tool runs first (28 Nov 2026): the send selector
-// matches any page with a Send button, so an unasked tab would get a real message.
-async function requireWhatsApp(type, tabId) {
+// The ownership and page check every WhatsApp-only tool runs first: the send selector
+// matches any page with a Send button, so an unowned or wrong tab must never be driven.
+async function requireWhatsApp(type, tabId, agent) {
   if (tabId == null) throw new Error(`${type} needs tabId`);
+  const ours = agent ? owners.get(tabId) === agent : ownedTabs.has(tabId);
   const tab = await chrome.tabs.get(tabId);
-  if (!isWhatsAppUrl(tab && tab.url)) {
-    throw new Error(`${type} is for web.whatsapp.com only; tab ${tabId} is on ` +
-      `${(tab && tab.url) || 'an unknown page'}. Nothing was typed or sent.`);
-  }
+  const refusal = whatsAppTabRefusal(type, tab && tab.url, { ours });
+  if (refusal) throw new Error(refusal);
 }
 
 // A number from a caller, clamped; a missing or non-numeric value is the default.
@@ -1642,11 +1654,12 @@ async function run(cmd) {
     case 'dom_search': {
       const tabId = cmd.tabId != null ? cmd.tabId : attachedTabId;
       if (tabId == null || !cmd.text) throw new Error('dom_search needs tabId and text');
-      await requireWhatsApp('dom_search', tabId);
+      await requireWhatsApp('dom_search', tabId, cmd.agent);
       const [res] = await chrome.scripting.executeScript({
         target: { tabId },
         args: [String(cmd.text)],
         func: (text) => {
+          if (location.origin !== 'https://web.whatsapp.com') return { searched: false, why: `page is now ${location.origin}; nothing was searched` };
           const inp = document.querySelector('input[aria-label="Search or start a new chat"]');
           if (!inp) return { searched: false, why: 'no search box' };
           inp.focus();
@@ -1663,11 +1676,15 @@ async function run(cmd) {
     case 'dom_type': {
       const tabId = cmd.tabId != null ? cmd.tabId : attachedTabId;
       if (tabId == null) throw new Error('dom_type needs tabId');
-      await requireWhatsApp('dom_type', tabId);
+      await requireWhatsApp('dom_type', tabId, cmd.agent);
+      const text = cmd.text == null ? '' : String(cmd.text);
+      const newlineRefusal = whatsAppTypeRefusal(text, { confirm: cmd.confirm === true });
+      if (newlineRefusal) return { tabId, typed: false, sent: false, why: newlineRefusal };
       const [res] = await chrome.scripting.executeScript({
         target: { tabId },
-        args: [cmd.text == null ? '' : String(cmd.text)],
+        args: [text],
         func: (text) => {
+          if (location.origin !== 'https://web.whatsapp.com') return { typed: false, why: `page is now ${location.origin}; nothing was typed` };
           const box = document.querySelector('#main footer div[contenteditable="true"]')
             || document.querySelector('div[contenteditable="true"][data-tab]');
           if (!box) return { typed: false, why: 'no composer on screen' };
@@ -1688,11 +1705,12 @@ async function run(cmd) {
     case 'dom_send': {
       const tabId = cmd.tabId != null ? cmd.tabId : attachedTabId;
       if (tabId == null) throw new Error('dom_send needs tabId');
-      await requireWhatsApp('dom_send', tabId);
+      await requireWhatsApp('dom_send', tabId, cmd.agent);
       if (cmd.confirm !== true) return { tabId, sent: false, why: 'needs confirm:true — composing is not sending' };
       const [res] = await chrome.scripting.executeScript({
         target: { tabId },
         func: () => {
+          if (location.origin !== 'https://web.whatsapp.com') return { sent: false, why: `page is now ${location.origin}; nothing was sent` };
           const btn = document.querySelector('#main footer button[aria-label="Send"]')
             || document.querySelector('#main footer span[data-icon="send"]')?.closest('button')
             || document.querySelector('button[aria-label*="Send"]');
@@ -1715,12 +1733,12 @@ async function run(cmd) {
     case 'dom_open_chat': {
       const tabId = cmd.tabId != null ? cmd.tabId : attachedTabId;
       if (tabId == null || !cmd.title) throw new Error('dom_open_chat needs tabId and title');
-      const tab = await chrome.tabs.get(tabId);
-      if (!/^https:\/\/web\.whatsapp\.com\//.test(tab.url || '')) throw new Error('dom_open_chat is for web.whatsapp.com only');
+      await requireWhatsApp('dom_open_chat', tabId, cmd.agent);
       const [res] = await chrome.scripting.executeScript({
         target: { tabId },
         args: [cmd.title],
         func: (title) => {
+          if (location.origin !== 'https://web.whatsapp.com') return { opened: false, why: `page is now ${location.origin}; nothing was opened` };
           const pane = document.querySelector('#pane-side');
           if (!pane) return { opened: false, why: 'chat list not loaded' };
           const span = [...pane.querySelectorAll('span[title]')].find((e) => e.getAttribute('title') === title);
@@ -1750,8 +1768,8 @@ async function run(cmd) {
     // Act without the debugger, on any web page (1 Dec 2026; every site since 4 Dec 2026).
     // A foreign extension frame vetoes chrome.debugger for a whole tab, but not
     // chrome.scripting, so dom-act-guard.js is what stands between these and a wrong tab
-    // (ours, or named by the owner with force:true), and dom-page.js refuses a send without
-    // confirm:true. Target: a CSS selector, or the visible text / aria-label of a control.
+    // (ours, or an unowned tab with an explicit user-granted tab lease), and dom-page.js
+    // refuses a send without confirm:true. Target: a CSS selector, or the visible text / aria-label of a control.
     case 'dom_click':
     case 'dom_fill':
     case 'dom_key': {
@@ -1760,7 +1778,11 @@ async function run(cmd) {
       const tab = await chrome.tabs.get(tabId);
       // Ours means this agent's own tab; fail closed without a matching agent.
       const ours = typeof cmd.agent === 'string' && cmd.agent !== '' && owners.get(tabId) === cmd.agent;
-      const refusal = domActRefusal(cmd.type, tab && tab.url, { ours, force: cmd.force === true });
+      const refusal = domActRefusal(cmd.type, tab && tab.url, {
+        ours,
+        force: cmd.force === true,
+        leased: hasTabLease(tabId, cmd.agent),
+      });
       if (refusal) throw new Error(refusal);
       if (cmd.type === 'dom_key' && !cmd.key) throw new Error('dom_key needs key');
       if (cmd.type !== 'dom_key' && !cmd.selector && cmd.text == null) throw new Error(`${cmd.type} needs selector or text`);

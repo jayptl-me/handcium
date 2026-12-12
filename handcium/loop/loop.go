@@ -179,96 +179,172 @@ type Call struct {
 	Arguments map[string]any
 }
 
-func callAt(text string, at int) (*Call, int, bool) {
-	blob := text[at+4:]
-	tries := 0
-	start := strings.Index(blob, "{")
-	for start >= 0 && tries < 4 {
-		dec := json.NewDecoder(strings.NewReader(blob[start:]))
-		var call map[string]any
-		if err := dec.Decode(&call); err != nil {
-			next := strings.Index(blob[start+1:], "{")
-			if next < 0 {
-				return nil, 0, false
-			}
-			start = start + 1 + next
-			tries++
-			continue
-		}
-		name, _ := call["name"].(string)
-		if name == "" {
-			name, _ = call["tool"].(string)
-		}
-		if name != "" {
-			args, _ := call["arguments"].(map[string]any)
-			if args == nil {
-				args, _ = call["args"].(map[string]any)
-			}
-			if args == nil {
-				args = map[string]any{}
-			}
-			return &Call{Name: name, Arguments: args}, at + 4 + start + int(dec.InputOffset()), true
-		}
-		next := strings.Index(blob[start+1:], "{")
-		if next < 0 {
+func callAt(text string, at int, extra []ExtraTool) (*Call, int, bool) {
+	if !strings.HasPrefix(text[at:], "TOOL ") {
+		return nil, 0, false
+	}
+	blob := text[at+5:]
+	ws := 0
+	for ws < len(blob) && (blob[ws] == ' ' || blob[ws] == '\t') {
+		ws++
+	}
+	if ws >= len(blob) || blob[ws] != '{' {
+		return nil, 0, false
+	}
+	dec := json.NewDecoder(strings.NewReader(blob[ws:]))
+	var call map[string]any
+	if err := dec.Decode(&call); err != nil || call == nil {
+		return nil, 0, false
+	}
+	end := at + 5 + ws + int(dec.InputOffset())
+	// Reject trailing non-whitespace text on the same line after the JSON object.
+	tail := text[end:]
+	if nl := strings.IndexByte(tail, '\n'); nl >= 0 {
+		tail = tail[:nl]
+	}
+	if strings.Trim(tail, " \t\r") != "" {
+		return nil, 0, false
+	}
+
+	var name string
+	if rawName, hasName := call["name"]; hasName {
+		s, ok := rawName.(string)
+		if !ok {
 			return nil, 0, false
 		}
-		start = start + 1 + next
-		tries++
-	}
-	return nil, 0, false
-}
-
-func findTool(text string, from int) int {
-	if from > len(text) {
-		return -1
-	}
-	i := strings.Index(strings.ToUpper(text[from:]), "TOOL")
-	if i < 0 {
-		return -1
-	}
-	return from + i
-}
-
-// Parse is the tool call in a reply, or nil when it is an answer. Tolerant
-// on purpose: bare, fenced, split, escaped, or with prose in front.
-func Parse(reply string) *Call {
-	text := Unfence(reply)
-	at := findTool(text, 0)
-	for at >= 0 {
-		if call, _, ok := callAt(text, at); ok {
-			return call
+		name = s
+	} else if rawTool, hasTool := call["tool"]; hasTool {
+		s, ok := rawTool.(string)
+		if !ok {
+			return nil, 0, false
 		}
-		next := findTool(text, at+4)
-		if next < at+4 {
-			return nil
-		}
-		at = next
+		name = s
 	}
-	return nil
+	if name == "" || !KnownTool(name, extra) {
+		return nil, 0, false
+	}
+
+	var args map[string]any
+	if rawArgs, hasArgs := call["arguments"]; hasArgs && rawArgs != nil {
+		m, ok := rawArgs.(map[string]any)
+		if !ok {
+			return nil, 0, false
+		}
+		args = m
+	} else if rawArgs, hasArgs := call["args"]; !hasArgs || rawArgs == nil {
+		args = map[string]any{}
+	} else {
+		m, ok := rawArgs.(map[string]any)
+		if !ok {
+			return nil, 0, false
+		}
+		args = m
+	}
+	if args == nil {
+		args = map[string]any{}
+	}
+	return &Call{Name: name, Arguments: args}, end, true
 }
 
-// ParseAll is every tool call in a reply, in the order written.
-func ParseAll(reply string) []Call {
+func fenceDelimiter(line string) (byte, int, bool) {
+	trimmed := strings.TrimLeft(line, " \t")
+	if len(trimmed) < 3 {
+		return 0, 0, false
+	}
+	ch := trimmed[0]
+	if ch != '`' && ch != '~' {
+		return 0, 0, false
+	}
+	n := 0
+	for n < len(trimmed) && trimmed[n] == ch {
+		n++
+	}
+	if n < 3 {
+		return 0, 0, false
+	}
+	return ch, n, true
+}
+
+func isFenceClose(line string, fenceChar byte, fenceLen int) bool {
+	trimmed := strings.TrimLeft(line, " \t")
+	n := 0
+	for n < len(trimmed) && trimmed[n] == fenceChar {
+		n++
+	}
+	if n < fenceLen {
+		return false
+	}
+	return strings.Trim(trimmed[n:], " \t\r") == ""
+}
+
+func parseAll(reply string, extra []ExtraTool) []Call {
 	text := Unfence(reply)
 	calls := []Call{}
 	pos := 0
-	for {
-		at := findTool(text, pos)
-		if at < pos {
-			break
-		}
-		if call, end, ok := callAt(text, at); ok {
-			calls = append(calls, *call)
-			pos = end
+	inFence := false
+	var fenceChar byte
+	fenceLen := 0
+
+	for pos < len(text) {
+		lineEnd := strings.IndexByte(text[pos:], '\n')
+		nextPos := len(text)
+		if lineEnd >= 0 {
+			lineEnd += pos
+			nextPos = lineEnd + 1
 		} else {
-			pos = at + 4
+			lineEnd = len(text)
 		}
-		if pos > len(text) {
-			break
+		line := strings.TrimRight(text[pos:lineEnd], "\r")
+
+		if inFence {
+			if isFenceClose(line, fenceChar, fenceLen) {
+				inFence = false
+			}
+			pos = nextPos
+			continue
 		}
+		if ch, n, ok := fenceDelimiter(line); ok {
+			inFence = true
+			fenceChar = ch
+			fenceLen = n
+			pos = nextPos
+			continue
+		}
+		trimmed := strings.TrimLeft(line, " \t")
+		if strings.HasPrefix(trimmed, ">") {
+			pos = nextPos
+			continue
+		}
+		if strings.HasPrefix(line, "TOOL ") {
+			if call, end, ok := callAt(text, pos, extra); ok {
+				calls = append(calls, *call)
+				if nl := strings.IndexByte(text[end:], '\n'); nl >= 0 {
+					pos = end + nl + 1
+				} else {
+					pos = len(text)
+				}
+				continue
+			}
+		}
+		pos = nextPos
 	}
 	return calls
+}
+
+// Parse is the first valid tool call in a reply, or nil when it is an answer.
+// Only line-start `TOOL ` calls outside fenced code blocks and blockquotes are
+// recognized.
+func Parse(reply string) *Call {
+	calls := parseAll(reply, nil)
+	if len(calls) == 0 {
+		return nil
+	}
+	return &calls[0]
+}
+
+// ParseAll is every valid tool call in a reply, in the order written.
+func ParseAll(reply string) []Call {
+	return parseAll(reply, nil)
 }
 
 // LooksLikeCall is true when a reply was meant to be a call but did not
@@ -719,7 +795,7 @@ func Run(ctx context.Context, conv Conv, task string, opts Options) (Result, err
 		}
 
 		reply := result.Text
-		calls := ParseAll(reply)
+		calls := parseAll(reply, opts.Extra)
 		if len(calls) == 0 {
 			if LooksLikeCall(reply) && !corrected {
 				corrected = true
