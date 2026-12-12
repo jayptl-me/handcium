@@ -290,7 +290,11 @@ func (s *Server) currentModel(sess *Session, site string) string {
 	if sess != nil && sess.Model != "" {
 		return sess.Model
 	}
-	return s.sessionValue(nil, site)
+	var entry map[string]any
+	if sess != nil {
+		entry = entryOf(s.loadState(), sess.ID)
+	}
+	return s.sessionValue(entry, site)
 }
 
 // siteOrder is the picker order across sites: ChatGPT first (the
