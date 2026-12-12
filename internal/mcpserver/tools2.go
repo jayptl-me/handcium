@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -144,22 +143,20 @@ func (s *Server) registerRest(srv *mcp.Server) {
 			if _, err := s.usePage(in.PageID); err != nil {
 				return nil, nil, err
 			}
-			if in.FilePath == "" {
-				return nil, nil, fmt.Errorf("file not found: %s", in.FilePath)
-			}
-			if _, err := os.Stat(in.FilePath); err != nil {
-				return nil, nil, fmt.Errorf("file not found: %s", in.FilePath)
+			resolvedPath, err := s.resolveUploadFile(in.FilePath)
+			if err != nil {
+				return nil, nil, err
 			}
 			backend, err := s.uidNode(in.UID)
 			if err != nil {
 				return nil, nil, err
 			}
 			if _, err := s.cdp("DOM.setFileInputFiles", map[string]any{
-				"files": []string{in.FilePath}, "backendNodeId": backend,
+				"files": []string{resolvedPath}, "backendNodeId": backend,
 			}, 0); err != nil {
 				return nil, nil, err
 			}
-			return textResult(fmt.Sprintf("attached %s to uid=%s", in.FilePath, in.UID)), nil, nil
+			return textResult(fmt.Sprintf("attached %s to uid=%s", resolvedPath, in.UID)), nil, nil
 		})
 
 	// Tools Dia cannot support, kept so the surface matches chrome-devtools-mcp.
@@ -366,7 +363,7 @@ type cssIn struct {
 type uploadIn struct {
 	PageID   *int64 `json:"pageId,omitempty" jsonschema:"Page holding the input"`
 	UID      string `json:"uid,omitempty" jsonschema:"Element uid of the file input"`
-	FilePath string `json:"filePath,omitempty" jsonschema:"Absolute path to the file on this machine"`
+	FilePath string `json:"filePath,omitempty" jsonschema:"Path to a regular file inside the server file root (DIA_FILE_ROOT)"`
 }
 
 type unsupportedIn struct {

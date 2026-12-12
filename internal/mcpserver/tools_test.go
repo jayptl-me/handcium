@@ -167,7 +167,7 @@ func TestTakeSnapshotFilePath(t *testing.T) {
 	s := newTestServer(t, mb)
 	cs := newTestMCPClient(t, s)
 
-	dest := filepath.Join(t.TempDir(), "snap.txt")
+	dest := filepath.Join(s.fileRoot, "snap.txt")
 	out := callToolText(t, cs, "take_snapshot", map[string]any{
 		"pageId":   1,
 		"filePath": dest,
@@ -396,7 +396,7 @@ func TestEvaluateScriptTool(t *testing.T) {
 	}
 
 	// filePath
-	dest := filepath.Join(t.TempDir(), "eval.json")
+	dest := filepath.Join(s.fileRoot, "eval.json")
 	out = callToolText(t, cs, "evaluate_script", map[string]any{
 		"pageId":   1,
 		"function": "(el) => el.textContent",
@@ -485,7 +485,7 @@ func TestTakeScreenshotTool(t *testing.T) {
 
 	// 3. uid + filePath
 	mb.resetRequests()
-	dest := filepath.Join(t.TempDir(), "elem.png")
+	dest := filepath.Join(s.fileRoot, "elem.png")
 	out := callToolText(t, cs, "take_screenshot", map[string]any{
 		"pageId":   1,
 		"uid":      "1_1",

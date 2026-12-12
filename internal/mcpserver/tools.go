@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"strings"
 	"time"
 
@@ -108,10 +107,11 @@ func (s *Server) register(srv *mcp.Server) {
 				return nil, nil, err
 			}
 			if ptrStr(in.FilePath) != "" {
-				if err := os.WriteFile(*in.FilePath, []byte(text), 0o644); err != nil {
+				savedPath, err := s.writeConfinedFile(*in.FilePath, []byte(text))
+				if err != nil {
 					return nil, nil, err
 				}
-				return textResult(fmt.Sprintf("snapshot saved to %s (%d chars)", *in.FilePath, len(text))), nil, nil
+				return textResult(fmt.Sprintf("snapshot saved to %s (%d chars)", savedPath, len(text))), nil, nil
 			}
 			return textResult(text), nil, nil
 		})
@@ -287,7 +287,7 @@ type navigateIn struct {
 type snapshotIn struct {
 	PageID   *int64  `json:"pageId,omitempty" jsonschema:"Page to snapshot. Defaults to the selected page"`
 	Verbose  bool    `json:"verbose,omitempty" jsonschema:"Include every element, not just named ones"`
-	FilePath *string `json:"filePath,omitempty" jsonschema:"Also write the snapshot here"`
+	FilePath *string `json:"filePath,omitempty" jsonschema:"Path inside the server file root (DIA_FILE_ROOT) to write the snapshot to (must not already exist)"`
 }
 
 type clickIn struct {
@@ -345,7 +345,7 @@ type evaluateIn struct {
 	PageID   *int64  `json:"pageId,omitempty" jsonschema:"Page to evaluate in"`
 	Function string  `json:"function,omitempty" jsonschema:"Function to call, for example () => document.title"`
 	Args     []any   `json:"args,omitempty" jsonschema:"Arguments, either plain values or objects with a uid key"`
-	FilePath *string `json:"filePath,omitempty" jsonschema:"Write the JSON result here instead of returning it"`
+	FilePath *string `json:"filePath,omitempty" jsonschema:"Path inside the server file root (DIA_FILE_ROOT) to write the JSON result to instead of returning it (must not already exist)"`
 }
 
 type screenshotIn struct {
@@ -354,7 +354,7 @@ type screenshotIn struct {
 	Quality  *int64  `json:"quality,omitempty" jsonschema:"Compression quality for jpeg and webp"`
 	UID      *string `json:"uid,omitempty" jsonschema:"Capture only this element"`
 	FullPage bool    `json:"fullPage,omitempty" jsonschema:"Capture the whole scrollable page"`
-	FilePath *string `json:"filePath,omitempty" jsonschema:"Save the image here instead of returning it inline"`
+	FilePath *string `json:"filePath,omitempty" jsonschema:"Path inside the server file root (DIA_FILE_ROOT) to save the image to instead of returning it inline (must not already exist)"`
 }
 
 func (s *Server) newPage(in newPageIn) (string, error) {
@@ -645,10 +645,11 @@ func (s *Server) evaluate(in evaluateIn) (string, error) {
 	}
 	if ptrStr(in.FilePath) != "" {
 		b, _ := json.MarshalIndent(value, "", "  ")
-		if err := os.WriteFile(*in.FilePath, b, 0o644); err != nil {
+		savedPath, err := s.writeConfinedFile(*in.FilePath, b)
+		if err != nil {
 			return "", err
 		}
-		return fmt.Sprintf("result saved to %s", *in.FilePath), nil
+		return fmt.Sprintf("result saved to %s", savedPath), nil
 	}
 	out, _ := json.Marshal(map[string]any{"pageId": pid, "result": value})
 	text := string(out)
@@ -704,10 +705,11 @@ func (s *Server) screenshot(in screenshotIn) (*mcp.CallToolResult, any, error) {
 		raw = []byte(data)
 	}
 	if ptrStr(in.FilePath) != "" {
-		if err := os.WriteFile(*in.FilePath, raw, 0o644); err != nil {
+		savedPath, err := s.writeConfinedFile(*in.FilePath, raw)
+		if err != nil {
 			return nil, nil, err
 		}
-		return textResult(fmt.Sprintf("screenshot saved to %s (%d bytes)", *in.FilePath, len(raw))), nil, nil
+		return textResult(fmt.Sprintf("screenshot saved to %s (%d bytes)", savedPath, len(raw))), nil, nil
 	}
 	mime := "image/" + format
 	if format == "jpeg" {
