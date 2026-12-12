@@ -2,13 +2,13 @@ package setuptools
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"net"
-	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -46,12 +46,12 @@ type Config struct {
 // to the checkout root, marked by go.mod.
 func findRepoRoot() string {
 	if cwd, err := os.Getwd(); err == nil {
-		if root, ok := walkUpDir(cwd, "go.mod"); ok {
+		if root, ok := bridgecommand.WalkUpDir(cwd, "go.mod"); ok {
 			return root
 		}
 	}
 	if exe, err := os.Executable(); err == nil {
-		if root, ok := walkUpDir(filepath.Dir(exe), "go.mod"); ok {
+		if root, ok := bridgecommand.WalkUpDir(filepath.Dir(exe), "go.mod"); ok {
 			return root
 		}
 	}
@@ -60,23 +60,6 @@ func findRepoRoot() string {
 		return "."
 	}
 	return abs
-}
-
-func walkUpDir(start, name string) (string, bool) {
-	dir := start
-	if abs, err := filepath.Abs(dir); err == nil {
-		dir = abs
-	}
-	for {
-		if fileExists(filepath.Join(dir, name)) {
-			return dir, true
-		}
-		parent := filepath.Dir(dir)
-		if parent == dir {
-			return "", false
-		}
-		dir = parent
-	}
 }
 
 func (c Config) withDefaults() Config {
@@ -663,24 +646,18 @@ func fetchHealth(c Config) (map[string]any, error) {
 	if c.Health != nil {
 		return c.Health()
 	}
-	u, err := url.Parse(c.BridgeURL)
-	if err != nil || u.Scheme != "http" || !bridgecommand.LoopbackHosts[strings.ToLower(u.Hostname())] {
+	if !bridgecommand.IsLoopbackHTTP(c.BridgeURL) {
 		return nil, fmt.Errorf("the bridge url %q is refused: loopback http only", c.BridgeURL)
 	}
-	client := &http.Client{Transport: &http.Transport{Proxy: nil}, Timeout: 4 * time.Second}
-	resp, err := client.Get(strings.TrimRight(c.BridgeURL, "/") + "/health")
-	if err != nil {
-		return nil, err
+	res := bridgecommand.ProbeHealth(
+		context.Background(),
+		bridgecommand.ClientWithTimeout(4*time.Second),
+		strings.TrimRight(c.BridgeURL, "/")+"/health",
+	)
+	if res.Status != bridgecommand.HealthOK {
+		return nil, res.Err
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != 200 {
-		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
-	}
-	var m map[string]any
-	if err := json.NewDecoder(resp.Body).Decode(&m); err != nil {
-		return nil, err
-	}
-	return m, nil
+	return res.Data, nil
 }
 
 func numField(m map[string]any, key string) (float64, bool) {

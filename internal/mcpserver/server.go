@@ -118,12 +118,8 @@ func (s *Server) bridgeAlive() bool {
 	if bridgecommand.URLRefusal(s.bridgeURL) != "" {
 		return false
 	}
-	resp, err := bridgecommand.Client().Get(s.bridgeURL + "/health")
-	if err != nil {
-		return false
-	}
-	defer resp.Body.Close()
-	return resp.StatusCode == http.StatusOK
+	res := bridgecommand.ProbeHealth(context.Background(), bridgecommand.Client(), s.bridgeURL+"/health")
+	return res.Status == bridgecommand.HealthOK
 }
 
 func (s *Server) ensureBridge() {
@@ -198,8 +194,7 @@ func (s *Server) bridge(cmd map[string]any, timeout float64) (map[string]any, er
 	}
 	req.Header.Set("content-type", "application/json")
 	req.Header.Set("x-bridge-token", bridgeToken())
-	client := *bridgecommand.Client()
-	client.Timeout = time.Duration(window+10) * time.Second
+	client := bridgecommand.ClientWithTimeout(time.Duration(window+10) * time.Second)
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("bridge unreachable (%s). Check that Dia is running with "+
@@ -227,14 +222,11 @@ func (s *Server) health() map[string]any {
 	if bridgecommand.URLRefusal(s.bridgeURL) != "" {
 		return nil
 	}
-	resp, err := bridgecommand.Client().Get(s.bridgeURL + "/health")
-	if err != nil {
+	res := bridgecommand.ProbeHealth(context.Background(), bridgecommand.Client(), s.bridgeURL+"/health")
+	if res.Status != bridgecommand.HealthOK {
 		return nil
 	}
-	defer resp.Body.Close()
-	out := map[string]any{}
-	_ = json.NewDecoder(resp.Body).Decode(&out)
-	return out
+	return res.Data
 }
 
 func (s *Server) pollerAge() *float64 {
@@ -310,8 +302,7 @@ func (s *Server) call(cmd map[string]any, timeout float64) (any, error) {
 	}
 	// Retry only what the bridge proves never started and can no longer start:
 	// a second send of a click that did run would click twice.
-	if !truthy(res["ok"]) && strings.Contains(strAny(res["error"]), "timeout waiting for extension") &&
-		res["started"] == false && truthy(res["withdrawn"]) {
+	if bridgecommand.NeverStarted(res) {
 		wakeDia()
 		res, err = s.bridge(cmd, math.Max(45, window))
 		if err != nil {

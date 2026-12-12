@@ -101,7 +101,7 @@ func HTTPCall(c Config, cmd map[string]any, timeout time.Duration) (map[string]a
 	if refusal := bridgecommand.BridgeURLRefusal(url); refusal != "" {
 		return nil, &CannotRun{Line: refusal, Reason: "without the bridge"}
 	}
-	client := &http.Client{Transport: &http.Transport{Proxy: nil}, Timeout: timeout + 10*time.Second}
+	client := bridgecommand.ClientWithTimeout(timeout + 10*time.Second)
 	req, err := http.NewRequest(http.MethodPost, url, strings.NewReader(body))
 	if err != nil {
 		return nil, &CannotRun{Line: unreachableLine(c), Reason: "without the bridge"}
