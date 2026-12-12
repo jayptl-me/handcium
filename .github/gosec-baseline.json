@@ -1,7 +1,7 @@
 {
   "summary": {
     "HIGH": 7,
-    "MEDIUM": 77
+    "MEDIUM": 75
   },
   "entries": [
     {
@@ -259,13 +259,6 @@
     {
       "severity": "MEDIUM",
       "rule_id": "G304",
-      "file": "internal/plainenglish/resolve.go",
-      "details": "Potential file inclusion via variable",
-      "count": 1
-    },
-    {
-      "severity": "MEDIUM",
-      "rule_id": "G304",
       "file": "internal/setuptools/register.go",
       "details": "Potential file inclusion via variable",
       "count": 3
@@ -346,13 +339,6 @@
       "file": "internal/mcpserver/tools.go",
       "details": "Expect WriteFile permissions to be 0600 or less",
       "count": 3
-    },
-    {
-      "severity": "MEDIUM",
-      "rule_id": "G306",
-      "file": "internal/plainenglish/cache.go",
-      "details": "Expect WriteFile permissions to be 0600 or less",
-      "count": 1
     },
     {
       "severity": "MEDIUM",

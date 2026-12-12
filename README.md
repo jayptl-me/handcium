@@ -104,7 +104,6 @@ contract is the ACP session/new catalogs themselves.
 - `cmd/handcium/` — the one binary and its wiring adapters
 - `internal/mcpserver/` — the 39 MCP tools
 - `internal/bridge/`, `internal/bridgecommand/`, `internal/lease/` — bridge, wire rules, tab ownership
-- `internal/plainenglish/` — "click the Continue button" resolved without a model in the common case
 - `internal/setuptools/` — setup, registration, token rotation, selftest
 - `handcium/` — the agent: `agent` (ACP), `turn`, `loop`, `sites`, `models`, `tabdriver`, `hands`, `core`
 - `extension/` — the Dia extension (JavaScript, loaded unpacked)
