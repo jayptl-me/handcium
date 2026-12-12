@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -463,18 +464,25 @@ func AskT3(ctx context.Context, what, detail string) (map[string]any, error) {
 }
 
 func GitStatus(ctx context.Context) map[string]any {
-	return RunOnce(ctx, "git status --short --branch", 20, true, nil)
+	return RunOnce(ctx, "git", 20, false, []string{"status", "--short", "--branch"})
 }
 
 func GitDiff(ctx context.Context, path string, staged bool) map[string]any {
-	cmd := "git diff"
+	args := []string{"diff"}
 	if staged {
-		cmd += " --cached"
+		args = append(args, "--cached")
 	}
 	if path != "" {
-		cmd += " -- " + path
+		if strings.ContainsAny(path, ";|&$`<>\n\r") {
+			return map[string]any{"ok": false, "error": fmt.Sprintf("invalid path for git diff: %q", path)}
+		}
+		full, err := Resolve(ctx, path)
+		if err != nil {
+			return map[string]any{"ok": false, "error": err.Error()}
+		}
+		args = append(args, "--", full)
 	}
-	return RunOnce(ctx, cmd, 30, true, nil)
+	return RunOnce(ctx, "git", 30, false, args)
 }
 
 func GitLog(ctx context.Context, limit int) map[string]any {
@@ -484,7 +492,7 @@ func GitLog(ctx context.Context, limit int) map[string]any {
 	if limit > 100 {
 		limit = 100
 	}
-	return RunOnce(ctx, fmt.Sprintf("git log --oneline -n %d", limit), 20, true, nil)
+	return RunOnce(ctx, "git", 20, false, []string{"log", "--oneline", "-n", strconv.Itoa(limit)})
 }
 
 // ---- skills -----------------------------------------------------------------
@@ -543,7 +551,7 @@ func ReadSkill(name string, maxChars int) (map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if full != root && !strings.HasPrefix(full, root+string(filepath.Separator)) {
+	if !isWithin(root, full) {
 		return nil, fmt.Errorf("that path is outside the skills folder")
 	}
 	path := filepath.Join(full, "SKILL.md")
@@ -770,7 +778,7 @@ func StepDone(stepID, result string, failed bool) map[string]any {
 		return map[string]any{"ok": false, "error": fmt.Sprintf("step %q is a symlink and cannot be marked", stepID)}
 	}
 	path, err := realPath(candidate)
-	if err != nil || path == baseDir || !strings.HasPrefix(path, baseDir+string(filepath.Separator)) {
+	if err != nil || path == baseDir || !isWithin(baseDir, path) {
 		return map[string]any{"ok": false, "error": fmt.Sprintf("step %q resolves outside the steps folder", stepID)}
 	}
 	data, err := os.ReadFile(path)
@@ -978,17 +986,28 @@ func AllowMain(ctx context.Context, argv []string) int {
 		fmt.Printf("cannot grant: %s\n", err)
 		return 2
 	}
-	_ = os.MkdirAll(filepath.Dir(AllowPath()), 0o700)
-	_ = os.Chmod(filepath.Dir(AllowPath()), 0o700)
+	allowPath := AllowPath()
+	if err := os.MkdirAll(filepath.Dir(allowPath), 0o700); err != nil {
+		fmt.Printf("cannot grant: %s\n", err)
+		return 1
+	}
+	_ = os.Chmod(filepath.Dir(allowPath), 0o700) // #nosec G302 -- directory requires execute bit for traversal (0700)
 	if minutes < 1 {
 		minutes = 1
 	}
 	expires := float64(time.Now().UnixMilli())/1000.0 + float64(minutes)*60
 	sort.Strings(allow)
-	data, _ := json.Marshal(map[string]any{"cwd": root, "expires": expires, "allow": allow})
-	_ = os.WriteFile(AllowPath(), data, 0o600)
+	data, err := json.Marshal(map[string]any{"cwd": root, "expires": expires, "allow": allow})
+	if err != nil {
+		fmt.Printf("cannot grant: %s\n", err)
+		return 1
+	}
+	if err := os.WriteFile(allowPath, data, 0o600); err != nil {
+		fmt.Printf("cannot grant: %s\n", err)
+		return 1
+	}
 	fmt.Printf("granted %v for %s until %s\n", allow, root,
 		time.Unix(int64(expires), 0).UTC().Format("2006-01-02T15:04:05Z"))
-	fmt.Printf("the ChatGPT tunnel reads it from %s\n", AllowPath())
+	fmt.Printf("the ChatGPT tunnel reads it from %s\n", allowPath)
 	return 0
 }

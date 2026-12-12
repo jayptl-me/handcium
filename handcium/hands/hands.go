@@ -242,6 +242,16 @@ type OutsideFolder struct{ Msg string }
 
 func (e *OutsideFolder) Error() string { return e.Msg }
 
+// isWithin reports whether child is equal to or inside parent. Both paths
+// must be cleaned absolute paths.
+func isWithin(parent, child string) bool {
+	rel, err := filepath.Rel(parent, child)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+}
+
 // Resolve is a path inside the session directory, or a loud refusal.
 func Resolve(ctx context.Context, path string) (string, error) {
 	root, err := WorkingDir(ctx)
@@ -261,7 +271,7 @@ func Resolve(ctx context.Context, path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if real != root && !strings.HasPrefix(real, root+string(filepath.Separator)) {
+	if !isWithin(root, real) {
 		return "", &OutsideFolder{Msg: fmt.Sprintf("%q is outside the session directory %s", path, root)}
 	}
 	return real, nil
@@ -307,14 +317,18 @@ func relatedRowFor(ctx context.Context) *relatedRow {
 	return &row
 }
 
-func saveRelated(session, cwd string, folders []string) {
+func saveRelated(session, cwd string, folders []string) error {
 	t := relatedTable()
 	t[session] = relatedRow{CWD: cwd, Folders: folders, At: float64(time.Now().UnixMicro()) / 1e6}
+	target := relatedPath()
+	if err := os.MkdirAll(filepath.Dir(target), 0o750); err != nil {
+		return err
+	}
 	data, err := json.MarshalIndent(t, "", " ")
 	if err != nil {
-		return
+		return err
 	}
-	_ = sysutil.WriteFileAtomic(relatedPath(), data, 0o644)
+	return sysutil.WriteFileAtomic(target, data, 0o644)
 }
 
 // RelatedFolders is the extra roots this thread may read.
@@ -352,11 +366,11 @@ func ResolveRead(ctx context.Context, path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if real == root || strings.HasPrefix(real, root+string(filepath.Separator)) {
+	if isWithin(root, real) {
 		return real, nil
 	}
 	for _, folder := range RelatedFolders(ctx) {
-		if real == folder || strings.HasPrefix(real, folder+string(filepath.Separator)) {
+		if isWithin(folder, real) {
 			return real, nil
 		}
 	}
@@ -368,6 +382,10 @@ func ResolveRead(ctx context.Context, path string) (string, error) {
 func AddRelatedFolder(ctx context.Context, path, why string) map[string]any {
 	raw := strings.TrimSpace(path)
 	fail := func(msg string) map[string]any { return map[string]any{"ok": false, "error": msg} }
+	session := ctxSession(ctx)
+	if session == "" {
+		return fail("no active session; cannot add a related folder")
+	}
 	if raw == "" {
 		return fail("name the folder to add in `path`")
 	}
@@ -383,13 +401,12 @@ func AddRelatedFolder(ctx context.Context, path, why string) map[string]any {
 		return fail(err.Error())
 	}
 	root, _ = realPath(root)
-	sep := string(filepath.Separator)
 	switch {
 	case full == root:
 		return fail("that is the project folder itself, which is already readable; related folders are the places that are not")
-	case strings.HasPrefix(full, root+sep):
+	case isWithin(root, full):
 		return fail(fmt.Sprintf("%s is inside the project folder, so it is already readable and needs no entry", raw))
-	case root == full || strings.HasPrefix(root, full+sep):
+	case isWithin(full, root):
 		return fail(fmt.Sprintf("%s contains the project folder, so adding it would make everything under it readable. Name the folder you actually need", raw))
 	}
 	folders := RelatedFolders(ctx)
@@ -402,7 +419,9 @@ func AddRelatedFolder(ctx context.Context, path, why string) map[string]any {
 		return fail(fmt.Sprintf("already %d related folders; drop one before adding another", RelatedMax))
 	}
 	folders = append(folders, full)
-	saveRelated(ctxSession(ctx), root, folders)
+	if err := saveRelated(session, root, folders); err != nil {
+		return fail(fmt.Sprintf("could not save related folders: %v", err))
+	}
 	logLine("related: +" + full)
 	return map[string]any{"ok": true, "path": full, "why": sysutil.TruncateRunes(why, 200), "folders": folders, "read_only": true}
 }
@@ -435,7 +454,9 @@ func DropRelatedFolder(ctx context.Context, path string) map[string]any {
 		return map[string]any{"ok": false, "error": err.Error()}
 	}
 	root, _ = realPath(root)
-	saveRelated(ctxSession(ctx), root, kept)
+	if err := saveRelated(ctxSession(ctx), root, kept); err != nil {
+		return map[string]any{"ok": false, "error": fmt.Sprintf("could not save related folders: %v", err)}
+	}
 	logLine("related: -" + full)
 	return map[string]any{"ok": true, "path": full, "folders": kept}
 }
@@ -468,12 +489,21 @@ func AllowGrants(ctx context.Context) map[string]bool {
 	if g.Expires < float64(time.Now().UnixMicro())/1e6 {
 		return nil
 	}
-	named, _ := realPath(g.CWD)
+	if strings.TrimSpace(g.CWD) == "" {
+		return nil
+	}
+	named, err := realPath(g.CWD)
+	if err != nil {
+		return nil
+	}
 	root, err := WorkingDir(ctx)
 	if err != nil {
 		return nil
 	}
-	root, _ = realPath(root)
+	root, err = realPath(root)
+	if err != nil {
+		return nil
+	}
 	if named != root {
 		return nil
 	}
@@ -512,9 +542,8 @@ func InBuildFolder(ctx context.Context, path string) bool {
 	if err != nil {
 		return false
 	}
-	sep := string(filepath.Separator)
 	for _, root := range buildRoots(ctx) {
-		if full == root || strings.HasPrefix(full, root+sep) {
+		if isWithin(root, full) {
 			return true
 		}
 	}
@@ -526,10 +555,19 @@ func commandStaysHere(ctx context.Context, command string) bool {
 	if err != nil || !InBuildFolder(ctx, wd) {
 		return false
 	}
-	for _, words := range Segments(command) {
-		for _, w := range words[1:] {
-			if strings.HasPrefix(w, "/") || strings.HasPrefix(w, "~") || strings.Contains(w, "..") {
-				return false
+	tok := tokenizeShell(command)
+	if tok.unclosedQuote || tok.trailingEsc || tok.hasRedirect || tok.hasExpansion || len(tok.segments) == 0 {
+		return false
+	}
+	for _, words := range tok.segments {
+		for _, w := range words {
+			for _, cand := range tokenPathCandidates(w) {
+				if strings.HasPrefix(cand, "/") || strings.HasPrefix(cand, "~") || strings.Contains(cand, "..") {
+					return false
+				}
+				if looksLikePath(cand) && !InBuildFolder(ctx, cand) {
+					return false
+				}
 			}
 		}
 	}
@@ -590,25 +628,133 @@ func ChildEnv() []string {
 	return env
 }
 
+type shellTokens struct {
+	segments      [][]string
+	unclosedQuote bool
+	trailingEsc   bool
+	hasRedirect   bool
+	hasExpansion  bool
+}
+
+// tokenizeShell splits a shell command into unquoted word segments while
+// tracking syntax constructs that security gates must fail closed on.
+func tokenizeShell(command string) shellTokens {
+	var res shellTokens
+	var cur strings.Builder
+	var curSeg []string
+	hasToken := false
+	inSingle := false
+	inDouble := false
+
+	flushToken := func() {
+		if hasToken {
+			curSeg = append(curSeg, cur.String())
+			cur.Reset()
+			hasToken = false
+		}
+	}
+	flushSeg := func() {
+		flushToken()
+		if len(curSeg) > 0 {
+			res.segments = append(res.segments, curSeg)
+			curSeg = nil
+		}
+	}
+
+	runes := []rune(command)
+	for i := 0; i < len(runes); i++ {
+		r := runes[i]
+		switch {
+		case inSingle:
+			if r == '\'' {
+				inSingle = false
+			} else {
+				cur.WriteRune(r)
+			}
+		case inDouble:
+			switch r {
+			case '"':
+				inDouble = false
+			case '\\':
+				if i+1 >= len(runes) {
+					res.trailingEsc = true
+				} else {
+					next := runes[i+1]
+					switch next {
+					case '"', '\\', '$', '`':
+						cur.WriteRune(next)
+						i++
+					case '\n':
+						i++
+					default:
+						cur.WriteRune('\\')
+					}
+				}
+			case '$', '`':
+				res.hasExpansion = true
+				cur.WriteRune(r)
+			default:
+				cur.WriteRune(r)
+			}
+		default:
+			switch r {
+			case '\'':
+				inSingle = true
+				hasToken = true
+			case '"':
+				inDouble = true
+				hasToken = true
+			case '\\':
+				if i+1 >= len(runes) {
+					res.trailingEsc = true
+				} else {
+					next := runes[i+1]
+					i++
+					if next != '\n' {
+						cur.WriteRune(next)
+						hasToken = true
+					}
+				}
+			case '|', ';', '&', '\n':
+				flushSeg()
+			case '<', '>':
+				res.hasRedirect = true
+				flushToken()
+			case '$', '`':
+				res.hasExpansion = true
+				cur.WriteRune(r)
+				hasToken = true
+			case ' ', '\t', '\r':
+				flushToken()
+			default:
+				cur.WriteRune(r)
+				hasToken = true
+			}
+		}
+	}
+	if inSingle || inDouble {
+		res.unclosedQuote = true
+	}
+	flushSeg()
+	return res
+}
+
+// tokenPathCandidates returns the token itself plus any flag-attached value
+// (e.g. --file=/etc/passwd or -f/etc/passwd) that could carry a file path.
+func tokenPathCandidates(word string) []string {
+	cands := []string{word}
+	if idx := strings.IndexByte(word, '='); idx >= 0 && idx+1 < len(word) {
+		cands = append(cands, word[idx+1:])
+	}
+	if strings.HasPrefix(word, "-") && !strings.HasPrefix(word, "--") && len(word) > 2 {
+		cands = append(cands, word[2:])
+	}
+	return cands
+}
+
 // Segments cuts a chained command into the pieces a shell would run.
 func Segments(command string) [][]string {
-	pieces, buf := []string{}, strings.Builder{}
-	for _, ch := range command {
-		if ch == '|' || ch == ';' || ch == '&' || ch == '\n' {
-			pieces = append(pieces, buf.String())
-			buf.Reset()
-		} else {
-			buf.WriteRune(ch)
-		}
-	}
-	pieces = append(pieces, buf.String())
-	out := [][]string{}
-	for _, p := range pieces {
-		if w := strings.Fields(strings.TrimSpace(p)); len(w) > 0 {
-			out = append(out, w)
-		}
-	}
-	return out
+	return tokenizeShell(command).segments
 }
 
 func baseVerb(words []string) (verb, next string) {
@@ -713,7 +859,8 @@ func Gate(ctx context.Context, command string) string {
 	if Mode == "dangerous" {
 		return ""
 	}
-	for _, words := range Segments(command) {
+	tok := tokenizeShell(command)
+	for _, words := range tok.segments {
 		verb, nxt := baseVerb(words)
 		if denyVerbs[verb] {
 			return fmt.Sprintf("%q is refused in %s mode", verb, Mode)
@@ -728,29 +875,38 @@ func Gate(ctx context.Context, command string) string {
 	if Mode != "safe" {
 		return ""
 	}
+	if tok.unclosedQuote || tok.trailingEsc {
+		return "unclosed quote or trailing escape is refused in safe mode"
+	}
+	if tok.hasRedirect {
+		return "redirection is refused in safe mode: it reads or writes outside normal arguments"
+	}
+	if tok.hasExpansion {
+		return "shell expansion is refused in safe mode: it can expand to arbitrary paths or commands"
+	}
 	for _, bad := range safeForbidden {
 		if strings.Contains(command, bad) {
 			return fmt.Sprintf("%q is refused in safe mode: it writes or runs something else", bad)
 		}
 	}
-	for _, words := range Segments(command) {
+	for _, words := range tok.segments {
 		verb, nxt := baseVerb(words)
 		if verb == "git" {
 			if !safeGit[nxt] {
 				return fmt.Sprintf("'git %s' is not a read-only git command", nxt)
 			}
-			continue
-		}
-		if !safeVerbs[verb] {
+		} else if !safeVerbs[verb] {
 			return fmt.Sprintf("%q is not a read-only verb", verb)
 		}
 		for _, word := range words[1:] {
-			if !looksLikePath(word) {
-				continue
-			}
-			if _, err := Resolve(ctx, word); err != nil {
-				if _, ok := err.(*OutsideFolder); ok {
-					return fmt.Sprintf("%q is outside the session directory", word)
+			for _, cand := range tokenPathCandidates(word) {
+				if !looksLikePath(cand) {
+					continue
+				}
+				if _, err := Resolve(ctx, cand); err != nil {
+					if _, ok := err.(*OutsideFolder); ok {
+						return fmt.Sprintf("%q is outside the session directory", cand)
+					}
 				}
 			}
 		}
