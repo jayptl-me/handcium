@@ -1,0 +1,8 @@
+branch: stitch/enforce-agent-stamping-tab-isolation-jm0-6df8e0ba-5faa-4c59-b3ef-0287d9507b2b
+head: 382a258e92ffb7f825a0ee156cb1c8e00980d7e4
+base: b880f4b7c9f52f157272f614fc996eb912fd0ede (origin/dj/features after pagination landing)
+merge-tree: git merge-tree --write-tree origin/dj/features <head> exit=0 (no conflicts)
+proof: go build ./... exit=0 ; go test ./internal/lease/ ./internal/mcpserver/ -> ok both ; go-test exit=0 (at checked-out exact head)
+proof2: bun test tests/command_tab.test.ts tests/owners.test.ts tests/tab_state.test.ts tests/window_lease.test.ts -> 60 pass 0 fail ; bun-test exit=0
+visual: NOT RUN - extension background/lease logic + Go internals, no user screen surface touched (extension/*.js are background scripts); no capture faked.
+verdict: MERGE (slices/handcium.md row 14; lead re-verified sequentially at exact head)
