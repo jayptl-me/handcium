@@ -12,11 +12,12 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/jayptl-me/handcium/internal/bridgecommand"
 )
 
 // CallWait and TabWait mirror CALL_WAIT_S and TAB_WAIT_S.
@@ -24,8 +25,6 @@ const (
 	CallWait = 90 * time.Second
 	TabWait  = 20 * time.Second
 )
-
-var loopbackHosts = map[string]bool{"127.0.0.1": true, "::1": true, "localhost": true}
 
 // TokenPath is where the bridge token file lives (DIA_BRIDGE_TOKEN wins).
 var TokenPath string
@@ -166,8 +165,7 @@ func BridgeURL() (string, error) {
 	if raw == "" {
 		raw = "http://127.0.0.1:9777"
 	}
-	parts, err := url.Parse(raw)
-	if err != nil || parts.Scheme != "http" || !loopbackHosts[strings.ToLower(parts.Hostname())] {
+	if !bridgecommand.IsLoopbackHTTP(raw) {
 		return "", fmt.Errorf("DIA_BRIDGE must be a loopback http URL (127.0.0.1, ::1 or localhost): this process sends the bridge token to it, so %q is refused. Leave DIA_BRIDGE unset when the bridge is on this machine", raw)
 	}
 	return strings.TrimRight(raw, "/"), nil
@@ -194,7 +192,7 @@ func Token() (string, error) {
 
 // No proxies, ever: a request to 127.0.0.1 carrying the token must not go to
 // a proxy named by the environment.
-var httpClient = &http.Client{Transport: &http.Transport{Proxy: nil}}
+var httpClient = bridgecommand.Client()
 
 // sendFunc is the one POST to /request, with the token. Tests swap it.
 var sendFunc = func(body []byte, timeout time.Duration) (map[string]any, error) {
@@ -239,14 +237,7 @@ var sendFunc = func(body []byte, timeout time.Duration) (map[string]any, error) 
 // NeverStarted is the bridge's proof nobody took the command, so re-sending
 // cannot repeat it: started false and withdrawn true with a timeout error.
 func NeverStarted(response map[string]any) bool {
-	if ok, _ := response["ok"].(bool); ok {
-		return false
-	}
-	errText, _ := response["error"].(string)
-	started, hasStarted := response["started"].(bool)
-	withdrawn, _ := response["withdrawn"].(bool)
-	return strings.Contains(errText, "timeout waiting for extension") &&
-		hasStarted && !started && withdrawn
+	return bridgecommand.NeverStarted(response)
 }
 
 // Post wraps every command as {"cmd": {...}, "timeout": N} and re-sends once
@@ -328,32 +319,15 @@ func fetchHealth() any {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/health", nil)
-	if err != nil {
+	res := bridgecommand.ProbeHealth(ctx, httpClient, base+"/health")
+	switch res.Status {
+	case bridgecommand.HealthOK:
+		return res.Data
+	case bridgecommand.HealthUnreadable:
+		return Unreadable
+	default:
 		return NoAnswer
 	}
-	resp, err := httpClient.Do(req)
-	if err != nil {
-		return NoAnswer
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return Unreadable
-	}
-	body, err := io.ReadAll(resp.Body)
-	if err != nil || len(bytes.TrimSpace(body)) == 0 {
-		return Unreadable
-	}
-	dec := json.NewDecoder(bytes.NewReader(body))
-	dec.UseNumber()
-	var parsed any
-	if err := dec.Decode(&parsed); err != nil {
-		return Unreadable
-	}
-	if _, isMap := parsed.(map[string]any); !isMap {
-		return Unreadable
-	}
-	return parsed
 }
 
 // Health is the bridge's own view of the worker, as a parsed dict or marker.

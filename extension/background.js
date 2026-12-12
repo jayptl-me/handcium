@@ -13,7 +13,7 @@ const BUILD = '2026-12-11-per-tab-cdp-state';
 // live Dia tab through chrome.debugger (CDP 1.3). No launch flag, no restart.
 //
 // Commands: status, list_tabs, attach, detach, eval, cdp, navigate, snapshot,
-//           click, click_text, fill, network, body, console, shot,
+//           click, fill, network, body, console, shot,
 //           batch, wait_for, type, editor_set, press, reload_extension
 //           act, find, scroll, drag, mouse  (real input; 2026-11-26)
 //           claim, release  (work in our own tab, never Jay's; 2026-11-26)
@@ -1225,12 +1225,6 @@ async function run(cmd) {
       return { clicked: r, target };
     }
 
-    case 'click_text': {
-      const target = await resolveTarget({ text: cmd.text });
-      const r = await perform('click', target, cmd);
-      return { clicked: r, target };
-    }
-
     // A <select> is not an input: calling an input's value setter on one throws
     // "Illegal invocation" (proved 2026-11-26), so it takes its own path.
     case 'fill': {
@@ -1484,7 +1478,19 @@ async function run(cmd) {
           startedAt: Date.now(),
         };
         if (mode === 'video') {
-          if (!(await chrome.offscreen.hasDocument().catch(() => false))) {
+          const offscreenUrl = chrome.runtime.getURL('offscreen.html');
+          let hasOffscreen = false;
+          if (typeof chrome.runtime.getContexts === 'function') {
+            const contexts = await chrome.runtime.getContexts({
+              contextTypes: ['OFFSCREEN_DOCUMENT'],
+              documentUrls: [offscreenUrl],
+            });
+            hasOffscreen = contexts.length > 0;
+          } else {
+            const matchedClients = await clients.matchAll();
+            hasOffscreen = matchedClients.some((c) => c.url === offscreenUrl);
+          }
+          if (!hasOffscreen) {
             await chrome.offscreen.createDocument({
               url: 'offscreen.html',
               reasons: ['BLOBS'],

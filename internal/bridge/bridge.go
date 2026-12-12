@@ -985,23 +985,13 @@ func (s *Server) doPost(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) alreadyServing() bool {
-	client := s.httpClient()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(s.cfg.BaseURL, "/")+"/health", nil)
-	if err != nil {
+	res := bridgecommand.ProbeHealth(ctx, s.httpClient(), strings.TrimRight(s.cfg.BaseURL, "/")+"/health")
+	if res.Status != bridgecommand.HealthOK {
 		return false
 	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return false
-	}
-	defer resp.Body.Close()
-	var m map[string]any
-	if json.NewDecoder(resp.Body).Decode(&m) != nil {
-		return false
-	}
-	ok, _ := m["ok"].(bool)
+	ok, _ := res.Data["ok"].(bool)
 	return ok
 }
 
