@@ -1,0 +1,351 @@
+{
+  "summary": {
+    "HIGH": 7,
+    "MEDIUM": 75
+  },
+  "entries": [
+    {
+      "severity": "HIGH",
+      "rule_id": "G703",
+      "file": "handcium/agent/state.go",
+      "details": "Path traversal via taint analysis: os.WriteFile",
+      "count": 1
+    },
+    {
+      "severity": "HIGH",
+      "rule_id": "G703",
+      "file": "handcium/core/say.go",
+      "details": "Path traversal via taint analysis: os.WriteFile",
+      "count": 1
+    },
+    {
+      "severity": "HIGH",
+      "rule_id": "G703",
+      "file": "handcium/hands/tools.go",
+      "details": "Path traversal via taint analysis: os.WriteFile",
+      "count": 1
+    },
+    {
+      "severity": "HIGH",
+      "rule_id": "G703",
+      "file": "handcium/models/refresh.go",
+      "details": "Path traversal via taint analysis: os.WriteFile",
+      "count": 1
+    },
+    {
+      "severity": "HIGH",
+      "rule_id": "G703",
+      "file": "internal/mcpserver/server.go",
+      "details": "Path traversal via taint analysis: os.ReadFile",
+      "count": 1
+    },
+    {
+      "severity": "HIGH",
+      "rule_id": "G703",
+      "file": "internal/setuptools/register.go",
+      "details": "Path traversal via taint analysis: os.WriteFile",
+      "count": 1
+    },
+    {
+      "severity": "HIGH",
+      "rule_id": "G703",
+      "file": "internal/setuptools/rotate.go",
+      "details": "Path traversal via taint analysis: os.WriteFile",
+      "count": 1
+    },
+    {
+      "severity": "MEDIUM",
+      "rule_id": "G112",
+      "file": "internal/bridge/bridge.go",
+      "details": "Potential Slowloris Attack because ReadHeaderTimeout is not configured in the http.Server",
+      "count": 1
+    },
+    {
+      "severity": "MEDIUM",
+      "rule_id": "G204",
+      "file": "cmd/handcium/wire.go",
+      "details": "Subprocess launched with variable",
+      "count": 1
+    },
+    {
+      "severity": "MEDIUM",
+      "rule_id": "G204",
+      "file": "handcium/hands/tools.go",
+      "details": "Subprocess launched with variable",
+      "count": 2
+    },
+    {
+      "severity": "MEDIUM",
+      "rule_id": "G204",
+      "file": "handcium/mcpclient/mcpclient.go",
+      "details": "Subprocess launched with a potential tainted input or cmd arguments",
+      "count": 1
+    },
+    {
+      "severity": "MEDIUM",
+      "rule_id": "G204",
+      "file": "internal/mcpserver/server.go",
+      "details": "Subprocess launched with variable",
+      "count": 1
+    },
+    {
+      "severity": "MEDIUM",
+      "rule_id": "G301",
+      "file": "handcium/core/say.go",
+      "details": "Expect directory permissions to be 0750 or less",
+      "count": 1
+    },
+    {
+      "severity": "MEDIUM",
+      "rule_id": "G301",
+      "file": "handcium/core/stuck.go",
+      "details": "Expect directory permissions to be 0750 or less",
+      "count": 1
+    },
+    {
+      "severity": "MEDIUM",
+      "rule_id": "G301",
+      "file": "handcium/hands/tools.go",
+      "details": "Expect directory permissions to be 0750 or less",
+      "count": 3
+    },
+    {
+      "severity": "MEDIUM",
+      "rule_id": "G301",
+      "file": "handcium/models/refresh.go",
+      "details": "Expect directory permissions to be 0750 or less",
+      "count": 1
+    },
+    {
+      "severity": "MEDIUM",
+      "rule_id": "G301",
+      "file": "handcium/turn/receipt.go",
+      "details": "Expect directory permissions to be 0750 or less",
+      "count": 1
+    },
+    {
+      "severity": "MEDIUM",
+      "rule_id": "G301",
+      "file": "internal/setuptools/rotate.go",
+      "details": "Expect directory permissions to be 0750 or less",
+      "count": 1
+    },
+    {
+      "severity": "MEDIUM",
+      "rule_id": "G302",
+      "file": "handcium/agent/state.go",
+      "details": "Expect file permissions to be 0600 or less",
+      "count": 1
+    },
+    {
+      "severity": "MEDIUM",
+      "rule_id": "G302",
+      "file": "handcium/core/pacing.go",
+      "details": "Expect file permissions to be 0600 or less",
+      "count": 1
+    },
+    {
+      "severity": "MEDIUM",
+      "rule_id": "G302",
+      "file": "handcium/core/say.go",
+      "details": "Expect file permissions to be 0600 or less",
+      "count": 1
+    },
+    {
+      "severity": "MEDIUM",
+      "rule_id": "G302",
+      "file": "handcium/hands/tools.go",
+      "details": "Expect file permissions to be 0600 or less",
+      "count": 1
+    },
+    {
+      "severity": "MEDIUM",
+      "rule_id": "G302",
+      "file": "internal/setuptools/rotate.go",
+      "details": "Expect file permissions to be 0600 or less",
+      "count": 1
+    },
+    {
+      "severity": "MEDIUM",
+      "rule_id": "G304",
+      "file": "handcium/agent/state.go",
+      "details": "Potential file inclusion via variable",
+      "count": 1
+    },
+    {
+      "severity": "MEDIUM",
+      "rule_id": "G304",
+      "file": "handcium/core/buildguard.go",
+      "details": "Potential file inclusion via variable",
+      "count": 1
+    },
+    {
+      "severity": "MEDIUM",
+      "rule_id": "G304",
+      "file": "handcium/core/lanes.go",
+      "details": "Potential file inclusion via variable",
+      "count": 1
+    },
+    {
+      "severity": "MEDIUM",
+      "rule_id": "G304",
+      "file": "handcium/core/notify.go",
+      "details": "Potential file inclusion via variable",
+      "count": 1
+    },
+    {
+      "severity": "MEDIUM",
+      "rule_id": "G304",
+      "file": "handcium/core/pacing.go",
+      "details": "Potential file inclusion via variable",
+      "count": 3
+    },
+    {
+      "severity": "MEDIUM",
+      "rule_id": "G304",
+      "file": "handcium/core/say.go",
+      "details": "Potential file inclusion via variable",
+      "count": 3
+    },
+    {
+      "severity": "MEDIUM",
+      "rule_id": "G304",
+      "file": "handcium/core/status.go",
+      "details": "Potential file inclusion via variable",
+      "count": 1
+    },
+    {
+      "severity": "MEDIUM",
+      "rule_id": "G304",
+      "file": "handcium/hands/tools.go",
+      "details": "Potential file inclusion via variable",
+      "count": 10
+    },
+    {
+      "severity": "MEDIUM",
+      "rule_id": "G304",
+      "file": "handcium/loop/loop.go",
+      "details": "Potential file inclusion via variable",
+      "count": 1
+    },
+    {
+      "severity": "MEDIUM",
+      "rule_id": "G304",
+      "file": "handcium/models/refresh.go",
+      "details": "Potential file inclusion via variable",
+      "count": 2
+    },
+    {
+      "severity": "MEDIUM",
+      "rule_id": "G304",
+      "file": "handcium/tabdriver/tabdriver.go",
+      "details": "Potential file inclusion via variable",
+      "count": 1
+    },
+    {
+      "severity": "MEDIUM",
+      "rule_id": "G304",
+      "file": "internal/bridge/bridge.go",
+      "details": "Potential file inclusion via variable",
+      "count": 1
+    },
+    {
+      "severity": "MEDIUM",
+      "rule_id": "G304",
+      "file": "internal/mcpserver/server.go",
+      "details": "Potential file inclusion via variable",
+      "count": 1
+    },
+    {
+      "severity": "MEDIUM",
+      "rule_id": "G304",
+      "file": "internal/setuptools/register.go",
+      "details": "Potential file inclusion via variable",
+      "count": 3
+    },
+    {
+      "severity": "MEDIUM",
+      "rule_id": "G304",
+      "file": "internal/setuptools/rotate.go",
+      "details": "Potential file inclusion via variable",
+      "count": 2
+    },
+    {
+      "severity": "MEDIUM",
+      "rule_id": "G304",
+      "file": "internal/setuptools/setup.go",
+      "details": "Potential file inclusion via variable",
+      "count": 6
+    },
+    {
+      "severity": "MEDIUM",
+      "rule_id": "G306",
+      "file": "handcium/agent/state.go",
+      "details": "Expect WriteFile permissions to be 0600 or less",
+      "count": 2
+    },
+    {
+      "severity": "MEDIUM",
+      "rule_id": "G306",
+      "file": "handcium/core/core.go",
+      "details": "Expect WriteFile permissions to be 0600 or less",
+      "count": 1
+    },
+    {
+      "severity": "MEDIUM",
+      "rule_id": "G306",
+      "file": "handcium/core/say.go",
+      "details": "Expect WriteFile permissions to be 0600 or less",
+      "count": 1
+    },
+    {
+      "severity": "MEDIUM",
+      "rule_id": "G306",
+      "file": "handcium/hands/hands.go",
+      "details": "Expect WriteFile permissions to be 0600 or less",
+      "count": 1
+    },
+    {
+      "severity": "MEDIUM",
+      "rule_id": "G306",
+      "file": "handcium/hands/tools.go",
+      "details": "Expect WriteFile permissions to be 0600 or less",
+      "count": 5
+    },
+    {
+      "severity": "MEDIUM",
+      "rule_id": "G306",
+      "file": "handcium/models/refresh.go",
+      "details": "Expect WriteFile permissions to be 0600 or less",
+      "count": 2
+    },
+    {
+      "severity": "MEDIUM",
+      "rule_id": "G306",
+      "file": "handcium/turn/receipt.go",
+      "details": "Expect WriteFile permissions to be 0600 or less",
+      "count": 1
+    },
+    {
+      "severity": "MEDIUM",
+      "rule_id": "G306",
+      "file": "internal/bridge/client.go",
+      "details": "Expect WriteFile permissions to be 0600 or less",
+      "count": 1
+    },
+    {
+      "severity": "MEDIUM",
+      "rule_id": "G306",
+      "file": "internal/mcpserver/tools.go",
+      "details": "Expect WriteFile permissions to be 0600 or less",
+      "count": 3
+    },
+    {
+      "severity": "MEDIUM",
+      "rule_id": "G306",
+      "file": "internal/setuptools/selftest.go",
+      "details": "Expect WriteFile permissions to be 0600 or less",
+      "count": 1
+    }
+  ]
+}

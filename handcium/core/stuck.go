@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/jayptl-me/handcium/internal/sysutil"
 )
 
 // RecoveriesDir holds one row per session. Set before use in tests.
@@ -71,8 +73,8 @@ func Note(session, what string, ok bool, detail string) map[string]any {
 	}
 	steps, _ := data["steps"].([]any)
 	steps = append(steps, map[string]any{
-		"t": now, "what": truncRunes(what, 120), "ok": ok,
-		"detail": truncRunes(detail, 200),
+		"t": now, "what": sysutil.TruncateRunes(what, 120), "ok": ok,
+		"detail": sysutil.TruncateRunes(detail, 200),
 	})
 	data["steps"] = steps
 	data["attempts"] = len(steps)
@@ -100,7 +102,7 @@ func GiveUp(session, why string) map[string]any {
 	if why == "" {
 		why = "gave up"
 	}
-	data["why"] = truncRunes(why, 300)
+	data["why"] = sysutil.TruncateRunes(why, 300)
 	data["stoppedAt"] = now
 	writeStuck(session, data)
 	return data

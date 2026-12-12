@@ -1,0 +1,7 @@
+branch: stitch/turn-lifecycle-fixes-and-offline-tests-jm0-4a889692-6a7c-4179-b74c-4c70d8f26d97
+head: 500947dac38615d42cfea677439f781727a0ca05
+base: 0512d3bb2070ce54ecc42ebff4de0fd5702360e7 (origin/dj/features at proof)
+merge-tree: git merge-tree --write-tree origin/dj/features <head> exit=0 (no conflicts)
+proof: go build ./... exit=0 ; go test ./handcium/turn/ -> ok github.com/jayptl-me/handcium/handcium/turn ; go-test exit=0 (at checked-out exact head, printed before run)
+visual: NOT RUN - Go library/CLI internals (handcium/turn), no screen surface; no capture faked. Extension UI untouched by this change.
+verdict: MERGE (slices/handcium.md row 23; lead re-verified at exact head)
