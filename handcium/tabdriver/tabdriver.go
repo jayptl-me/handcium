@@ -29,33 +29,133 @@ const (
 // TokenPath is where the bridge token file lives (DIA_BRIDGE_TOKEN wins).
 var TokenPath string
 
+const handciumModule = "github.com/jayptl-me/handcium"
+
+var (
+	osExecutable = os.Executable
+	osGetwd      = os.Getwd
+)
+
+func resolvedExecutable() (string, error) {
+	exe, err := osExecutable()
+	if err != nil {
+		return "", err
+	}
+	if resolved, err := filepath.EvalSymlinks(exe); err == nil {
+		exe = resolved
+	}
+	return exe, nil
+}
+
+func isHandciumGoMod(path string) bool {
+	if filepath.Base(path) != "go.mod" {
+		return false
+	}
+	root, err := os.OpenRoot(filepath.Dir(path))
+	if err != nil {
+		return false
+	}
+	defer root.Close()
+	data, err := root.ReadFile("go.mod")
+	if err != nil {
+		return false
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		if i := strings.Index(line, "//"); i >= 0 {
+			line = line[:i]
+		}
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		if fields[0] == "module" {
+			if len(fields) != 2 {
+				return false
+			}
+			return strings.Trim(fields[1], "\"`") == handciumModule
+		}
+	}
+	return false
+}
+
+func walkUpHandciumRoot(start string) (string, bool) {
+	dir := start
+	if abs, err := filepath.Abs(dir); err == nil {
+		dir = abs
+	}
+	for {
+		modPath := filepath.Join(dir, "go.mod")
+		if info, err := os.Stat(modPath); err == nil && !info.IsDir() {
+			if isHandciumGoMod(modPath) {
+				return dir, true
+			}
+			return "", false
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return "", false
+		}
+		dir = parent
+	}
+}
+
 // defaultTokenPath mirrors bridge.DefaultTokenPath: env override
 // (DIA_TOKEN_FILE, then HANDCIUM_TOKEN_FILE, then DIA_BRIDGE_TOKEN_PATH),
-// then walk up from cwd, then walk up from the executable's directory.
+// then walk up from the executable's directory, then walk up from cwd when
+// inside a verified Handcium checkout, else .bridge-token next to the executable.
 func defaultTokenPath() string {
 	for _, env := range []string{"DIA_TOKEN_FILE", "HANDCIUM_TOKEN_FILE", "DIA_BRIDGE_TOKEN_PATH"} {
 		if v := os.Getenv(env); v != "" {
 			return v
 		}
 	}
-	if cwd, err := os.Getwd(); err == nil {
-		if found, ok := walkUpToken(cwd); ok {
-			return found
-		}
-	}
-	if exe, err := os.Executable(); err == nil {
+	exe, exeErr := resolvedExecutable()
+	if exeErr == nil {
 		if found, ok := walkUpToken(filepath.Dir(exe)); ok {
 			return found
 		}
 	}
-	if abs, err := filepath.Abs(".bridge-token"); err == nil {
-		return abs
+	if cwd, err := osGetwd(); err == nil {
+		if root, ok := walkUpHandciumRoot(cwd); ok {
+			if found, ok := walkUpTokenWithin(cwd, root); ok {
+				return found
+			}
+		}
+	}
+	if exeErr == nil {
+		return filepath.Join(filepath.Dir(exe), ".bridge-token")
 	}
 	return ".bridge-token"
 }
 
 func walkUpToken(start string) (string, bool) {
-	return bridgecommand.WalkUpFile(start, ".bridge-token")
+	return walkUpTokenWithin(start, "")
+}
+
+func walkUpTokenWithin(start, stopAt string) (string, bool) {
+	dir := start
+	if abs, err := filepath.Abs(dir); err == nil {
+		dir = abs
+	}
+	if stopAt != "" {
+		if abs, err := filepath.Abs(stopAt); err == nil {
+			stopAt = abs
+		}
+	}
+	for {
+		cand := filepath.Join(dir, ".bridge-token")
+		if info, err := os.Stat(cand); err == nil && !info.IsDir() {
+			return cand, true
+		}
+		if stopAt != "" && dir == stopAt {
+			return "", false
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return "", false
+		}
+		dir = parent
+	}
 }
 
 func init() {

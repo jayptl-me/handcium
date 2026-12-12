@@ -136,6 +136,76 @@ func (s *Server) ensureBridge() {
 	}
 }
 
+const handciumModule = "github.com/jayptl-me/handcium"
+
+var (
+	osExecutable = os.Executable
+	osGetwd      = os.Getwd
+)
+
+func resolvedExecutable() (string, error) {
+	exe, err := osExecutable()
+	if err != nil {
+		return "", err
+	}
+	if resolved, err := filepath.EvalSymlinks(exe); err == nil {
+		exe = resolved
+	}
+	return exe, nil
+}
+
+func isHandciumGoMod(path string) bool {
+	if filepath.Base(path) != "go.mod" {
+		return false
+	}
+	root, err := os.OpenRoot(filepath.Dir(path))
+	if err != nil {
+		return false
+	}
+	defer root.Close()
+	data, err := root.ReadFile("go.mod")
+	if err != nil {
+		return false
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		if i := strings.Index(line, "//"); i >= 0 {
+			line = line[:i]
+		}
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		if fields[0] == "module" {
+			if len(fields) != 2 {
+				return false
+			}
+			return strings.Trim(fields[1], "\"`") == handciumModule
+		}
+	}
+	return false
+}
+
+func walkUpHandciumRoot(start string) (string, bool) {
+	dir := start
+	if abs, err := filepath.Abs(dir); err == nil {
+		dir = abs
+	}
+	for {
+		modPath := filepath.Join(dir, "go.mod")
+		if info, err := os.Stat(modPath); err == nil && !info.IsDir() {
+			if isHandciumGoMod(modPath) {
+				return dir, true
+			}
+			return "", false
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return "", false
+		}
+		dir = parent
+	}
+}
+
 // bridgeToken reads the token per call so a rotation takes effect without a
 // restart; the value is never logged.
 func bridgeToken() string {
@@ -146,14 +216,32 @@ func bridgeToken() string {
 	if v := os.Getenv("DIA_BRIDGE_TOKEN_FILE"); v != "" {
 		candidates = append(candidates, v)
 	}
-	candidates = append(candidates, ".bridge-token")
-	if exe, err := os.Executable(); err == nil {
+	if exe, err := resolvedExecutable(); err == nil {
 		dir := filepath.Dir(exe)
 		candidates = append(candidates,
 			filepath.Join(dir, ".bridge-token"),
 			filepath.Join(dir, "..", ".bridge-token"),
 			filepath.Join(dir, "..", "..", ".bridge-token"),
 		)
+	}
+	if cwd, err := osGetwd(); err == nil {
+		if root, ok := walkUpHandciumRoot(cwd); ok {
+			dir := cwd
+			if abs, err := filepath.Abs(dir); err == nil {
+				dir = abs
+			}
+			for {
+				candidates = append(candidates, filepath.Join(dir, ".bridge-token"))
+				if dir == root {
+					break
+				}
+				parent := filepath.Dir(dir)
+				if parent == dir {
+					break
+				}
+				dir = parent
+			}
+		}
 	}
 	for _, p := range candidates {
 		b, err := os.ReadFile(p)

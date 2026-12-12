@@ -284,3 +284,149 @@ func TestCountShapes(t *testing.T) {
 		}
 	}
 }
+
+func withTabdriverExecAndCwd(t *testing.T, exe, cwd string) {
+	t.Helper()
+	oldExe, oldCwd := osExecutable, osGetwd
+	osExecutable = func() (string, error) { return exe, nil }
+	osGetwd = func() (string, error) { return cwd, nil }
+	t.Cleanup(func() {
+		osExecutable = oldExe
+		osGetwd = oldCwd
+	})
+}
+
+func TestDefaultTokenPathPriorityAndModuleCheck(t *testing.T) {
+	t.Setenv("DIA_TOKEN_FILE", "")
+	t.Setenv("HANDCIUM_TOKEN_FILE", "")
+	t.Setenv("DIA_BRIDGE_TOKEN_PATH", "")
+
+	t.Run("executable path wins over cwd token", func(t *testing.T) {
+		exeRoot := t.TempDir()
+		exeTok := filepath.Join(exeRoot, ".bridge-token")
+		if err := os.WriteFile(exeTok, []byte("exe-tok\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		exePath := filepath.Join(exeRoot, "bin", "handcium")
+		if err := os.MkdirAll(filepath.Dir(exePath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(exePath, []byte("#!/bin/sh\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		cwdRoot := t.TempDir()
+		if err := os.WriteFile(filepath.Join(cwdRoot, "go.mod"), []byte("module github.com/jayptl-me/handcium\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(cwdRoot, ".bridge-token"), []byte("cwd-tok\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		withTabdriverExecAndCwd(t, exePath, cwdRoot)
+		if got := defaultTokenPath(); got != exeTok {
+			t.Fatalf("defaultTokenPath() = %q, want %q", got, exeTok)
+		}
+	})
+
+	t.Run("planted token in untrusted repo is ignored and falls back to exe dir", func(t *testing.T) {
+		exeDir := t.TempDir()
+		exePath := filepath.Join(exeDir, "handcium")
+		if err := os.WriteFile(exePath, []byte("#!/bin/sh\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		untrusted := t.TempDir()
+		if err := os.WriteFile(filepath.Join(untrusted, "go.mod"), []byte("module example.com/evil\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(untrusted, ".bridge-token"), []byte("evil-tok\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		withTabdriverExecAndCwd(t, exePath, untrusted)
+		want := filepath.Join(exeDir, ".bridge-token")
+		if got := defaultTokenPath(); got != want {
+			t.Fatalf("defaultTokenPath() = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("verified handcium checkout cwd fallback works during go run", func(t *testing.T) {
+		goRunDir := t.TempDir()
+		exePath := filepath.Join(goRunDir, "handcium")
+		if err := os.WriteFile(exePath, []byte("#!/bin/sh\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		checkout := t.TempDir()
+		if err := os.WriteFile(filepath.Join(checkout, "go.mod"), []byte("module github.com/jayptl-me/handcium\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		tok := filepath.Join(checkout, ".bridge-token")
+		if err := os.WriteFile(tok, []byte("dev-tok\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		sub := filepath.Join(checkout, "handcium", "tabdriver")
+		if err := os.MkdirAll(sub, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		withTabdriverExecAndCwd(t, exePath, sub)
+		if got := defaultTokenPath(); got != tok {
+			t.Fatalf("defaultTokenPath() = %q, want %q", got, tok)
+		}
+	})
+
+	t.Run("token above verified checkout root is not matched via cwd fallback", func(t *testing.T) {
+		goRunDir := t.TempDir()
+		exePath := filepath.Join(goRunDir, "handcium")
+		if err := os.WriteFile(exePath, []byte("#!/bin/sh\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		parent := t.TempDir()
+		if err := os.WriteFile(filepath.Join(parent, ".bridge-token"), []byte("outer-tok\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		checkout := filepath.Join(parent, "handcium")
+		if err := os.MkdirAll(checkout, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(checkout, "go.mod"), []byte("module github.com/jayptl-me/handcium\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		withTabdriverExecAndCwd(t, exePath, checkout)
+		want := filepath.Join(goRunDir, ".bridge-token")
+		if got := defaultTokenPath(); got != want {
+			t.Fatalf("defaultTokenPath() = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("symlinked executable locates token in target checkout", func(t *testing.T) {
+		checkout := t.TempDir()
+		tok := filepath.Join(checkout, ".bridge-token")
+		if err := os.WriteFile(tok, []byte("real-tok\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		realExe := filepath.Join(checkout, "handcium")
+		if err := os.WriteFile(realExe, []byte("#!/bin/sh\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		linkDir := t.TempDir()
+		linkExe := filepath.Join(linkDir, "handcium")
+		if err := os.Symlink(realExe, linkExe); err != nil {
+			t.Fatal(err)
+		}
+
+		untrusted := t.TempDir()
+		if err := os.WriteFile(filepath.Join(untrusted, ".bridge-token"), []byte("planted\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		withTabdriverExecAndCwd(t, linkExe, untrusted)
+		if got := defaultTokenPath(); got != tok {
+			t.Fatalf("defaultTokenPath() = %q, want %q", got, tok)
+		}
+	})
+}
