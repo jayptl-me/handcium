@@ -128,17 +128,44 @@ func (p *tomlParser) parseHeader(root map[string]any) (map[string]any, error) {
 		p.pos++
 	}
 	start := p.pos
-	depth := 1
+	inBasic := false
+	inLiteral := false
+	escaped := false
 	for !p.eof() {
 		c := p.s[p.pos]
 		if c == '\n' {
 			return nil, p.errAt("unterminated table header")
 		}
-		if c == ']' {
-			depth--
-			if depth == 0 {
-				break
+		if inBasic {
+			if escaped {
+				escaped = false
+			} else if c == '\\' {
+				escaped = true
+			} else if c == '"' {
+				inBasic = false
 			}
+			p.pos++
+			continue
+		}
+		if inLiteral {
+			if c == '\'' {
+				inLiteral = false
+			}
+			p.pos++
+			continue
+		}
+		if c == '"' {
+			inBasic = true
+			p.pos++
+			continue
+		}
+		if c == '\'' {
+			inLiteral = true
+			p.pos++
+			continue
+		}
+		if c == ']' {
+			break
 		}
 		p.pos++
 	}
@@ -166,13 +193,17 @@ func (p *tomlParser) parseHeader(root map[string]any) (map[string]any, error) {
 	if array {
 		return navigateTOMLArray(root, segs)
 	}
-	return navigateTOML(root, segs), nil
+	return navigateTOML(root, segs)
 }
 
-func navigateTOML(root map[string]any, segs []string) map[string]any {
+func navigateTOML(root map[string]any, segs []string) (map[string]any, error) {
 	node := root
 	for _, seg := range segs {
 		switch next := node[seg].(type) {
+		case nil:
+			m := map[string]any{}
+			node[seg] = m
+			node = m
 		case map[string]any:
 			node = next
 		case []any:
@@ -182,29 +213,34 @@ func navigateTOML(root map[string]any, segs []string) map[string]any {
 					continue
 				}
 			}
-			m := map[string]any{}
-			node[seg] = append(next, m)
-			node = m
+			return nil, fmt.Errorf("toml: %q is not a table", seg)
 		default:
-			m := map[string]any{}
-			node[seg] = m
-			node = m
+			return nil, fmt.Errorf("toml: %q is not a table", seg)
 		}
 	}
-	return node
+	return node, nil
 }
 
 func navigateTOMLArray(root map[string]any, segs []string) (map[string]any, error) {
 	if len(segs) == 0 {
 		return nil, fmt.Errorf("toml: empty table array header")
 	}
-	parent := navigateTOML(root, segs[:len(segs)-1])
+	parent, err := navigateTOML(root, segs[:len(segs)-1])
+	if err != nil {
+		return nil, err
+	}
 	last := segs[len(segs)-1]
 	m := map[string]any{}
 	switch existing := parent[last].(type) {
 	case nil:
 		parent[last] = []any{m}
 	case []any:
+		if len(existing) == 0 {
+			return nil, fmt.Errorf("toml: %q is not a table array", last)
+		}
+		if _, ok := existing[len(existing)-1].(map[string]any); !ok {
+			return nil, fmt.Errorf("toml: %q is not a table array", last)
+		}
 		parent[last] = append(existing, m)
 	default:
 		return nil, fmt.Errorf("toml: %q is not a table array", last)

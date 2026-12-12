@@ -190,4 +190,89 @@ func TestTunnelGrantRefuses(t *testing.T) {
 	if !strings.Contains(runErrMsg, "handcium hands allow --minutes 15 --run") {
 		t.Fatalf("tunnel run refusal error = %q, want handcium hands allow --minutes 15 --run", runErrMsg)
 	}
+	sibling := t.TempDir()
+	res, err = CallTool(ctx, "add_related_folder", map[string]any{"path": sibling, "why": "read"}, true)
+	if err != nil || res["ok"] != false || res["needs_human"] != true {
+		t.Fatalf("tunnel add_related_folder without grant = %v err %v", res, err)
+	}
+	if got := RelatedFolders(ctx); len(got) != 0 {
+		t.Fatalf("refused tunnel add_related_folder added folder: %v", got)
+	}
+	res, err = CallTool(ctx, "step_done", map[string]any{"step_id": "20261211-060000-abcdef", "result": "ok"}, true)
+	if err != nil || res["ok"] != false || res["needs_human"] != true {
+		t.Fatalf("tunnel step_done without grant = %v err %v", res, err)
+	}
+}
+
+func TestAutoOKNeverApprovesAddRelatedFolder(t *testing.T) {
+	ctx, dir := testCtx(t)
+	buildDir := filepath.Join(dir, "Projects", "Games", "zombie-city")
+	if err := os.MkdirAll(buildDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, kind := range []string{"read", "edit", "execute", "other"} {
+		if AutoOK(ctx, "add_related_folder", kind, map[string]any{"path": buildDir}) {
+			t.Fatalf("AutoOK must never approve add_related_folder (kind=%s)", kind)
+		}
+	}
+}
+
+func TestStepDoneRejectsTraversalAndSymlinks(t *testing.T) {
+	_, dir := testCtx(t)
+	outsideDir := t.TempDir()
+	outsideFile := filepath.Join(outsideDir, "victim.json")
+	orig := `{"status":"waiting","secret":"keep"}`
+	if err := os.WriteFile(outsideFile, []byte(orig), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(stepsDir(), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Relative traversal to outsideFile (without .json suffix).
+	rel, err := filepath.Rel(stepsDir(), strings.TrimSuffix(outsideFile, ".json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Symlink inside stepsDir with a valid stepID name pointing to outsideFile.
+	validID := "20261211-061500-abcdef"
+	linkPath := filepath.Join(stepsDir(), validID+".json")
+	if err := os.Symlink(outsideFile, linkPath); err != nil {
+		t.Fatal(err)
+	}
+
+	// Also put a json file directly in dir (parent of stepsDir) for simple "../" test.
+	parentFile := filepath.Join(dir, "state-victim.json")
+	if err := os.WriteFile(parentFile, []byte(orig), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	badIDs := []string{
+		"../state-victim",
+		rel,
+		strings.TrimSuffix(outsideFile, ".json"),
+		"/etc/passwd",
+		"20261211-061500-ABCDEF", // uppercase hex
+		"20261211-061500-abcde",  // too short
+		"20261211-061500-abcdefg",
+		"not-a-step-id",
+		validID, // symlink pointing outside stepsDir
+	}
+	for _, id := range badIDs {
+		res := StepDone(id, "pwned", false)
+		if res["ok"] != false {
+			t.Fatalf("StepDone(%q) must fail, got %v", id, res)
+		}
+	}
+
+	// Verify neither outside file nor parent file was modified.
+	for _, p := range []string{outsideFile, parentFile} {
+		data, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(data) != orig {
+			t.Fatalf("%s was modified: %q", p, string(data))
+		}
+	}
 }
