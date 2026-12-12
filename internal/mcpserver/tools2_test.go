@@ -895,7 +895,7 @@ func TestRegisteredTools2MCPHandlers(t *testing.T) {
 	t.Run("dia_cdp", func(t *testing.T) {
 		res, err := cs.CallTool(ctx, &mcp.CallToolParams{
 			Name:      "dia_cdp",
-			Arguments: map[string]any{"method": "Page.getFrameTree"},
+			Arguments: map[string]any{"method": "Page.reload"},
 		})
 		if err != nil || res.IsError {
 			t.Fatalf("dia_cdp failed: res=%+v err=%v", res, err)

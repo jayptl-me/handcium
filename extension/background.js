@@ -6,7 +6,7 @@
 // "which build is running" on 3 Dec 2026 and a live sweep contradicted the
 // code on disk. The `status` reply's `browser` field is the second,
 // shape-level way to tell them apart; this string is the first.
-const BUILD = '2026-12-11-per-tab-cdp-state';
+const BUILD = '2026-12-11-cookie-scope-cdp-allowlist';
 
 // Dia Live Bridge — command channel.
 // The extension long-polls the local bridge for commands and executes them against a
@@ -34,6 +34,12 @@ import { isEmptyShell, isWebPage, pageKind, isClosableOrphan, sweepableEmpty, ti
 import { loadClaimedWindows, planWindowReuse, releaseWindow } from './window-lease.js';
 import { adoptUnattributed, forgetTab, recordOwner, tabsForRelease, unattributedFor } from './owners.js';
 import { resolveCommandTab } from './command-tab.js';
+import {
+  cdpMethodRefusal,
+  cookieDomainRefusal,
+  cookieTabRefusal,
+  cookieValuesForExport,
+} from './cdp-guard.js';
 import {
   buildInterceptCommand,
   clearTabCapture,
@@ -1063,8 +1069,22 @@ async function run(cmd) {
       // {} and looks like an empty result rather than a result not yet arrived.
       return { value: await evaluate(cmd.expression, cmd.awaitPromise !== false) };
 
-    case 'cdp':
+    case 'cdp': {
+      const refusal = cdpMethodRefusal(cmd.method);
+      if (refusal) throw new Error(refusal);
       return { result: await send(cmd.method, cmd.params || {}) };
+    }
+
+    case 'upload_file': {
+      if (!Array.isArray(cmd.files) || !cmd.files.length) throw new Error('upload_file needs files');
+      if (cmd.backendNodeId == null || !Number.isFinite(Number(cmd.backendNodeId))) {
+        throw new Error('upload_file needs backendNodeId');
+      }
+      const backendNodeId = Number(cmd.backendNodeId);
+      const files = cmd.files.map((f) => String(f));
+      await send('DOM.setFileInputFiles', { files, backendNodeId });
+      return { uploaded: true, files: files.length, backendNodeId };
+    }
 
     case 'navigate': {
       const r = await send('Page.navigate', { url: cmd.url });
@@ -1347,9 +1367,14 @@ async function run(cmd) {
 
     // ---------- session and network control ----------
     case 'cookies': {
+      if (attachedTabId == null) throw new Error('not attached to a tab');
+      const tab = await chrome.tabs.get(attachedTabId);
+      const tabRefusal = cookieTabRefusal(tab && tab.url);
+      if (tabRefusal) throw new Error(tabRefusal);
+
       const action = cmd.action || 'get';
       if (action === 'get') {
-        const r = await send('Storage.getCookies', {});
+        const r = await send('Network.getCookies', { urls: [tab.url] });
         const list = (r.cookies || []).filter((c) =>
           (cmd.domain ? (c.domain || '').includes(cmd.domain) : true) &&
           (cmd.name ? c.name === cmd.name : true));
@@ -1359,11 +1384,13 @@ async function run(cmd) {
             name: c.name, domain: c.domain, path: c.path, httpOnly: c.httpOnly,
             secure: c.secure, expires: c.expires, size: (c.value || '').length,
           })),
-          ...(cmd.values ? { values: list.map((c) => ({ name: c.name, value: c.value })) } : {}),
+          ...(cmd.values ? { values: cookieValuesForExport(list) } : {}),
         };
       }
       if (action === 'set') {
         if (!cmd.name || !cmd.domain) throw new Error('cookies set needs name and domain');
+        const domainRefusal = cookieDomainRefusal(tab.url, cmd.domain);
+        if (domainRefusal) throw new Error(domainRefusal);
         const r = await send('Network.setCookie', {
           name: cmd.name, value: cmd.value == null ? '' : String(cmd.value), domain: cmd.domain,
           path: cmd.path || '/', secure: !!cmd.secure, httpOnly: !!cmd.httpOnly,
@@ -1372,8 +1399,16 @@ async function run(cmd) {
         return { saved: r.success !== false, name: cmd.name, domain: cmd.domain };
       }
       if (action === 'clear') {
-        await send('Network.clearBrowserCookies');
-        return { cleared: true };
+        const r = await send('Network.getCookies', { urls: [tab.url] });
+        const list = r.cookies || [];
+        for (const c of list) {
+          await send('Network.deleteCookies', {
+            name: c.name,
+            ...(c.domain ? { domain: c.domain } : { url: tab.url }),
+            ...(c.path ? { path: c.path } : {}),
+          });
+        }
+        return { cleared: true, count: list.length };
       }
       throw new Error('cookies action must be get, set or clear');
     }
