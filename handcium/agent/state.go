@@ -46,7 +46,7 @@ func (s *Server) saveState(state map[string]any) {
 		_ = os.MkdirAll(dir, 0o700)
 	}
 	if existing, err := os.ReadFile(path); err == nil {
-		_ = os.WriteFile(path+".bak", existing, 0o600)
+		_ = sysutil.WriteFileAtomic(path+".bak", existing, 0o600)
 	}
 	data, err := json.MarshalIndent(state, "", " ")
 	if err != nil {
