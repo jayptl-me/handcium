@@ -267,7 +267,10 @@ func (s *Server) bridge(cmd map[string]any, timeout float64) (map[string]any, er
 	lease.ArmExit(func() {
 		lease.SendExit(s.bridgeURL, bridgeToken(), lease.AgentID)
 	})
-	body, _ := json.Marshal(payload)
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return nil, fmt.Errorf("marshal bridge payload: %w", err)
+	}
 	req, err := http.NewRequest(http.MethodPost, s.bridgeURL+"/request", bytes.NewReader(body))
 	if err != nil {
 		return nil, err

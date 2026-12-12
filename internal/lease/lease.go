@@ -36,35 +36,16 @@ func NewAgentID() string {
 // new process release a tab it never opened.
 var AgentID = NewAgentID()
 
-// Stamp returns a copy of cmd with agent set. It never mutates the caller's
-// map and never overwrites an agent already there.
+// Stamp returns a copy of cmd with agent unconditionally set to the process
+// identity. It never mutates the caller's map and always overwrites any
+// pre-set agent value so callers cannot spoof another process.
 func Stamp(cmd map[string]any, agent string) map[string]any {
 	out := make(map[string]any, len(cmd)+1)
 	for k, v := range cmd {
 		out[k] = v
 	}
-	if !truthy(out["agent"]) {
-		out["agent"] = agent
-	}
+	out["agent"] = agent
 	return out
-}
-
-func truthy(v any) bool {
-	switch t := v.(type) {
-	case nil:
-		return false
-	case string:
-		return t != ""
-	case bool:
-		return t
-	case float64:
-		return t != 0
-	case int:
-		return t != 0
-	case int64:
-		return t != 0
-	}
-	return true
 }
 
 // ExitTimeoutSeconds is the ceiling for the exit release, in seconds.
