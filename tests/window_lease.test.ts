@@ -159,24 +159,28 @@ test("another agent's page keeps the window open, even when it looks like a shel
   expect(ownedTabs.has(mine.id)).toBe(false);    // A's own page did go
   expect(owners.get(theirs.id)).toBe("agent-b");
 
-  // The control: the legacy caller names no agent, so the same window is given back. This is the
-  // old answer, kept deliberately, and it is what shows the refusal above came from the agent.
-  const legacy = await release(b, win.id, ownedTabs, ownedWindows, owners);
-  expect(legacy.windowRemoved).toBe(true);
-  expect(b.removed).toEqual([win.id]);
+  // An agentless caller fails closed too: it must refuse to remove a window holding a live agent's tab.
+  const anon = await release(b, win.id, ownedTabs, ownedWindows, owners);
+  expect(anon.windowRemoved).toBe(false);
+  expect(anon.keptTabs).toEqual([theirs.id]);
+  expect(b.removed).toEqual([]);
+  expect(b.wins.has(win.id)).toBe(true);
+  expect(ownedWindows.has(win.id)).toBe(true);
+  expect(ownedTabs.has(theirs.id)).toBe(true);
 });
 
 test("a window holding even one tab of Jay's is refused, never emptied", async () => {
   const b = fakeBrowser();
   const ownedTabs = new Set<number>();
   const ownedWindows = new Set<number>();
+  const owners = new Map<number, string>();
   const win = await b.api.windows.create();
   ownedWindows.add(win.id);
   const ours = await b.api.tabs.create({ windowId: win.id, url: OUR_ORIGIN + "shell.html" });
-  ownedTabs.add(ours.id);
+  ownedTabs.add(ours.id); owners.set(ours.id, "agent-a");
   const his = await b.api.tabs.create({ windowId: win.id, url: "https://example.com/notes" });
 
-  const lease = await release(b, win.id, ownedTabs, ownedWindows);
+  const lease = await release(b, win.id, ownedTabs, ownedWindows, owners, "agent-a");
 
   expect(lease.windowRemoved).toBe(false);
   expect(b.removed).toEqual([]);           // the window is still there
@@ -192,12 +196,13 @@ test("a parked tab that has not got a URL yet is waited for, then the window is 
   const b = fakeBrowser({ park: ["about:blank", START_PAGE] });
   const ownedTabs = new Set<number>();
   const ownedWindows = new Set<number>();
+  const owners = new Map<number, string>();
   const win = await b.api.windows.create();
   ownedWindows.add(win.id);
   const tab = await b.api.tabs.create({ windowId: win.id, url: OUR_ORIGIN + "shell.html" });
-  ownedTabs.add(tab.id);
+  ownedTabs.add(tab.id); owners.set(tab.id, "agent-a");
 
-  const lease = await release(b, win.id, ownedTabs, ownedWindows);
+  const lease = await release(b, win.id, ownedTabs, ownedWindows, owners, "agent-a");
 
   // The broken reply, word for word, is {"windowRemoved":false,"keptTabs":[…],
   // "why":"that window holds 1 tab(s) that are not ours"} — this line fails with it.
@@ -216,12 +221,13 @@ test("a parked tab already showing a real page is refused on the first read, no 
   const b = fakeBrowser({ park: ["https://example.com/"] });
   const ownedTabs = new Set<number>();
   const ownedWindows = new Set<number>();
+  const owners = new Map<number, string>();
   const win = await b.api.windows.create();
   ownedWindows.add(win.id);
   const tab = await b.api.tabs.create({ windowId: win.id, url: OUR_ORIGIN + "shell.html" });
-  ownedTabs.add(tab.id);
+  ownedTabs.add(tab.id); owners.set(tab.id, "agent-a");
 
-  const lease = await release(b, win.id, ownedTabs, ownedWindows);
+  const lease = await release(b, win.id, ownedTabs, ownedWindows, owners, "agent-a");
 
   expect(lease.windowRemoved).toBe(false);
   expect(b.removed).toEqual([]);           // windows.remove was never called
@@ -237,13 +243,14 @@ test("a parked tab that never gets a URL is refused at the deadline, and still d
   const b = fakeBrowser({ park: ["about:blank"] });
   const ownedTabs = new Set<number>();
   const ownedWindows = new Set<number>();
+  const owners = new Map<number, string>();
   const win = await b.api.windows.create();
   ownedWindows.add(win.id);
   const tab = await b.api.tabs.create({ windowId: win.id, url: OUR_ORIGIN + "shell.html" });
-  ownedTabs.add(tab.id);
+  ownedTabs.add(tab.id); owners.set(tab.id, "agent-a");
 
   const started = Date.now();
-  const lease = await release(b, win.id, ownedTabs, ownedWindows);
+  const lease = await release(b, win.id, ownedTabs, ownedWindows, owners, "agent-a");
 
   expect(lease.windowRemoved).toBe(false);
   expect(b.removed).toEqual([]);
@@ -350,7 +357,7 @@ test("a window holding only Jay's page is still given up, claimed or not", async
   expect(ownedWindows.has(win.id)).toBe(false);
 });
 
-test("with no agent named the claim is dropped, as the legacy path always did", async () => {
+test("with no agent named, a window holding a live agent's tab is refused and keeps its claim", async () => {
   const b = fakeBrowser();
   const win = await b.api.windows.create();
   const ownedWindows = new Set<number>([win.id]);
@@ -362,11 +369,25 @@ test("with no agent named the claim is dropped, as the legacy path always did", 
 
   const lease = await release(b, win.id, ownedTabs, ownedWindows, owners);
 
-  // No caller named: every owned tab is ours, so the union is the legacy answer, and a refused
-  // window is given up. An older client depends on this.
+  // No caller named: fail closed — neither tab is ours, the live agent's tab is not closed,
+  // and the shared window claim is preserved while "somebody" is still using it.
   expect(lease.windowRemoved).toBe(false);
-  expect(lease.sharedWith).toBeUndefined();
-  expect(ownedWindows.has(win.id)).toBe(false);
+  expect(lease.keptTabs).toEqual([ours.id, his.id]);
+  expect(lease.sharedWith).toEqual([ours.id]);
+  expect(ownedWindows.has(win.id)).toBe(true);
+});
+
+test("with no agent named, an empty window holding only an unowned shell can still be removed", async () => {
+  const b = fakeBrowser();
+  const win = await b.api.windows.create();
+  const ownedWindows = new Set<number>([win.id]);
+  const shell = await b.api.tabs.create({ windowId: win.id, url: OUR_ORIGIN + "shell.html" });
+  const ownedTabs = new Set([shell.id]);
+  const owners = new Map<number, string>();
+
+  const lease = await releaseWindow(b.api, win.id, { ownedTabs, ownedWindows, owners, ourOrigin: OUR_ORIGIN, agent: "" });
+  expect(lease.windowRemoved).toBe(true);
+  expect(b.removed).toEqual([win.id]);
 });
 
 test("the claim, as a table: a window holding none of our tabs is not ours", () => {
