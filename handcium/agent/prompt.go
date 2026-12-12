@@ -14,6 +14,7 @@ import (
 	"github.com/jayptl-me/handcium/handcium/hands"
 	"github.com/jayptl-me/handcium/handcium/loop"
 	"github.com/jayptl-me/handcium/handcium/turn"
+	"github.com/jayptl-me/handcium/internal/sysutil"
 )
 
 // T3 wraps every user message in <user_request>…</user_request> carrying
@@ -26,14 +27,6 @@ func unwrap(raw string) string {
 		return strings.TrimSpace(m[1])
 	}
 	return strings.TrimSpace(raw)
-}
-
-func truncateRunes(s string, n int) string {
-	r := []rune(s)
-	if len(r) <= n {
-		return s
-	}
-	return string(r[:n])
 }
 
 func typeShort(err error) string {
@@ -97,10 +90,10 @@ func (s *Server) announceChat(sessionID string, conv *turn.Conversation) {
 	if s.Now != nil {
 		now = s.Now()
 	}
-	stamp := truncateRunes(now.UTC().Format("2006-01-02T15:04:05Z"), 128)
+	stamp := sysutil.TruncateRunes(now.UTC().Format("2006-01-02T15:04:05Z"), 128)
 	s.update(sessionID, map[string]any{
 		"sessionUpdate": "session_info_update",
-		"title":         truncateRunes(title, 1024),
+		"title":         sysutil.TruncateRunes(title, 1024),
 		"updatedAt":     stamp,
 	})
 }
@@ -108,11 +101,11 @@ func (s *Server) announceChat(sessionID string, conv *turn.Conversation) {
 func (s *Server) notice(sessionID, title, description, severity string) {
 	payload := map[string]any{
 		"sessionUpdate": "notice",
-		"title":         truncateRunes(title, 1024),
-		"severity":      truncateRunes(severity, 64),
+		"title":         sysutil.TruncateRunes(title, 1024),
+		"severity":      sysutil.TruncateRunes(severity, 64),
 	}
 	if description != "" {
-		payload["description"] = truncateRunes(description, 4096)
+		payload["description"] = sysutil.TruncateRunes(description, 4096)
 	}
 	s.update(sessionID, payload)
 }
@@ -317,7 +310,7 @@ func (s *Server) prompt(rid json.RawMessage, params map[string]any) {
 		}
 	}
 	userText := unwrap(raw.String())
-	s.logf("session/prompt on %s: %q (v%d)", sessionID, truncateRunes(userText, 120), map[bool]int{true: 2, false: 1}[v2])
+	s.logf("session/prompt on %s: %q (v%d)", sessionID, sysutil.TruncateRunes(userText, 120), map[bool]int{true: 2, false: 1}[v2])
 	if v2 {
 		s.result(rid, map[string]any{})
 		s.update(sessionID, map[string]any{"sessionUpdate": "state_update", "state": "running"})

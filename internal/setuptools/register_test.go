@@ -87,7 +87,7 @@ func TestSpliceCreatesTheChain(t *testing.T) {
 	if !strings.Contains(out, `"theme":"dark"`) {
 		t.Fatalf("other keys must survive: %s", out)
 	}
-	obj, err := parseJSONAny(stripLineBlock(out))
+	obj, err := parseJSONAny(stripJSONC(out))
 	if err != nil || !hasDiaAnyDepth(obj) {
 		t.Fatalf("dia entry missing after splice: %v %v", obj, err)
 	}
@@ -361,5 +361,223 @@ func TestFetchHealthSendsTokenAndRefusesRedirect(t *testing.T) {
 	}
 	if targetHit {
 		t.Fatal("fetchHealth followed HTTP 302 redirect")
+	}
+}
+
+func TestJSONCStrippingPreservesStringsAndInlineComments(t *testing.T) {
+	// Strings containing //, /* */, and trailing-comma-like sequences must survive,
+	// and inline // comments must be accepted by Validate, Already, and parseForFormat.
+	text := "{\n" +
+		"  \"url\": \"https://example.com/*keep*/path\", // inline comment\n" +
+		"  \"pattern\": \"a, } /* not a comment */\",\n" +
+		"  /* block\n" +
+		"     comment */\n" +
+		"  \"mcp\": {\n" +
+		"    \"servers\": {\n" +
+		"      \"dia\": { \"command\": [\"/bin/handcium\", \"serve\"], }, // trailing comma + inline\n" +
+		"    },\n" +
+		"  },\n" +
+		"}\n"
+
+	if err := Validate("jsonc", text); err != nil {
+		t.Fatalf("Validate(jsonc) rejected valid JSONC: %v", err)
+	}
+
+	obj, err := parseForFormat(text, "jsonc")
+	if err != nil {
+		t.Fatalf("parseForFormat(jsonc) failed: %v", err)
+	}
+	m := obj.(map[string]any)
+	if m["url"] != "https://example.com/*keep*/path" {
+		t.Fatalf("url altered: %q", m["url"])
+	}
+	if m["pattern"] != "a, } /* not a comment */" {
+		t.Fatalf("pattern altered: %q", m["pattern"])
+	}
+
+	p := filepath.Join(t.TempDir(), "opencode.jsonc")
+	writeFile(t, p, text)
+	if !Already(p, []string{"mcp", "servers"}) {
+		t.Fatal("Already must find dia in valid JSONC with inline comments")
+	}
+
+	// Unterminated block comment must be rejected cleanly.
+	unterminated := "{\n  \"a\": 1 /* unterminated\n}\n"
+	if err := Validate("jsonc", unterminated); err == nil {
+		t.Fatal("Validate(jsonc) must reject unterminated /* comment")
+	}
+}
+
+func TestRegisterMainWriteAllFiltersUnproved(t *testing.T) {
+	cfg, _, home := testConfig(t)
+	claudePath := filepath.Join(home, ".claude.json")
+	cursorPath := filepath.Join(home, ".cursor", "mcp.json")
+	writeFile(t, claudePath, `{"theme":"dark"}`+"\n")
+	writeFile(t, cursorPath, `{"theme":"dark"}`+"\n")
+
+	// --write-all without --force-unproved must write proved harnesses and exit 0.
+	if rc := RegisterMain([]string{"--write-all"}, cfg); rc != 0 {
+		t.Fatalf("--write-all with unproved present: rc=%d, want 0\nout:\n%s", rc, cfg.Out.(*bytes.Buffer).String())
+	}
+	if !Already(claudePath, []string{"mcpServers"}) {
+		t.Fatal("proved harness claude should have been written")
+	}
+	if Already(cursorPath, []string{"mcpServers"}) {
+		t.Fatal("unproved harness cursor must not be written without --force-unproved")
+	}
+
+	// Explicit --write cursor without --force-unproved must still refuse (exit 1).
+	cfg.Out = &bytes.Buffer{}
+	if rc := RegisterMain([]string{"--write", "cursor"}, cfg); rc != 1 {
+		t.Fatalf("--write cursor without force: rc=%d, want 1", rc)
+	}
+
+	// --write-all --force-unproved writes unproved harnesses too.
+	cfg.Out = &bytes.Buffer{}
+	if rc := RegisterMain([]string{"--write-all", "--force-unproved"}, cfg); rc != 0 {
+		t.Fatalf("--write-all --force-unproved: rc=%d\nout:\n%s", rc, cfg.Out.(*bytes.Buffer).String())
+	}
+	if !Already(cursorPath, []string{"mcpServers"}) {
+		t.Fatal("cursor should have been written with --force-unproved")
+	}
+}
+
+func TestStripJSONC(t *testing.T) {
+	t.Run("preserves newlines in block comments", func(t *testing.T) {
+		in := "{\n/* line 1\nline 2\nline 3 */\n\"a\": 1,\n}\n"
+		got := stripJSONC(in)
+		if strings.Count(got, "\n") != strings.Count(in, "\n") {
+			t.Fatalf("newline count changed: got %d, want %d\n%q", strings.Count(got, "\n"), strings.Count(in, "\n"), got)
+		}
+		if _, err := parseJSONAny(got); err != nil {
+			t.Fatalf("parseJSONAny failed: %v\n%q", err, got)
+		}
+	})
+
+	t.Run("preserves escaped quotes and slashes inside strings", func(t *testing.T) {
+		in := `{"a": "quote \" // not comment", "b": "end \\", "arr": [1, 2,],}`
+		got := stripJSONC(in)
+		obj, err := parseJSONAny(got)
+		if err != nil {
+			t.Fatalf("parseJSONAny failed: %v\n%q", err, got)
+		}
+		m := obj.(map[string]any)
+		if m["a"] != `quote " // not comment` || m["b"] != `end \` {
+			t.Fatalf("strings altered: %#v", m)
+		}
+	})
+
+	t.Run("leaves unterminated block comment intact", func(t *testing.T) {
+		in := `{"a": 1 /* unterminated`
+		got := stripJSONC(in)
+		if !strings.Contains(got, "/* unterminated") {
+			t.Fatalf("unterminated block comment was stripped: %q", got)
+		}
+		if _, err := parseJSONAny(got); err == nil {
+			t.Fatal("expected parse error for unterminated block comment")
+		}
+	})
+
+	t.Run("strips trailing comma separated by comment", func(t *testing.T) {
+		in := "{\"a\": 1, /* comment */ }"
+		got := stripJSONC(in)
+		if _, err := parseJSONAny(got); err != nil {
+			t.Fatalf("parseJSONAny failed: %v\n%q", err, got)
+		}
+	})
+}
+
+func TestDiffHelpers(t *testing.T) {
+	if got := formatRange(0, 1); got != "1" {
+		t.Fatalf("formatRange(0, 1) = %q, want 1", got)
+	}
+	if got := formatRange(3, 0); got != "3,0" {
+		t.Fatalf("formatRange(3, 0) = %q, want 3,0", got)
+	}
+	if got := formatRange(2, 4); got != "3,4" {
+		t.Fatalf("formatRange(2, 4) = %q, want 3,4", got)
+	}
+
+	if got := splitLines(""); len(got) != 0 {
+		t.Fatalf("splitLines empty = %#v", got)
+	}
+	if got := splitLines("a\r\nb\r\n"); len(got) != 2 || got[0] != "a" || got[1] != "b" {
+		t.Fatalf("splitLines CRLF = %#v", got)
+	}
+	if got := splitLines("a\nb"); len(got) != 2 || got[1] != "b" {
+		t.Fatalf("splitLines no trailing newline = %#v", got)
+	}
+
+	diff := unifiedDiff("line1\nline2\nline3\n", "line1\nchanged\nline3\n")
+	for _, want := range []string{"--- before", "+++ after", "@@ -1,3 +1,3 @@", " line1", "-line2", "+changed", " line3"} {
+		if !strings.Contains(diff, want) {
+			t.Fatalf("unifiedDiff missing %q:\n%s", want, diff)
+		}
+	}
+	same := unifiedDiff("a\n", "a\n")
+	if strings.Contains(same, "@@") {
+		t.Fatalf("identical inputs should produce no hunks:\n%s", same)
+	}
+}
+
+func TestListAndRegisterMainFlags(t *testing.T) {
+	cfg, _, home := testConfig(t)
+	claudePath := filepath.Join(home, ".claude.json")
+	writeFile(t, claudePath, `{"theme":"dark"}`+"\n")
+
+	// List output includes binary, root, PROVED, unproved, and found path.
+	if rc := List(cfg); rc != 0 {
+		t.Fatalf("List rc=%d", rc)
+	}
+	listOut := cfg.Out.(*bytes.Buffer).String()
+	for _, want := range []string{"binary:", "root:", "PROVED", "unproved", "found " + claudePath, "--force-unproved"} {
+		if !strings.Contains(listOut, want) {
+			t.Fatalf("List missing %q:\n%s", want, listOut)
+		}
+	}
+
+	// --list via RegisterMain
+	cfg.Out = &bytes.Buffer{}
+	if rc := RegisterMain([]string{"--list"}, cfg); rc != 0 || !strings.Contains(cfg.Out.(*bytes.Buffer).String(), "claude") {
+		t.Fatalf("--list rc=%d out=%s", rc, cfg.Out.(*bytes.Buffer).String())
+	}
+
+	// --check via RegisterMain
+	cfg.Out = &bytes.Buffer{}
+	if rc := RegisterMain([]string{"--check"}, cfg); rc != 0 || !strings.Contains(cfg.Out.(*bytes.Buffer).String(), "NO dia entry") {
+		t.Fatalf("--check rc=%d out=%s", rc, cfg.Out.(*bytes.Buffer).String())
+	}
+
+	// --dry-run via RegisterMain writes nothing and prints diff.
+	cfg.Out = &bytes.Buffer{}
+	if rc := RegisterMain([]string{"--write", "claude", "--dry-run"}, cfg); rc != 0 {
+		t.Fatalf("--dry-run rc=%d out=%s", rc, cfg.Out.(*bytes.Buffer).String())
+	}
+	dryOut := cfg.Out.(*bytes.Buffer).String()
+	if !strings.Contains(dryOut, "would write") || !strings.Contains(dryOut, "+++ after") {
+		t.Fatalf("--dry-run output unexpected:\n%s", dryOut)
+	}
+	if Already(claudePath, []string{"mcpServers"}) {
+		t.Fatal("--dry-run must not modify file")
+	}
+
+	// No args prints usage and exits 0.
+	cfg.Out = &bytes.Buffer{}
+	if rc := RegisterMain(nil, cfg); rc != 0 || !strings.Contains(cfg.Out.(*bytes.Buffer).String(), "usage: register") {
+		t.Fatalf("no-args rc=%d out=%s", rc, cfg.Out.(*bytes.Buffer).String())
+	}
+
+	// --help exits 0.
+	cfg.Out = &bytes.Buffer{}
+	cfg.Err = &bytes.Buffer{}
+	if rc := RegisterMain([]string{"--help"}, cfg); rc != 0 {
+		t.Fatalf("--help rc=%d, want 0", rc)
+	}
+
+	// Unknown flag exits 2.
+	cfg.Out = &bytes.Buffer{}
+	cfg.Err = &bytes.Buffer{}
+	if rc := RegisterMain([]string{"--not-a-real-flag"}, cfg); rc != 2 {
+		t.Fatalf("unknown flag rc=%d, want 2", rc)
 	}
 }

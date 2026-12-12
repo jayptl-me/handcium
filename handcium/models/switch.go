@@ -1,16 +1,15 @@
 package models
 
 import (
-	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
-	"io"
-	"net/http"
 	"os"
 	"strings"
 	"time"
 
 	"github.com/jayptl-me/handcium/handcium/tabdriver"
+	"github.com/jayptl-me/handcium/internal/bridgecommand"
 )
 
 // Read scripts: one expression per read of what the page's own picker shows.
@@ -151,37 +150,13 @@ func BridgeReady(timeout time.Duration) bool {
 	if timeout <= 0 {
 		timeout = 500 * time.Millisecond
 	}
-	client := &http.Client{
-		Transport: &http.Transport{Proxy: nil},
-		Timeout:   timeout,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			return fmt.Errorf("bridge client refused HTTP redirect")
-		},
-	}
-	req, err := http.NewRequest(http.MethodGet, BridgeHealth, nil)
-	if err != nil {
+	tok, _ := tabdriver.Token()
+	res := bridgecommand.ProbeHealth(context.Background(), bridgecommand.ClientWithTimeout(timeout), BridgeHealth, tok)
+	if res.Status != bridgecommand.HealthOK {
 		return false
 	}
-	if tok, err := tabdriver.Token(); err == nil && tok != "" {
-		req.Header.Set("x-bridge-token", tok)
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return false
-	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return false
-	}
-	dec := json.NewDecoder(bytes.NewReader(body))
-	dec.UseNumber()
-	var state map[string]any
-	if err := dec.Decode(&state); err != nil {
-		return false
-	}
-	ok, _ := state["ok"].(bool)
-	count, has := tabdriver.Count(state["pollers"])
+	ok, _ := res.Data["ok"].(bool)
+	count, has := tabdriver.Count(res.Data["pollers"])
 	return ok && has && count > 0
 }
 

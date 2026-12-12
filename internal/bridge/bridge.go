@@ -122,12 +122,12 @@ func DefaultTokenPath() string {
 		return p
 	}
 	if cwd, err := os.Getwd(); err == nil {
-		if found, ok := walkUpFor(cwd, ".bridge-token"); ok {
+		if found, ok := bridgecommand.WalkUpFile(cwd, ".bridge-token"); ok {
 			return found
 		}
 	}
 	if exe, err := os.Executable(); err == nil {
-		if found, ok := walkUpFor(filepath.Dir(exe), ".bridge-token"); ok {
+		if found, ok := bridgecommand.WalkUpFile(filepath.Dir(exe), ".bridge-token"); ok {
 			return found
 		}
 	}
@@ -136,24 +136,6 @@ func DefaultTokenPath() string {
 		return ".bridge-token"
 	}
 	return abs
-}
-
-func walkUpFor(start, name string) (string, bool) {
-	dir := start
-	if abs, err := filepath.Abs(dir); err == nil {
-		dir = abs
-	}
-	for {
-		cand := filepath.Join(dir, name)
-		if _, err := os.Stat(cand); err == nil {
-			return cand, true
-		}
-		parent := filepath.Dir(dir)
-		if parent == dir {
-			return "", false
-		}
-		dir = parent
-	}
 }
 
 // LoadToken reads and trims the token at path, failing closed when empty.
@@ -1005,24 +987,13 @@ func (s *Server) doPost(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) alreadyServing() bool {
-	client := s.httpClient()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(s.cfg.BaseURL, "/")+"/health", nil)
-	if err != nil {
+	res := bridgecommand.ProbeHealth(ctx, s.httpClient(), strings.TrimRight(s.cfg.BaseURL, "/")+"/health", s.cfg.Token)
+	if res.Status != bridgecommand.HealthOK {
 		return false
 	}
-	bridgecommand.SetTokenHeader(req, s.cfg.Token)
-	resp, err := client.Do(req)
-	if err != nil {
-		return false
-	}
-	defer resp.Body.Close()
-	var m map[string]any
-	if json.NewDecoder(resp.Body).Decode(&m) != nil {
-		return false
-	}
-	ok, _ := m["ok"].(bool)
+	ok, _ := res.Data["ok"].(bool)
 	return ok
 }
 
