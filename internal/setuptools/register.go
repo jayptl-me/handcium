@@ -242,25 +242,96 @@ func Mask(text string) string {
 	})
 }
 
-var (
-	lineCommentRe  = regexp.MustCompile(`(?m)^[ \t]*//.*$`)
-	blockCommentRe = regexp.MustCompile(`(?s)/\*.*?\*/`)
-	trailingComma  = regexp.MustCompile(`,(\s*[}\]])`)
-)
+// stripJSONC removes // line comments, /* ... */ block comments, and trailing
+// commas outside double-quoted strings. Block comment newlines are preserved,
+// and unterminated /* blocks are left intact so JSON decoding rejects them.
+func stripJSONC(text string) string {
+	// Pass 1: strip // and terminated /* ... */ comments outside strings.
+	var noComments strings.Builder
+	noComments.Grow(len(text))
+	for i := 0; i < len(text); {
+		if text[i] == '"' {
+			noComments.WriteByte('"')
+			i++
+			for i < len(text) {
+				ch := text[i]
+				noComments.WriteByte(ch)
+				i++
+				if ch == '\\' && i < len(text) {
+					noComments.WriteByte(text[i])
+					i++
+					continue
+				}
+				if ch == '"' {
+					break
+				}
+			}
+			continue
+		}
+		if i+1 < len(text) && text[i] == '/' && text[i+1] == '/' {
+			i += 2
+			for i < len(text) && text[i] != '\n' {
+				i++
+			}
+			continue
+		}
+		if i+1 < len(text) && text[i] == '/' && text[i+1] == '*' {
+			end := strings.Index(text[i+2:], "*/")
+			if end < 0 {
+				// Leave unterminated block comment intact so parseJSONAny fails cleanly.
+				noComments.WriteString(text[i:])
+				break
+			}
+			body := text[i+2 : i+2+end]
+			for j := 0; j < len(body); j++ {
+				if body[j] == '\n' {
+					noComments.WriteByte('\n')
+				}
+			}
+			i = i + 2 + end + 2
+			continue
+		}
+		noComments.WriteByte(text[i])
+		i++
+	}
+	cleaned := noComments.String()
 
-// stripJSONCSetup reads JSONC as setup.py does: block comments, then
-// whole-line comments, then a comma before } or ].
-func stripJSONCSetup(text string) string {
-	text = blockCommentRe.ReplaceAllString(text, "")
-	text = regexp.MustCompile(`(?m)^\s*//.*$`).ReplaceAllString(text, "")
-	return trailingComma.ReplaceAllString(text, "$1")
-}
-
-// stripLineBlock reads JSONC as register.py's readers do (line comments first).
-func stripLineBlock(text string) string {
-	text = lineCommentRe.ReplaceAllString(text, "")
-	text = blockCommentRe.ReplaceAllString(text, "")
-	return trailingComma.ReplaceAllString(text, "$1")
+	// Pass 2: strip trailing commas before } or ] outside strings.
+	var out strings.Builder
+	out.Grow(len(cleaned))
+	for i := 0; i < len(cleaned); {
+		if cleaned[i] == '"' {
+			out.WriteByte('"')
+			i++
+			for i < len(cleaned) {
+				ch := cleaned[i]
+				out.WriteByte(ch)
+				i++
+				if ch == '\\' && i < len(cleaned) {
+					out.WriteByte(cleaned[i])
+					i++
+					continue
+				}
+				if ch == '"' {
+					break
+				}
+			}
+			continue
+		}
+		if cleaned[i] == ',' {
+			j := i + 1
+			for j < len(cleaned) && (cleaned[j] == ' ' || cleaned[j] == '\t' || cleaned[j] == '\r' || cleaned[j] == '\n') {
+				j++
+			}
+			if j < len(cleaned) && (cleaned[j] == '}' || cleaned[j] == ']') {
+				i++
+				continue
+			}
+		}
+		out.WriteByte(cleaned[i])
+		i++
+	}
+	return out.String()
 }
 
 func parseJSONAny(text string) (any, error) {
@@ -280,7 +351,7 @@ func Validate(format, text string) error {
 			return fmt.Errorf("refusing: the file would not parse after the edit (%v); nothing was written.", err)
 		}
 	case "jsonc":
-		if _, err := parseJSONAny(stripLineBlock(text)); err != nil {
+		if _, err := parseJSONAny(stripJSONC(text)); err != nil {
 			return fmt.Errorf("refusing: the file would not parse after the edit (%v); nothing was written.", err)
 		}
 	case "toml", "toml-array":
@@ -589,7 +660,7 @@ func Already(path string, parent []string) bool {
 	text := string(data)
 	trimmed := strings.TrimLeft(text, " \t\r\n")
 	if strings.HasPrefix(trimmed, "{") {
-		obj, err := parseJSONAny(stripLineBlock(text))
+		obj, err := parseJSONAny(stripJSONC(text))
 		if err != nil {
 			return false
 		}
@@ -1073,6 +1144,9 @@ func RegisterMain(args []string, c Config) int {
 	case writeAll:
 		var keys []string
 		for _, h := range Harnesses(c) {
+			if !h.Proved && !force {
+				continue
+			}
 			if _, found := Find(c, h); found {
 				keys = append(keys, h.Key)
 			}
