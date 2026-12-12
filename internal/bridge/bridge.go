@@ -129,7 +129,15 @@ func resolvedExecutable() (string, error) {
 }
 
 func isHandciumGoMod(path string) bool {
-	data, err := os.ReadFile(path)
+	if filepath.Base(path) != "go.mod" {
+		return false
+	}
+	root, err := os.OpenRoot(filepath.Dir(path))
+	if err != nil {
+		return false
+	}
+	defer root.Close()
+	data, err := root.ReadFile("go.mod")
 	if err != nil {
 		return false
 	}
