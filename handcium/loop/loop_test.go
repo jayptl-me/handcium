@@ -199,6 +199,67 @@ func TestRunCorrectionOnce(t *testing.T) {
 	}
 }
 
+func TestObservationRedactsBeforeTruncation(t *testing.T) {
+	key := "AIza" + strings.Repeat("Ab1", 14)
+	// Place the key so it straddles ObservationLimit: cutting first would leak half the key,
+	// while redacting first replaces it with the shorter marker before truncation.
+	prefix := strings.Repeat("x", ObservationLimit-60)
+	obs := Observation(map[string]any{
+		"ok":     true,
+		"output": prefix + " " + key + " " + strings.Repeat("z", 40),
+	})
+	if strings.Contains(obs, "AIza") || strings.Contains(obs, "Ab1Ab1") {
+		t.Fatalf("Observation leaked secret before truncation")
+	}
+	if !strings.Contains(obs, "<redacted: google-api-key>") {
+		t.Fatalf("Observation missing redaction marker")
+	}
+	if !strings.Contains(obs, "[cut at ") {
+		t.Fatalf("Observation should still truncate past ObservationLimit")
+	}
+
+	// Short observation with URL credentials and API token.
+	shortObs := Observation(map[string]any{
+		"ok":   true,
+		"text": "db=postgres://alice:s3cr3tP4ssW0rd@db.example.com/app key=sk-ant-" + strings.Repeat("Ab1-", 8),
+	})
+	if strings.Contains(shortObs, "s3cr3tP4ssW0rd") || strings.Contains(shortObs, "sk-ant-") {
+		t.Fatalf("Observation leaked secret: %q", shortObs)
+	}
+	if !strings.Contains(shortObs, "<redacted: url-credentials>") || !strings.Contains(shortObs, "<redacted: anthropic-key>") {
+		t.Fatalf("Observation missing expected markers: %q", shortObs)
+	}
+}
+
+func TestObservationManyRedactsBeforeTruncation(t *testing.T) {
+	key := "AIza" + strings.Repeat("Ab1", 14)
+	prefix := strings.Repeat("y", ObservationLimit-120)
+	obs := ObservationMany([]Pair{
+		{Name: "read_file", Result: map[string]any{"ok": true, "text": prefix + " " + key + " " + strings.Repeat("z", 80)}},
+		{Name: "run_command", Result: map[string]any{"ok": true, "output": "ghp_" + strings.Repeat("aB1", 10)}},
+	})
+	if strings.Contains(obs, "AIza") || strings.Contains(obs, "ghp_") {
+		t.Fatalf("ObservationMany leaked secret")
+	}
+	if !strings.Contains(obs, "<redacted: google-api-key>") {
+		t.Fatalf("ObservationMany missing redaction marker before cut")
+	}
+	if !strings.Contains(obs, "[cut at ") {
+		t.Fatalf("ObservationMany should still truncate past ObservationLimit")
+	}
+
+	shortObs := ObservationMany([]Pair{
+		{Name: "a", Result: map[string]any{"text": "ghp_" + strings.Repeat("aB1", 10)}},
+		{Name: "b", Result: map[string]any{"text": "secret wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"}},
+	})
+	if strings.Contains(shortObs, "ghp_") || strings.Contains(shortObs, "wJalrXUtnFEMI") {
+		t.Fatalf("ObservationMany leaked secret: %q", shortObs)
+	}
+	if !strings.Contains(shortObs, "<redacted: github-token>") || !strings.Contains(shortObs, "<redacted: long-token>") {
+		t.Fatalf("ObservationMany missing markers: %q", shortObs)
+	}
+}
+
 func TestRunAddRelatedFolderRequiresPermission(t *testing.T) {
 	ctx, _ := testCtx(t)
 	sibling := t.TempDir()

@@ -174,7 +174,12 @@ func (c *Cache) writeLocked() error {
 	if err := enc.Encode(f); err != nil {
 		return err
 	}
-	return sysutil.WriteFileAtomic(c.Path, buf.Bytes(), 0o644)
+	if dir := filepath.Dir(c.Path); dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return err
+		}
+	}
+	return sysutil.WriteFileAtomic(c.Path, buf.Bytes(), 0o600)
 }
 
 // Remember records that intent on site meant ref. Newest entry wins.

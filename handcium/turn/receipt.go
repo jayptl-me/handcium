@@ -76,14 +76,14 @@ func ReceiptPath(siteID, session string) string {
 // Python: a receipt is a courtesy, never a reason to fail a turn.
 func ReceiptWrite(data Receipt, siteID, session string) {
 	target := ReceiptPath(siteID, session)
-	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
 		return
 	}
 	payload, err := json.MarshalIndent(data, "", " ")
 	if err != nil {
 		return
 	}
-	_ = sysutil.WriteFileAtomic(target, payload, 0o644)
+	_ = sysutil.WriteFileAtomic(target, payload, 0o600)
 }
 
 // ReceiptClear drops one receipt.

@@ -327,6 +327,69 @@ func TestSampleParse(t *testing.T) {
 	}
 }
 
+func TestAskWritesRedactedReceiptSnippet(t *testing.T) {
+	fastCadence(t)
+	dir := t.TempDir()
+	t.Setenv("HANDCIUM_RECEIPTS_DIR", dir)
+
+	key := "AIza" + strings.Repeat("Ab1", 14)
+	// Place key so it straddles the 400-rune snippet limit: truncating first would leak a prefix,
+	// while redacting first keeps the full marker before truncation.
+	prompt := strings.Repeat("a", 370) + " " + key + " " + strings.Repeat("z", 20)
+
+	tab := &fakeTab{
+		samples: []string{
+			`{"composer":true,"url":"https://example.com/c/abc12345","assistants":1,"text":""}`,
+		},
+		records: []string{
+			`{"ok":true,"status":"done","text":"old","messageId":"m1"}`,
+		},
+		types: []string{
+			`{"ok":false,"why":"forced send failure"}`,
+		},
+	}
+	conv := &Conversation{Tab: tab, Site: testSite("RECORD", true, 45), Session: "redact-sess"}
+	_, err := conv.Ask(context.Background(), prompt, 5, nil, nil)
+	if err == nil {
+		t.Fatal("expected Send to fail so first receipt stays on disk")
+	}
+	got := ReceiptRead("testsite", "redact-sess")
+	if got == nil {
+		t.Fatal("expected receipt on disk")
+	}
+	if strings.Contains(got.Sent, "AIza") || strings.Contains(got.Sent, "Ab1Ab1") {
+		t.Fatalf("receipt leaked secret: %q", got.Sent)
+	}
+	if !strings.Contains(got.Sent, "<redacted: google-api-key>") {
+		t.Fatalf("receipt missing redaction marker: %q", got.Sent)
+	}
+	if !strings.HasSuffix(got.Sent, "...") {
+		t.Fatalf("long receipt snippet should be truncated with ellipsis: %q", got.Sent)
+	}
+}
+
+func TestReceiptPermissions(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "receipts-private")
+	t.Setenv("HANDCIUM_RECEIPTS_DIR", dir)
+	ReceiptWrite(Receipt{At: float64(time.Now().UnixMilli()) / 1000.0, Site: "chatgpt", Sent: "hello"}, "chatgpt", "perm-sess")
+
+	dirInfo, err := os.Stat(dir)
+	if err != nil {
+		t.Fatalf("stat receipts dir: %v", err)
+	}
+	if perm := dirInfo.Mode().Perm(); perm != 0o700 {
+		t.Fatalf("receipts dir perm = %o, want 0700", perm)
+	}
+	path := ReceiptPath("chatgpt", "perm-sess")
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("stat receipt: %v", err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("receipt perm = %o, want 0600", perm)
+	}
+}
+
 // ---- Commit 1: Send, confirmSent, running, typeByCDP, PressEnter ------------
 
 func TestConfirmSentExistingURLTimesOut(t *testing.T) {

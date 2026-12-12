@@ -3,6 +3,7 @@ package agent
 import (
 	"encoding/json"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -41,15 +42,18 @@ func (s *Server) loadState() map[string]any {
 
 func (s *Server) saveState(state map[string]any) {
 	path := s.statePath()
+	if dir := filepath.Dir(path); dir != "" && dir != "." {
+		_ = os.MkdirAll(dir, 0o700)
+	}
 	if existing, err := os.ReadFile(path); err == nil {
-		_ = os.WriteFile(path+".bak", existing, 0o644)
+		_ = sysutil.WriteFileAtomic(path+".bak", existing, 0o600)
 	}
 	data, err := json.MarshalIndent(state, "", " ")
 	if err != nil {
 		s.logf("could not write state.json: %v", err)
 		return
 	}
-	if err := sysutil.WriteFileAtomic(path, data, 0o644); err != nil {
+	if err := sysutil.WriteFileAtomic(path, data, 0o600); err != nil {
 		s.logf("could not write state.json: %v", err)
 	}
 }
@@ -67,7 +71,10 @@ func (s *Server) mutateState(change func(state map[string]any)) map[string]any {
 }
 
 func (s *Server) mutateStateLocked(change func(state map[string]any)) map[string]any {
-	if f, err := os.OpenFile(s.statePath()+".lock", os.O_CREATE|os.O_RDWR, 0o644); err == nil {
+	if dir := filepath.Dir(s.statePath()); dir != "" && dir != "." {
+		_ = os.MkdirAll(dir, 0o700)
+	}
+	if f, err := os.OpenFile(s.statePath()+".lock", os.O_CREATE|os.O_RDWR, 0o600); err == nil {
 		lockFile(f)
 		defer func() {
 			unlockFile(f)
