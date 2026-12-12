@@ -321,7 +321,7 @@ func saveRelated(session, cwd string, folders []string) error {
 	t := relatedTable()
 	t[session] = relatedRow{CWD: cwd, Folders: folders, At: float64(time.Now().UnixMicro()) / 1e6}
 	target := relatedPath()
-	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(target), 0o750); err != nil {
 		return err
 	}
 	data, err := json.MarshalIndent(t, "", " ")

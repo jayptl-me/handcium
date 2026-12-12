@@ -991,7 +991,7 @@ func AllowMain(ctx context.Context, argv []string) int {
 		fmt.Printf("cannot grant: %s\n", err)
 		return 1
 	}
-	_ = os.Chmod(filepath.Dir(allowPath), 0o700)
+	_ = os.Chmod(filepath.Dir(allowPath), 0o700) // #nosec G302 -- directory requires execute bit for traversal (0700)
 	if minutes < 1 {
 		minutes = 1
 	}
