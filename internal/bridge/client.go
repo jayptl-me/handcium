@@ -111,7 +111,7 @@ Run it in the background, then drive it:
     bridge shot /tmp/shot.png
 
 Commands understood by the extension: status, list_tabs, attach, detach, eval, cdp,
-navigate, snapshot, click, click_text, fill, network, body, console, shot.
+navigate, snapshot, click, fill, network, body, console, shot.
 
 Every command path requires the x-bridge-token header matching .bridge-token.
 No CORS headers are sent.`
