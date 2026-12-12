@@ -174,19 +174,15 @@ export async function releaseWindow(chromeApi, windowId, { ownedTabs, ownedWindo
   // no longer a safe answer to "is this window still only ours": an agent's tab sitting beside
   // another agent's would have let either one close the window and take the other's page with
   // it. When the caller names an agent, only that agent's tabs (and shells) are ours. With no
-  // agent, the legacy answer stands - every tab in the union is ours - because that is what an
-  // older client and `close_window`'s own callers expect, and the probe that needs it names
-  // itself.
+  // agent, fail closed: treat `isOurs` as false and `isShellYours` as true only for unowned
+  // shells (`owners.get(id) === undefined`), so an agentless caller can never remove a window
+  // containing a tab owned by a live agent.
   const named = typeof agent === 'string' && agent !== '';
-  const isOurs = (id) => {
-    if (!ownedTabs.has(id)) return false;
-    if (!named) return true;                  // no caller named: the legacy answer
-    return owners.get(id) === agent;
-  };
+  const isOurs = (id) => named && ownedTabs.has(id) && owners.get(id) === agent;
   // A tab showing our own shell page is a shell only if nobody else has claimed it. One with no
   // owner was never claimed by an agent (the placeholder a window is born with, or a tab this
   // extension opened for itself), so it is safe to treat as a shell.
-  const isShellYours = (id) => !named || owners.get(id) === agent || owners.get(id) === undefined;
+  const isShellYours = (id) => (named && owners.get(id) === agent) || owners.get(id) === undefined;
 
   let win;
   try {
@@ -224,10 +220,8 @@ export async function releaseWindow(chromeApi, windowId, { ownedTabs, ownedWindo
     // round 2, finding 3): keeping the claim for it would hide the window from both sweeps and
     // bring back the 25-shell leak. The tab is still never closed here - `isShellYours` refuses
     // a `recovered` shell, so the P6 hazard stays shut - the claim is simply given up.
-    const sharedWith = named
-      ? decision.keptTabs.filter((id) => owners.has(id)
-        && owners.get(id) !== agent && owners.get(id) !== RECOVERED_OWNER)
-      : [];
+    const sharedWith = decision.keptTabs.filter((id) => owners.has(id)
+      && (!named || owners.get(id) !== agent) && owners.get(id) !== RECOVERED_OWNER);
     if (!sharedWith.length) ownedWindows.delete(windowId);
     return { windowRemoved: false, keptTabs: decision.keptTabs, why: decision.why,
              ...(sharedWith.length ? { sharedWith } : {}) };

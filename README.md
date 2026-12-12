@@ -32,7 +32,7 @@ The browser is never launched or restarted. Dia stays exactly as it is.
 |---|---|
 | System | macOS, Windows, or Linux |
 | Browser | Dia 1.56 or newer, already open, with the extension loaded |
-| Go | 1.26 or newer, only to build |
+| Go | 1.27.5 or newer, only to build |
 | Agent | any MCP client (OpenCode/T3, Codex, Claude Code, Hermes, Cursor, Zed, …), or T3 Code for the ACP face |
 
 ## Build and run
