@@ -225,7 +225,7 @@ func (a modelsTab) CDP(method string, params map[string]any) (any, error) {
 type routerWrap struct{ n *core.Native }
 
 func (r routerWrap) CallTool(ctx context.Context, name string, args map[string]any) map[string]any {
-	return r.n.Call(name, args)
+	return r.n.CallContext(ctx, name, args)
 }
 
 // poolWrap adapts mcpclient.Pool to agent.PoolIface.

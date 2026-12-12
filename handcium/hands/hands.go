@@ -540,6 +540,9 @@ func commandStaysHere(ctx context.Context, command string) bool {
 // folder, or a run_command that cannot name a path outside it. A box
 // command always asks; a write anywhere else always asks.
 func AutoOK(ctx context.Context, name, kind string, args map[string]any) bool {
+	if name == "add_related_folder" {
+		return false
+	}
 	if kind == "edit" && (name == "write_file" || name == "edit_file") {
 		p, _ := args["path"].(string)
 		return p != "" && InBuildFolder(ctx, p)

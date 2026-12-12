@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -363,8 +364,10 @@ func JobOutput(jobID string, tailLines int) map[string]any {
 	}
 }
 
-// RunCommand is the shell tool with the Mac-compute and mode gates.
-func RunCommand(ctx context.Context, command string, timeoutS float64) map[string]any {
+// CheckCommand enforces the Mac-compute and mode gates for a shell command.
+// It returns an explicit refusal map (ok=false, blocked=true) when blocked,
+// or nil when the command may run.
+func CheckCommand(ctx context.Context, command string) map[string]any {
 	if built := MacBuildWhy(command); built != "" {
 		logLine(fmt.Sprintf("refused compute on the Mac: %.90s -> %s", command, built))
 		return map[string]any{
@@ -380,6 +383,14 @@ func RunCommand(ctx context.Context, command string, timeoutS float64) map[strin
 			"error":   fmt.Sprintf("blocked: %s. This harness runs commands in %s mode; a person has to run this one, or the mode has to be widened before it starts.", why, Mode),
 			"command": command,
 		}
+	}
+	return nil
+}
+
+// RunCommand is the shell tool with the Mac-compute and mode gates.
+func RunCommand(ctx context.Context, command string, timeoutS float64) map[string]any {
+	if refused := CheckCommand(ctx, command); refused != nil {
+		return refused
 	}
 	t := timeoutS
 	if t == 0 {
@@ -739,13 +750,29 @@ func StepForYou(ctx context.Context, command, folder, expect, why string) (map[s
 	}, nil
 }
 
+var stepIDPattern = regexp.MustCompile(`^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$`)
+
 // StepDone marks a handed-over step done or failed.
 func StepDone(stepID, result string, failed bool) map[string]any {
 	stepID = strings.TrimSpace(stepID)
 	if stepID == "" {
 		return map[string]any{"ok": false, "error": "which step? pass the `step_id` from step_for_you"}
 	}
-	path := filepath.Join(stepsDir(), stepID+".json")
+	if !stepIDPattern.MatchString(stepID) {
+		return map[string]any{"ok": false, "error": fmt.Sprintf("invalid step id %q; pass the id from step_for_you", stepID)}
+	}
+	baseDir, err := realPath(stepsDir())
+	if err != nil {
+		return map[string]any{"ok": false, "error": fmt.Sprintf("step folder could not be resolved (%v)", err)}
+	}
+	candidate := filepath.Join(baseDir, stepID+".json")
+	if fi, err := os.Lstat(candidate); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		return map[string]any{"ok": false, "error": fmt.Sprintf("step %q is a symlink and cannot be marked", stepID)}
+	}
+	path, err := realPath(candidate)
+	if err != nil || path == baseDir || !strings.HasPrefix(path, baseDir+string(filepath.Separator)) {
+		return map[string]any{"ok": false, "error": fmt.Sprintf("step %q resolves outside the steps folder", stepID)}
+	}
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return map[string]any{"ok": false, "error": fmt.Sprintf("no step with id %q; nothing was marked", stepID)}
@@ -805,7 +832,12 @@ func WaitingSteps() map[string]any {
 
 // TunnelAsks names the tools that need a human grant from the tunnel side.
 var TunnelAsks = map[string]string{
-	"write_file": "write", "edit_file": "write", "run_command": "run", "box": "run",
+	"write_file":         "write",
+	"edit_file":          "write",
+	"run_command":        "run",
+	"box":                "run",
+	"add_related_folder": "write",
+	"step_done":          "write",
 }
 
 // ToolNames is every tool this server and the in-process hands offer.
