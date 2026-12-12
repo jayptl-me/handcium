@@ -75,11 +75,8 @@ func (s *Server) Post(path string, payload map[string]any, timeout time.Duration
 func Call(post Poster, cmd map[string]any, timeout time.Duration) map[string]any {
 	payload := map[string]any{"cmd": cmd, "timeout": timeout.Seconds()}
 	res := post("/request", payload, timeout+10*time.Second)
-	if !truthy(res["ok"]) {
-		if started, ok := res["started"].(bool); ok && !started && truthy(res["withdrawn"]) &&
-			strings.Contains(asString(res["error"]), "timeout waiting for extension") {
-			res = post("/request", payload, timeout+10*time.Second)
-		}
+	if bridgecommand.NeverStarted(res) {
+		res = post("/request", payload, timeout+10*time.Second)
 	}
 	return res
 }
@@ -111,7 +108,7 @@ Run it in the background, then drive it:
     bridge shot /tmp/shot.png
 
 Commands understood by the extension: status, list_tabs, attach, detach, eval, cdp,
-navigate, snapshot, click, click_text, fill, network, body, console, shot.
+navigate, snapshot, click, fill, network, body, console, shot.
 
 Every command path requires the x-bridge-token header matching .bridge-token.
 No CORS headers are sent.`

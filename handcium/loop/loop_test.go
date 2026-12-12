@@ -198,3 +198,157 @@ func TestRunCorrectionOnce(t *testing.T) {
 		t.Fatalf("correction body = %q", conv.bodies)
 	}
 }
+
+func TestRunAddRelatedFolderRequiresPermission(t *testing.T) {
+	ctx, _ := testCtx(t)
+	sibling := t.TempDir()
+	callLine := `TOOL {"name": "add_related_folder", "arguments": {"path": "` + sibling + `", "why": "compare"}}`
+
+	// Denied by RequestPermission: must ask and leave RelatedFolders empty.
+	conv := &fakeConv{replies: []string{callLine, "Refused."}}
+	asked := 0
+	res, err := Run(ctx, conv, "compare sibling", Options{
+		Protocol: true,
+		RequestPermission: func(callID, title, kind string, args map[string]any, name string) Permission {
+			asked++
+			if name != "add_related_folder" {
+				t.Fatalf("permission name = %q, want add_related_folder", name)
+			}
+			if kind == "read" {
+				t.Fatalf("add_related_folder kind must not be read, got %q", kind)
+			}
+			return Permission{Allowed: false}
+		},
+		Emit: func(map[string]any) {},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if asked != 1 {
+		t.Fatalf("asked = %d, want 1", asked)
+	}
+	if got := hands.RelatedFolders(ctx); len(got) != 0 {
+		t.Fatalf("denied add_related_folder modified related folders: %v", got)
+	}
+	if res.Text != "Refused." {
+		t.Fatalf("res = %+v", res)
+	}
+	if len(conv.bodies) < 2 || !strings.Contains(conv.bodies[1], "the user said no") {
+		t.Fatalf("refusal not fed back: %v", conv.bodies)
+	}
+
+	// Nil RequestPermission: must fail closed and not add the folder.
+	convNil := &fakeConv{replies: []string{callLine, "Blocked."}}
+	if _, err := Run(ctx, convNil, "compare sibling", Options{
+		Protocol: true,
+		Emit:     func(map[string]any) {},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := hands.RelatedFolders(ctx); len(got) != 0 {
+		t.Fatalf("nil RequestPermission must not add related folder: %v", got)
+	}
+
+	// Approved by RequestPermission: must add the folder.
+	convOK := &fakeConv{replies: []string{callLine, "Added."}}
+	askedOK := 0
+	if _, err := Run(ctx, convOK, "compare sibling", Options{
+		Protocol: true,
+		RequestPermission: func(callID, title, kind string, args map[string]any, name string) Permission {
+			askedOK++
+			return Permission{Allowed: true}
+		},
+		Emit: func(map[string]any) {},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if askedOK != 1 {
+		t.Fatalf("askedOK = %d, want 1", askedOK)
+	}
+	if got := hands.RelatedFolders(ctx); len(got) != 1 {
+		t.Fatalf("approved add_related_folder did not add folder: %v", got)
+	}
+}
+
+type recordingRouter struct {
+	calls []struct {
+		name string
+		args map[string]any
+	}
+}
+
+func (r *recordingRouter) CallTool(_ context.Context, name string, args map[string]any) map[string]any {
+	r.calls = append(r.calls, struct {
+		name string
+		args map[string]any
+	}{name: name, args: args})
+	return map[string]any{"ok": true, "routed": "fake-acp"}
+}
+
+func TestDoToolRouterConfinementGates(t *testing.T) {
+	oldMode := hands.Mode
+	hands.Mode = "safe"
+	t.Cleanup(func() { hands.Mode = oldMode })
+
+	ctx, dir := testCtx(t)
+	outsideDir := t.TempDir()
+	outsideFile := filepath.Join(outsideDir, "secret.txt")
+	if err := os.WriteFile(outsideFile, []byte("secret\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	linkPath := filepath.Join(dir, "link.txt")
+	if err := os.Symlink(outsideFile, linkPath); err != nil {
+		t.Fatal(err)
+	}
+
+	router := &recordingRouter{}
+
+	// Refused calls must return explicit ok=false without invoking router.
+	refusedCases := []struct {
+		name string
+		args map[string]any
+	}{
+		{"read_file", map[string]any{"path": "../outside.txt"}},
+		{"read_file", map[string]any{"path": outsideFile}},
+		{"read_file", map[string]any{"path": "link.txt"}},
+		{"write_file", map[string]any{"path": "../pwn.txt", "content": "x"}},
+		{"write_file", map[string]any{"path": outsideFile, "content": "x"}},
+		{"write_file", map[string]any{"path": "link.txt", "content": "x"}},
+		{"run_command", map[string]any{"command": "go test ./..."}},
+		{"run_command", map[string]any{"command": "rm -rf ."}},
+		{"run_command", map[string]any{"command": "cat " + outsideFile}},
+	}
+	for _, tc := range refusedCases {
+		res := doTool(ctx, router, tc.name, tc.args, nil, nil)
+		if res == nil || res["ok"] != false {
+			t.Fatalf("doTool(%s, %v) must refuse, got %v", tc.name, tc.args, res)
+		}
+	}
+	if len(router.calls) != 0 {
+		t.Fatalf("router was invoked for refused calls: %+v", router.calls)
+	}
+
+	// Valid in-workspace calls must route with canonical resolved paths.
+	realDir, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		realDir = dir
+	}
+	if res := doTool(ctx, router, "read_file", map[string]any{"path": "sub/../a.txt"}, nil, nil); res["ok"] != true {
+		t.Fatalf("valid read_file failed: %v", res)
+	}
+	if res := doTool(ctx, router, "write_file", map[string]any{"path": "sub/../b.txt", "content": "ok"}, nil, nil); res["ok"] != true {
+		t.Fatalf("valid write_file failed: %v", res)
+	}
+	if res := doTool(ctx, router, "run_command", map[string]any{"command": "ls -la"}, nil, nil); res["ok"] != true {
+		t.Fatalf("valid run_command failed: %v", res)
+	}
+	if len(router.calls) != 3 {
+		t.Fatalf("router calls = %d, want 3", len(router.calls))
+	}
+	if got := router.calls[0].args["path"]; got != filepath.Join(realDir, "a.txt") {
+		t.Fatalf("routed read path = %v, want %q", got, filepath.Join(realDir, "a.txt"))
+	}
+	if got := router.calls[1].args["path"]; got != filepath.Join(realDir, "b.txt") {
+		t.Fatalf("routed write path = %v, want %q", got, filepath.Join(realDir, "b.txt"))
+	}
+}

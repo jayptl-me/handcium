@@ -28,11 +28,19 @@ func TestStamp(t *testing.T) {
 	}
 
 	already := map[string]any{"type": "status", "agent": "someone-else"}
-	if got := Stamp(already, "abc123def456")["agent"]; got != "someone-else" {
-		t.Fatalf("an agent already there is never overwritten, got %v", got)
+	if got := Stamp(already, "abc123def456")["agent"]; got != "abc123def456" {
+		t.Fatalf("a pre-set agent must be overwritten with the process identity, got %v", got)
 	}
 	if already["agent"] != "someone-else" {
 		t.Fatalf("that command is also not mutated: %v", already)
+	}
+
+	spoof := map[string]any{"agent": "other"}
+	if got := Stamp(spoof, "self")["agent"]; got != "self" {
+		t.Fatalf("stamp must overwrite spoofed agent, got %v", got)
+	}
+	if spoof["agent"] != "other" {
+		t.Fatalf("spoof input map must not be mutated: %v", spoof)
 	}
 }
 

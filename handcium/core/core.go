@@ -7,10 +7,11 @@
 package core
 
 import (
-	"os"
 	"path/filepath"
 	"runtime"
 	"time"
+
+	"github.com/jayptl-me/handcium/internal/sysutil"
 )
 
 // Dir is this package's directory: where pacing.jsonl, pacing.json, and
@@ -29,22 +30,6 @@ func init() {
 	RecoveriesDir = filepath.Join(Dir, "recoveries")
 }
 
-// truncRunes cuts s to n characters, as Python string slicing counts them.
-func truncRunes(s string, n int) string {
-	if n < 0 {
-		n = 0
-	}
-	r := []rune(s)
-	if len(r) <= n {
-		return s
-	}
-	return string(r[:n])
-}
-
 func writeJSONAtomic(path string, data []byte) {
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
-		return
-	}
-	_ = os.Rename(tmp, path)
+	_ = sysutil.WriteFileAtomic(path, data, 0o644)
 }

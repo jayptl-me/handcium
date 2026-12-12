@@ -19,6 +19,7 @@ import (
 	"github.com/jayptl-me/handcium/handcium/models"
 	"github.com/jayptl-me/handcium/handcium/tabdriver"
 	"github.com/jayptl-me/handcium/handcium/turn"
+	"github.com/jayptl-me/handcium/internal/sysutil"
 )
 
 func init() {
@@ -126,16 +127,22 @@ func (w *tabWrap) CDP(ctx context.Context, method string, params map[string]any)
 }
 
 func (w *tabWrap) Reload(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	_, err := w.t.Reload(20)
 	return mapErr(err)
 }
 
-func (w *tabWrap) Close() error { return w.t.Close() }
+func (w *tabWrap) Close() error { return mapErr(w.t.Close()) }
 
 // driverWrap adapts tabdriver calls to turn.Driver.
 type driverWrap struct{}
 
 func (driverWrap) EnsureWindow(ctx context.Context) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	v, err := tabdriver.Call("ensure_window", nil)
 	if err != nil {
 		return 0, mapErr(err)
@@ -147,6 +154,9 @@ func (driverWrap) EnsureWindow(ctx context.Context) (int, error) {
 }
 
 func (driverWrap) Claim(ctx context.Context, url string, active bool, windowID int) (turn.Tab, int, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, 0, err
+	}
 	if windowID != 0 {
 		args := map[string]any{"type": "claim", "active": active, "windowId": windowID}
 		if url != "" {
@@ -163,7 +173,7 @@ func (driverWrap) Claim(ctx context.Context, url string, active bool, windowID i
 		} else {
 			tb.WindowID = &windowID
 		}
-		return &tabWrap{tb}, windowID, nil
+		return &tabWrap{tb}, *tb.WindowID, nil
 	}
 	tb, err := tabdriver.Claim(url, active)
 	if err != nil {
@@ -177,11 +187,17 @@ func (driverWrap) Claim(ctx context.Context, url string, active bool, windowID i
 }
 
 func (driverWrap) ActivateTab(ctx context.Context, tabID int) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	_, err := tabdriver.Call("activate_tab", map[string]any{"tabId": tabID})
 	return mapErr(err)
 }
 
 func (driverWrap) Attach(ctx context.Context, tabID int) (turn.Tab, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if _, err := tabdriver.Call("attach", map[string]any{"tabId": tabID}); err != nil {
 		return nil, mapErr(err)
 	}
@@ -189,11 +205,17 @@ func (driverWrap) Attach(ctx context.Context, tabID int) (turn.Tab, error) {
 }
 
 func (driverWrap) CloseTab(ctx context.Context, tabID int) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	_, err := tabdriver.Call("close_tab", map[string]any{"tabId": tabID})
 	return mapErr(err)
 }
 
 func (driverWrap) TidyWindows(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	_, err := tabdriver.Call("tidy_windows", nil)
 	return mapErr(err)
 }
@@ -205,15 +227,16 @@ type modelsTab struct {
 }
 
 func (a modelsTab) JS(script string) (any, error) {
-	s, err := a.tab.Eval(a.ctx, script)
-	if err != nil {
-		return nil, err
+	if tw, ok := a.tab.(*tabWrap); ok {
+		if a.ctx != nil {
+			if err := a.ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		v, err := tw.t.JS(script)
+		return v, mapErr(err)
 	}
-	var v any
-	if err := json.Unmarshal([]byte(s), &v); err == nil {
-		return v, nil
-	}
-	return s, nil
+	return a.tab.Eval(a.ctx, script)
 }
 
 func (a modelsTab) CDP(method string, params map[string]any) (any, error) {
@@ -224,7 +247,7 @@ func (a modelsTab) CDP(method string, params map[string]any) (any, error) {
 type routerWrap struct{ n *core.Native }
 
 func (r routerWrap) CallTool(ctx context.Context, name string, args map[string]any) map[string]any {
-	return r.n.Call(name, args)
+	return r.n.CallContext(ctx, name, args)
 }
 
 // poolWrap adapts mcpclient.Pool to agent.PoolIface.
@@ -269,7 +292,7 @@ func ensureBridge() {
 	cmd.Stdout = nil
 	cmd.Stderr = nil
 	cmd.Stdin = nil
-	detachProcess(cmd)
+	sysutil.DetachProcess(cmd)
 	if err := cmd.Start(); err != nil {
 		return
 	}
