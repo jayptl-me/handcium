@@ -118,7 +118,7 @@ func (s *Server) bridgeAlive() bool {
 	if bridgecommand.URLRefusal(s.bridgeURL) != "" {
 		return false
 	}
-	res := bridgecommand.ProbeHealth(context.Background(), bridgecommand.Client(), s.bridgeURL+"/health")
+	res := bridgecommand.ProbeHealth(context.Background(), bridgecommand.Client(), s.bridgeURL+"/health", bridgeToken())
 	return res.Status == bridgecommand.HealthOK
 }
 
@@ -144,6 +144,9 @@ func bridgeToken() string {
 		return v
 	}
 	if v := os.Getenv("DIA_BRIDGE_TOKEN_FILE"); v != "" {
+		candidates = append(candidates, v)
+	}
+	if v := os.Getenv("DIA_BRIDGE_TOKEN_PATH"); v != "" {
 		candidates = append(candidates, v)
 	}
 	candidates = append(candidates, ".bridge-token")
@@ -222,7 +225,7 @@ func (s *Server) health() map[string]any {
 	if bridgecommand.URLRefusal(s.bridgeURL) != "" {
 		return nil
 	}
-	res := bridgecommand.ProbeHealth(context.Background(), bridgecommand.Client(), s.bridgeURL+"/health")
+	res := bridgecommand.ProbeHealth(context.Background(), bridgecommand.Client(), s.bridgeURL+"/health", bridgeToken())
 	if res.Status != bridgecommand.HealthOK {
 		return nil
 	}

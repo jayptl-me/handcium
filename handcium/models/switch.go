@@ -150,7 +150,8 @@ func BridgeReady(timeout time.Duration) bool {
 	if timeout <= 0 {
 		timeout = 500 * time.Millisecond
 	}
-	res := bridgecommand.ProbeHealth(context.Background(), bridgecommand.ClientWithTimeout(timeout), BridgeHealth)
+	tok, _ := tabdriver.Token()
+	res := bridgecommand.ProbeHealth(context.Background(), bridgecommand.ClientWithTimeout(timeout), BridgeHealth, tok)
 	if res.Status != bridgecommand.HealthOK {
 		return false
 	}

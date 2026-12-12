@@ -98,8 +98,8 @@ func Token() (string, error) {
 	return strings.TrimSpace(string(b)), nil
 }
 
-// No proxies, ever: a request to 127.0.0.1 carrying the token must not go to
-// a proxy named by the environment.
+// No proxies and no redirects, ever: a request to 127.0.0.1 carrying the token
+// must not go to a proxy or follow an HTTP redirect.
 var httpClient = bridgecommand.Client()
 
 // sendFunc is the one POST to /request, with the token. Tests swap it.
@@ -227,7 +227,8 @@ func fetchHealth() any {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancel()
-	res := bridgecommand.ProbeHealth(ctx, httpClient, base+"/health")
+	tok, _ := Token()
+	res := bridgecommand.ProbeHealth(ctx, httpClient, base+"/health", tok)
 	switch res.Status {
 	case bridgecommand.HealthOK:
 		return res.Data

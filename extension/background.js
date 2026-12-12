@@ -6,7 +6,7 @@
 // "which build is running" on 3 Dec 2026 and a live sweep contradicted the
 // code on disk. The `status` reply's `browser` field is the second,
 // shape-level way to tell them apart; this string is the first.
-const BUILD = '2026-12-11-per-tab-cdp-state';
+const BUILD = '2026-12-11-hmac-mutual-auth';
 
 // Dia Live Bridge — command channel.
 // The extension long-polls the local bridge for commands and executes them against a
@@ -41,6 +41,7 @@ import {
   getTabState,
   recordDebuggerEvent,
 } from './tab-state.js';
+import { signedFetch } from './bridge-auth.js';
 
 const BRIDGE = 'http://127.0.0.1:9777';
 // Our own pages, so a window holding one of them can be told from a person's window.
@@ -147,9 +148,9 @@ let screencast = null;       // {frames: [{ts, data}], format, quality, maxWidth
 let videoActive = false;     // frames go to the offscreen muxer instead of the caller
 
 async function post(path, payload) {
-  return fetch(BRIDGE + path, {
+  return signedFetch(fetch, BRIDGE, await bridgeToken(), path, {
     method: 'POST',
-    headers: { 'content-type': 'application/json', 'x-bridge-token': await bridgeToken() },
+    headers: { 'content-type': 'application/json' },
     body: JSON.stringify(payload),
   }).catch(() => null);
 }
@@ -1959,15 +1960,15 @@ async function pollLoop() {
         const giveUp = setTimeout(() => ctrl.abort(), 40000);
         let res;
         try {
-          res = await fetch(BRIDGE + '/cmd?ack=1', {
+          res = await signedFetch(fetch, BRIDGE, await bridgeToken(), '/cmd?ack=1', {
+            method: 'GET',
             cache: 'no-store',
-            headers: { 'x-bridge-token': await bridgeToken() },
             signal: ctrl.signal,
           });
         } finally {
           clearTimeout(giveUp);
         }
-        if (res.status === 200) cmd = await res.json();
+        if (res && res.status === 200) cmd = res.json();
         else await new Promise((r) => setTimeout(r, 500));
       } catch (e) {
         await new Promise((r) => setTimeout(r, 1000));
@@ -1976,11 +1977,10 @@ async function pollLoop() {
       if (!cmd || !cmd.id) continue;
       // Confirm before running: the bridge re-queues a command nobody confirmed, which is
       // safe only because a command is confirmed before it starts.
-      // Run only on an accepted ack (200), or a 404 from an older bridge with no /ack. A 409
-      // means the bridge gave it to another poller or withdrew it; no answer means we cannot
-      // know, so skip: a missed command is reported, a doubled click is not.
+      // Run only on an authenticated, accepted ack (200). A 409 means the bridge gave it
+      // to another poller or withdrew it; null means no answer or invalid server signature.
       const ack = await post('/ack', { id: cmd.id, lease: cmd.lease });
-      if (!ack || (ack.status !== 200 && ack.status !== 404)) continue;
+      if (!ack || ack.status !== 200) continue;
       await ownedReady;
       let out;
       try {

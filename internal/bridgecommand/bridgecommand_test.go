@@ -245,6 +245,36 @@ func TestClientIgnoresProxyAndCarriesToken(t *testing.T) {
 	}
 }
 
+func TestClientRefusesRedirects(t *testing.T) {
+	targetHit := false
+	var leakedToken string
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetHit = true
+		leakedToken = r.Header.Get(TokenHeader)
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}))
+	defer target.Close()
+
+	redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+"/steal", http.StatusFound)
+	}))
+	defer redirector.Close()
+
+	req, err := NewRequestWithToken(http.MethodPost, redirector.URL+"/request",
+		strings.NewReader(`{"cmd":{"type":"status"}}`), "secret-token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := Client().Do(req)
+	if err == nil {
+		resp.Body.Close()
+		t.Fatal("expected error when server returns HTTP 302 redirect")
+	}
+	if targetHit {
+		t.Fatalf("redirect target was contacted (leaked token: %q)", leakedToken)
+	}
+}
+
 func TestClientWithTimeout(t *testing.T) {
 	c := ClientWithTimeout(4 * time.Second)
 	if c.Timeout != 4*time.Second {
@@ -452,6 +482,20 @@ func TestProbeHealth(t *testing.T) {
 		}
 		if said := PollDiagnosis(res.Data); !strings.Contains(said, "token the bridge refuses (3 poll(s), last 5s ago)") {
 			t.Fatalf("PollDiagnosis = %q", said)
+		}
+	})
+
+	t.Run("attaches optional x-bridge-token header", func(t *testing.T) {
+		var seenToken string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			seenToken = r.Header.Get(TokenHeader)
+			_, _ = io.WriteString(w, `{"ok":true}`)
+		}))
+		defer srv.Close()
+
+		res := ProbeHealth(context.Background(), Client(), srv.URL+"/health", "probe-secret")
+		if res.Status != HealthOK || seenToken != "probe-secret" {
+			t.Fatalf("got status=%v token=%q, want HealthOK and probe-secret", res.Status, seenToken)
 		}
 	})
 }

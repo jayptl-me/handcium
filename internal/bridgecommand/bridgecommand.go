@@ -10,6 +10,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -97,10 +98,19 @@ func URLRefusal(rawURL string) string {
 // BridgeURLRefusal mirrors the Python name bridge_url_refusal.
 func BridgeURLRefusal(rawURL string) string { return URLRefusal(rawURL) }
 
-// Client returns an HTTP client with no proxy at all, so http_proxy and
-// friends can never be handed a request carrying the bridge token.
+// RefuseRedirect refuses all HTTP redirects so the bridge token is never
+// forwarded to a redirect target.
+func RefuseRedirect(req *http.Request, via []*http.Request) error {
+	return errors.New("bridge client refused HTTP redirect")
+}
+
+// Client returns an HTTP client with no proxy and no redirects, so http_proxy
+// and HTTP 3xx responses can never be handed a request carrying the bridge token.
 func Client() *http.Client {
-	return &http.Client{Transport: &http.Transport{Proxy: nil}}
+	return &http.Client{
+		Transport:     &http.Transport{Proxy: nil},
+		CheckRedirect: RefuseRedirect,
+	}
 }
 
 // ClientWithTimeout returns a no-proxy HTTP client with an explicit timeout.
@@ -179,8 +189,9 @@ type HealthProbe struct {
 }
 
 // ProbeHealth fetches healthURL with client (defaulting to Client() when nil),
-// decodes a JSON object with json.UseNumber(), and reports a typed outcome.
-func ProbeHealth(ctx context.Context, client *http.Client, healthURL string) HealthProbe {
+// optionally attaching an x-bridge-token header, decodes a JSON object with
+// json.UseNumber(), and reports a typed outcome.
+func ProbeHealth(ctx context.Context, client *http.Client, healthURL string, token ...string) HealthProbe {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -190,6 +201,9 @@ func ProbeHealth(ctx context.Context, client *http.Client, healthURL string) Hea
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, healthURL, nil)
 	if err != nil {
 		return HealthProbe{Status: HealthUnreachable, Err: err}
+	}
+	if len(token) > 0 && token[0] != "" {
+		SetTokenHeader(req, token[0])
 	}
 	resp, err := client.Do(req)
 	if err != nil {

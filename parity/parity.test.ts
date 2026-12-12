@@ -3,6 +3,7 @@
 // Run: DIAMCP_ROOT=<repo> DIAMCP_PY=<python> bun test parity/   (or DIAMCP_SERVER_CMD / DIAMCP_BRIDGE_CMD)
 import { describe, test, expect, beforeEach, afterEach } from "bun:test";
 import { Rig, dia, TABS, BASE } from "./lib/env";
+import { signedFetch } from "../extension/bridge-auth.js";
 
 const T = 60_000;
 // DIAMCP_LEGACY=1 marks a run against today's Python code: tests for its two known defects are skipped.
@@ -24,7 +25,8 @@ const UNAVAILABLE = ["lighthouse_audit", "performance_start_trace", "performance
   "performance_analyze_insight", "screencast_start", "screencast_stop", "take_heapsnapshot"];
 
 describe("bridge HTTP (spec 2)", () => {
-  test("GET /health needs no token and carries the diagnosis fields", async () => {
+  test("GET /health requires a token and carries the diagnosis fields", async () => {
+    expect((await r.raw("/health", { token: null })).status).toBe(403);
     const h = await r.health();
     for (const k of ["ok", "queued", "leases", "leased_oldest_seconds", "pollers", "polls", "last_poll_seconds_ago", "inflight", "inflight_oldest_seconds",
       "refused_polls", "last_refused_seconds_ago", "refused_since_poll"]) expect(h).toHaveProperty(k);
@@ -52,6 +54,60 @@ describe("bridge HTTP (spec 2)", () => {
     expect(h.refused_polls).toBe(1);
     expect(h.refused_since_poll).toBe(true);
   });
+
+  test("invalid Host and untrusted Origin are rejected with 403 and do not increment refused_polls", async () => {
+    // Untrusted web Origin on /cmd with bad token -> 403, refused_polls stays 0.
+    const badOrigin = await fetch(`${BASE}/cmd`, {
+      headers: { Origin: "https://evil.example", "x-bridge-token": "f".repeat(48), connection: "close" },
+    });
+    expect(badOrigin.status).toBe(403);
+    expect((await r.health()).refused_polls).toBe(0);
+
+    // Non-loopback Host header via raw socket -> 403, refused_polls stays 0.
+    let rawResp = "";
+    const sock = await Bun.connect({
+      hostname: "127.0.0.1",
+      port: Number(new URL(BASE).port),
+      socket: { data(_s, d) { rawResp += new TextDecoder().decode(d); } },
+    });
+    sock.write("GET /cmd HTTP/1.1\r\nHost: evil.example\r\nx-bridge-token: bad\r\nConnection: close\r\n\r\n");
+    await Bun.sleep(300);
+    sock.end();
+    expect(rawResp).toContain("403");
+    expect((await r.health()).refused_polls).toBe(0);
+  });
+
+  test("extension HMAC mutual auth round-trips /cmd, /ack, and /result without sending x-bridge-token", async () => {
+    const reqP = r.raw("/request", {
+      method: "POST",
+      body: JSON.stringify({ cmd: { type: "status" }, timeout: 10 }),
+    });
+    const polled = await signedFetch(fetch, BASE, r.token, "/cmd?ack=1", { method: "GET" });
+    expect(polled).not.toBeNull();
+    expect(polled!.status).toBe(200);
+    const cmd = polled!.json();
+    expect(cmd.type).toBe("status");
+
+    const acked = await signedFetch(fetch, BASE, r.token, "/ack", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ id: cmd.id, lease: cmd.lease }),
+    });
+    expect(acked).not.toBeNull();
+    expect(acked!.status).toBe(200);
+
+    const posted = await signedFetch(fetch, BASE, r.token, "/result", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ id: cmd.id, ok: true, result: "hmac-parity-ok" }),
+    });
+    expect(posted).not.toBeNull();
+    expect(posted!.status).toBe(200);
+
+    const res = await reqP;
+    expect(res.status).toBe(200);
+    expect(res.json).toMatchObject({ ok: true, result: "hmac-parity-ok" });
+  }, T);
 
   test("/request round-trips through a poller; the bridge mints the id", async () => {
     const e = r.ext((c) => ({ ok: true, result: { echo: c.type, n: c.n } }));
@@ -128,9 +184,9 @@ describe("bridge delivery rules (spec 2.3, probe P8)", () => {
   test.skipIf(LEGACY)("a refused POST with a body does not poison the next request on the same connection", async () => {
     let got = "";
     const sock = await Bun.connect({ hostname: "127.0.0.1", port: Number(new URL(BASE).port), socket: { data(_s, d) { got += new TextDecoder().decode(d); } } });
-    sock.write("POST /request HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: 2\r\nx-bridge-token: bad\r\n\r\n{}");
+    sock.write("POST /request HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 2\r\nx-bridge-token: bad\r\n\r\n{}");
     await Bun.sleep(300);
-    sock.write("GET /health HTTP/1.1\r\nHost: x\r\n\r\n");
+    sock.write(`GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nx-bridge-token: ${r.token}\r\n\r\n`);
     await Bun.sleep(600); sock.end();
     expect(got).toContain("403");
     expect(got).not.toContain("501");

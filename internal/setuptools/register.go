@@ -724,6 +724,7 @@ func fetchHealth(c Config) (map[string]any, error) {
 		context.Background(),
 		bridgecommand.ClientWithTimeout(4*time.Second),
 		strings.TrimRight(c.BridgeURL, "/")+"/health",
+		LoadToken(c),
 	)
 	if res.Status != bridgecommand.HealthOK {
 		return nil, res.Err

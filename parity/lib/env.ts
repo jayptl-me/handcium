@@ -50,7 +50,7 @@ export class Rig {
     (async () => { for await (const c of this.bridge!.stderr as any) this.bridgeLog += dec.decode(c); })();
     (async () => { for await (const c of this.bridge!.stdout as any) this.bridgeLog += dec.decode(c); })();
     for (let i = 0; i < 100; i++) {
-      try { const r = await fetch(`${BASE}/health`); if (r.ok) return; } catch {}
+      try { const r = await fetch(`${BASE}/health`, { headers: { "x-bridge-token": this.token } }); if (r.ok) return; } catch {}
       await Bun.sleep(100);
     }
     throw new Error(`bridge did not answer /health on ${PORT}: ${this.bridgeLog}`);
@@ -70,7 +70,7 @@ export class Rig {
   }
 
   async health(): Promise<any> {
-    const r = await fetch(`${BASE}/health`); const body = await r.text();
+    const r = await fetch(`${BASE}/health`, { headers: { "x-bridge-token": this.token } }); const body = await r.text();
     try { return JSON.parse(body); } catch { return { __status: r.status, __raw: body.slice(0, 400) }; }
   }
 
@@ -92,7 +92,7 @@ export class Rig {
     for (const s of this.servers) s.kill();
     if (this.bridge) { this.bridge.kill(); await this.bridge.exited; }
     // let the port close before the next rig
-    for (let i = 0; i < 50; i++) { try { await fetch(`${BASE}/health`); await Bun.sleep(100); } catch { break; } }
+    for (let i = 0; i < 50; i++) { try { await fetch(`${BASE}/health`, { headers: { "x-bridge-token": this.token } }); await Bun.sleep(100); } catch { break; } }
     rmSync(this.dir, { recursive: true, force: true });
   }
 }
