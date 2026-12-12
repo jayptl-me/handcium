@@ -20,6 +20,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+
+	"github.com/jayptl-me/handcium/internal/sysutil"
 )
 
 const (
@@ -308,14 +310,11 @@ func relatedRowFor(ctx context.Context) *relatedRow {
 func saveRelated(session, cwd string, folders []string) {
 	t := relatedTable()
 	t[session] = relatedRow{CWD: cwd, Folders: folders, At: float64(time.Now().UnixMicro()) / 1e6}
-	tmp := fmt.Sprintf("%s.%d.tmp", relatedPath(), os.Getpid())
 	data, err := json.MarshalIndent(t, "", " ")
 	if err != nil {
 		return
 	}
-	if os.WriteFile(tmp, data, 0o644) == nil {
-		_ = os.Rename(tmp, relatedPath())
-	}
+	_ = sysutil.WriteFileAtomic(relatedPath(), data, 0o644)
 }
 
 // RelatedFolders is the extra roots this thread may read.
@@ -405,7 +404,7 @@ func AddRelatedFolder(ctx context.Context, path, why string) map[string]any {
 	folders = append(folders, full)
 	saveRelated(ctxSession(ctx), root, folders)
 	logLine("related: +" + full)
-	return map[string]any{"ok": true, "path": full, "why": truncateRunes(why, 200), "folders": folders, "read_only": true}
+	return map[string]any{"ok": true, "path": full, "why": sysutil.TruncateRunes(why, 200), "folders": folders, "read_only": true}
 }
 
 // DropRelatedFolder removes one related folder from this thread.
@@ -550,14 +549,6 @@ func AutoOK(ctx context.Context, name, kind string, args map[string]any) bool {
 		return c != "" && commandStaysHere(ctx, c)
 	}
 	return false
-}
-
-func truncateRunes(s string, n int) string {
-	r := []rune(s)
-	if len(r) <= n {
-		return s
-	}
-	return string(r[:n])
 }
 
 // Clip caps text at MaxText with a cut note, exactly as Python's clip.
