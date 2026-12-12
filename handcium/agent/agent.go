@@ -119,7 +119,7 @@ func NewServer(out io.Writer) *Server {
 	return &Server{
 		Out: out, sessions: map[string]*Session{}, cancels: map[string]context.CancelFunc{},
 		active: map[string]*turn.Conversation{}, pending: map[string]*pendingBox{},
-		caps: map[string]any{}, protocol: ProtocolVersion, ctx: context.Background(),
+		caps: map[string]any{}, protocol: ProtocolVersion,
 	}
 }
 
@@ -128,8 +128,11 @@ func (s *Server) logf(format string, args ...any) {
 }
 
 func (s *Server) baseCtx() context.Context {
-	if s.ctx != nil {
-		return s.ctx
+	s.mu.Lock()
+	ctx := s.ctx
+	s.mu.Unlock()
+	if ctx != nil {
+		return ctx
 	}
 	return context.Background()
 }
@@ -215,15 +218,22 @@ func randID(prefix string, n int) string { return prefix + randHex(n) }
 
 // Serve reads newline JSON-RPC until EOF or ctx ends.
 func (s *Server) Serve(ctx context.Context, in io.Reader) error {
-	s.mu.Lock()
-	if s.ctx == nil {
-		s.ctx = ctx
+	if ctx == nil {
+		ctx = context.Background()
 	}
+	s.mu.Lock()
+	s.ctx = ctx
 	s.mu.Unlock()
 	s.logf("started, protocol %d", ProtocolVersion)
 	reader := bufio.NewReader(in)
 	for {
+		if ctx.Err() != nil {
+			break
+		}
 		line, err := reader.ReadString('\n')
+		if ctx.Err() != nil {
+			break
+		}
 		if line != "" {
 			s.HandleLine(line)
 		}
@@ -232,11 +242,6 @@ func (s *Server) Serve(ctx context.Context, in io.Reader) error {
 				s.logf("stdin read: %v", err)
 			}
 			break
-		}
-		select {
-		case <-ctx.Done():
-			break
-		default:
 		}
 	}
 	s.logf("stdin closed, exiting")
@@ -285,9 +290,13 @@ func (s *Server) HandleLine(line string) {
 		s.cancelSession(params)
 	case "":
 		// A response to something we asked.
-		if rid != nil {
+		if len(rid) > 0 {
+			var key string
+			if err := json.Unmarshal(rid, &key); err != nil {
+				key = string(rid)
+			}
 			s.mu.Lock()
-			box := s.pending[string(rid)]
+			box := s.pending[key]
 			s.mu.Unlock()
 			if box != nil {
 				var res any
@@ -409,11 +418,14 @@ func (s *Server) newSession(rid json.RawMessage, params map[string]any) {
 	s.sessions[sessionID] = sess
 	s.mu.Unlock()
 	site := s.SessionSite(sessionID, nil)
-	sess.Model = s.defaultModelFor(site)
+	model := s.defaultModelFor(site)
+	s.mu.Lock()
+	sess.Model = model
+	s.mu.Unlock()
 	s.logf("session/new -> %s in %s (mode %s)", sessionID, sess.CWD, defaultMode)
 	s.result(rid, map[string]any{
 		"sessionId":     sessionID,
-		"configOptions": s.ConfigOptions(defaultMode, sess.Model, "", defaultEffort, site),
+		"configOptions": s.ConfigOptions(defaultMode, model, "", defaultEffort, site),
 	})
 	s.update(sessionID, map[string]any{
 		"sessionUpdate":     "available_commands_update",
@@ -444,9 +456,12 @@ func (s *Server) applyMode(sessionID, value string) bool {
 
 func (s *Server) notifyConfig(sessionID string, sess *Session) {
 	site := s.SessionSite(sessionID, nil)
+	s.mu.Lock()
+	mode, truth := sess.Mode, sess.ModelTruth
+	s.mu.Unlock()
 	s.update(sessionID, map[string]any{
 		"sessionUpdate": "config_option_update",
-		"configOptions": s.ConfigOptions(sess.Mode, s.currentModel(sess, site), sess.ModelTruth,
+		"configOptions": s.ConfigOptions(mode, s.currentModel(sess, site), truth,
 			s.effortValue(sessionID, nil), site),
 	})
 }
@@ -475,11 +490,14 @@ func (s *Server) setConfigOption(rid json.RawMessage, params map[string]any) {
 			s.errorResp(rid, -32602, fmt.Sprintf("no such effort: %q; the efforts are %v", value, effortOrder))
 			return
 		}
+		s.mu.Lock()
 		sess.Effort = value
+		truth := sess.ModelTruth
+		s.mu.Unlock()
 		s.stateUpdate(sessionID, map[string]any{"effort": value}, nil)
 		s.logf("session/set_config_option %s: effort -> %s", sessionID, value)
 		site := s.SessionSite(sessionID, nil)
-		opts := s.ConfigOptions(s.sessionMode(sessionID), s.currentModel(sess, site), sess.ModelTruth, value, site)
+		opts := s.ConfigOptions(s.sessionMode(sessionID), s.currentModel(sess, site), truth, value, site)
 		s.result(rid, map[string]any{"configOptions": opts})
 		s.update(sessionID, map[string]any{"sessionUpdate": "config_option_update", "configOptions": opts})
 	case "model":
@@ -489,11 +507,14 @@ func (s *Server) setConfigOption(rid json.RawMessage, params map[string]any) {
 			s.errorResp(rid, -32602, fmt.Sprintf("no such mode: %q; the modes are %v", value, modeOrder))
 			return
 		}
+		s.mu.Lock()
 		sess.Mode = value
+		truth := sess.ModelTruth
+		s.mu.Unlock()
 		s.stateUpdate(sessionID, map[string]any{"mode": value}, nil)
 		site := s.SessionSite(sessionID, nil)
 		s.logf("session/set_config_option %s: mode -> %s", sessionID, value)
-		opts := s.ConfigOptions(value, s.currentModel(sess, site), sess.ModelTruth, s.effortValue(sessionID, nil), site)
+		opts := s.ConfigOptions(value, s.currentModel(sess, site), truth, s.effortValue(sessionID, nil), site)
 		s.result(rid, map[string]any{"configOptions": opts})
 		s.update(sessionID, map[string]any{"sessionUpdate": "config_option_update", "configOptions": opts})
 	}
@@ -551,9 +572,11 @@ func (s *Server) setModelOption(rid json.RawMessage, sess *Session, value string
 			got.Truth = "recorded_only"
 		}
 	}
+	s.mu.Lock()
 	sess.Site = site
 	sess.Model = slug
 	sess.ModelTruth = got.Truth
+	s.mu.Unlock()
 	// Persist site+model: T3 spawns a fresh process per turn, and the
 	// prompt path reads the site from this entry.
 	s.stateUpdate(sessionID, map[string]any{"model": slug, "site": site}, nil)
