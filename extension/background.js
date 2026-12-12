@@ -6,7 +6,7 @@
 // "which build is running" on 3 Dec 2026 and a live sweep contradicted the
 // code on disk. The `status` reply's `browser` field is the second,
 // shape-level way to tell them apart; this string is the first.
-const BUILD = '2026-12-11-per-tab-cdp-state';
+const BUILD = '2026-12-11-tab-ownership-redaction';
 
 // Dia Live Bridge — command channel.
 // The extension long-polls the local bridge for commands and executes them against a
@@ -34,6 +34,7 @@ import { isEmptyShell, isWebPage, pageKind, isClosableOrphan, sweepableEmpty, ti
 import { loadClaimedWindows, planWindowReuse, releaseWindow } from './window-lease.js';
 import { adoptUnattributed, forgetTab, recordOwner, tabsForRelease, unattributedFor } from './owners.js';
 import { resolveCommandTab } from './command-tab.js';
+import { attachRefusal, domReadRefusal, SENSITIVE_AUTOCOMPLETE_TOKENS } from './tab-ownership-guard.js';
 import {
   buildInterceptCommand,
   clearTabCapture,
@@ -164,8 +165,13 @@ async function send(method, params = {}) {
   return sendTo(attachedTabId, method, params);
 }
 
-async function attach(tabId) {
+async function attach(tabId, { force = false } = {}) {
   if (attached.has(tabId)) { lastTabId = tabId; attachedTabId = tabId; return { tabId, already: true }; }
+  const ours = ownedTabs.has(tabId);
+  if (attachRefusal(tabId, { ours, force: force === true })) {
+    const t = await chrome.tabs.get(tabId).catch(() => null);
+    throw new Error(attachRefusal(tabId, { ours, force: force === true, label: t && (t.title || t.url) }));
+  }
   // A tab created a moment ago has no URL yet: chrome.tabs.create resolves
   // before the navigation commits, so asking too early reads url '' and looks
   // like an unattachable page (proved 2026-11-26, claim failed on it).
@@ -903,12 +909,8 @@ async function run(cmd) {
         if (!tabs.length) throw new Error('no tab of our own is open — use claim, or attach with a tabId and force:true');
         tabId = tabs[tabs.length - 1].id;
       }
-      if (!ownedTabs.has(tabId) && cmd.force !== true) {
-        const t = await chrome.tabs.get(tabId).catch(() => null);
-        throw new Error('refusing to drive a tab we did not open: ' + JSON.stringify((t && (t.title || t.url)) || tabId) + ' — pass force:true only once Jay has named this tab');
-      }
+      const attachedNow = await attach(tabId, { force: cmd.force === true });
       clearTabCapture(tabStates, tabId);
-      const attachedNow = await attach(tabId);
       if (cmd.agent) lastTabFor.set(cmd.agent, tabId);
       return attachedNow;
     }
@@ -1579,10 +1581,14 @@ async function run(cmd) {
     case 'dom_read': {
       const tabId = cmd.tabId != null ? cmd.tabId : attachedTabId;
       if (tabId == null) throw new Error('dom_read needs tabId');
+      const tab = await chrome.tabs.get(tabId).catch(() => null);
+      if (!tab) throw new Error('no such tab: ' + tabId);
+      const refusal = domReadRefusal(tab.url, { ours: ownedTabs.has(tabId), force: cmd.force === true, tabId });
+      if (refusal) throw new Error(refusal);
       const [res] = await chrome.scripting.executeScript({
         target: { tabId },
-        args: [cmd.mode || 'text', cmd.selector || null, Math.min(cmd.maxChars || 8000, 100000), !!cmd.scrollTopFirst, cmd.waitMs || 1500],
-        func: async (mode, selector, maxChars, scrollTopFirst, waitMs) => {
+        args: [cmd.mode || 'text', cmd.selector || null, Math.min(cmd.maxChars || 8000, 100000), !!cmd.scrollTopFirst, cmd.waitMs || 1500, SENSITIVE_AUTOCOMPLETE_TOKENS],
+        func: async (mode, selector, maxChars, scrollTopFirst, waitMs, sensitiveAutocomplete) => {
           const msgs = () => [...document.querySelectorAll('#main [data-pre-plain-text]')];
           if (scrollTopFirst) {
             const first = msgs()[0];
@@ -1616,15 +1622,26 @@ async function run(cmd) {
           if (mode === 'controls') {
             // Read-only: every visible switch, checkbox and select-like control with its state
             // and the text of the row it sits in, so a caller can pick one by id or selector.
+            // Sensitive inputs (password or credential autocomplete) omit plaintext value,
+            // returning value: null, redacted: true and valueLength (matching dom-page.js).
+            const sensitiveSet = new Set(sensitiveAutocomplete || []);
+            const isSensitive = (e) => {
+              const type = (e.getAttribute('type') || e.type || '').trim().toLowerCase();
+              if (type === 'password') return true;
+              const ac = (e.getAttribute('autocomplete') || '').trim().toLowerCase();
+              return ac ? ac.split(/\s+/).some((tok) => sensitiveSet.has(tok)) : false;
+            };
             const sel = '[role=switch],[role=checkbox],input[type=checkbox],[role=combobox],select,[role=option],input:not([type=checkbox]):not([type=hidden]),textarea';
             return [...document.querySelectorAll(sel)].filter((e) => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; })
               .map((e, i) => {
                 let row = e.parentElement;
                 for (let k = 0; k < 6 && row && (row.innerText || '').trim().length < 12; k++) row = row.parentElement;
+                const raw = (e.value ?? e.innerText ?? '').toString();
+                const sensitive = isSensitive(e);
                 return { i, tag: e.tagName, role: e.getAttribute('role'), id: e.id || null, name: e.getAttribute('name'),
                   ariaLabel: e.getAttribute('aria-label'),
                   state: e.getAttribute('aria-checked') ?? e.getAttribute('data-state') ?? (e.checked === undefined ? null : e.checked),
-                  value: (e.value ?? e.innerText ?? '').toString().slice(0, 60),
+                  ...(sensitive ? { value: null, redacted: true, valueLength: raw.length } : { value: raw.slice(0, 60) }),
                   row: (row ? row.innerText : '').replace(/\s+/g, ' ').trim().slice(0, 140) };
               });
           }
