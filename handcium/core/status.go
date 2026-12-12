@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"github.com/jayptl-me/handcium/internal/sysutil"
 )
 
 // Status: one line answering is the web working, idle, or waiting on us?
@@ -225,7 +227,7 @@ func StatusReport(long bool) string {
 		if detail, ok := req["detail"].(string); ok && detail != "" {
 			flat := strings.Join(strings.Fields(detail), " ")
 			if runeLen(flat) > 600 {
-				flat = truncRunes(flat, 600) + "…"
+				flat = sysutil.TruncateRunes(flat, 600) + "…"
 			}
 			lines = append(lines, "", "  it asks for: "+flat)
 		}

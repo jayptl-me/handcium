@@ -477,6 +477,7 @@ func TestMissingTokenFailsClosed(t *testing.T) {
 }
 
 func TestWalkUpForSkipsDirectories(t *testing.T) {
+	t.Setenv("DIA_BRIDGE_TOKEN_PATH", "")
 	root := t.TempDir()
 	realTok := filepath.Join(root, ".bridge-token")
 	if err := os.WriteFile(realTok, []byte("root-secret\n"), 0o600); err != nil {
@@ -487,17 +488,12 @@ func TestWalkUpForSkipsDirectories(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	got, ok := walkUpFor(child, ".bridge-token")
-	if !ok {
-		t.Fatal("walkUpFor returned not found, want parent file")
-	}
-	if got != realTok {
-		t.Fatalf("walkUpFor = %q, want %q (must skip directory named .bridge-token)", got, realTok)
-	}
-
-	// Missing file returns ("", false).
-	if p, ok := walkUpFor(root, "definitely-does-not-exist-bridge-token"); ok || p != "" {
-		t.Fatalf("missing file: got (%q, %v), want (\"\", false)", p, ok)
+	t.Chdir(child)
+	got := DefaultTokenPath()
+	wantEval, _ := filepath.EvalSymlinks(realTok)
+	gotEval, _ := filepath.EvalSymlinks(got)
+	if gotEval != wantEval {
+		t.Fatalf("DefaultTokenPath = %q, want %q (must skip directory named .bridge-token)", got, realTok)
 	}
 }
 

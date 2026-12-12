@@ -53,6 +53,13 @@ export function resolveCommandTab({ tabId, agent, tabAgnostic, lastForAgent, isA
     };
   }
 
-  // No identity: the legacy path, kept for the probes and for `tabdriver.call()`.
-  return { tabId: legacyLast != null ? legacyLast : null, record: null, refusal: null };
+  // No identity: fail closed for non-agnostic commands instead of falling back to legacyLast.
+  if (tabAgnostic) return { tabId: null, record: null, refusal: null };
+  return {
+    tabId: null,
+    record: null,
+    refusal:
+      'command has no agent and names no tab; pass an agent or name a tabId first. ' +
+      "Another caller's tab is never used for it.",
+  };
 }
