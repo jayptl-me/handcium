@@ -388,13 +388,13 @@ func TestListNetworkFilteringAndPagination(t *testing.T) {
 		t.Fatalf("negative pageIdx = %q", neg)
 	}
 
-	// Out-of-range pageIdx preserves header with empty window.
+	// Out-of-range pageIdx prints showing 0 of N.
 	oor := callToolText(t, cs, "list_network_requests", map[string]any{
 		"pageId":   1,
 		"pageSize": 10,
 		"pageIdx":  5,
 	})
-	if oor != "## Network requests (showing 51-50 of 25)" {
+	if oor != "## Network requests (showing 0 of 25)" {
 		t.Fatalf("out-of-range pageIdx = %q", oor)
 	}
 }
@@ -465,13 +465,13 @@ func TestListConsoleFilteringAndPagination(t *testing.T) {
 		t.Fatalf("negative pageIdx = %q", neg)
 	}
 
-	// Out-of-range pageIdx preserves header with empty window.
+	// Out-of-range pageIdx prints showing 0 of N.
 	oor := callToolText(t, cs, "list_console_messages", map[string]any{
 		"pageId":   1,
 		"pageSize": 10,
 		"pageIdx":  4,
 	})
-	if oor != "## Console messages (showing 41-40 of 25)" {
+	if oor != "## Console messages (showing 0 of 25)" {
 		t.Fatalf("out-of-range pageIdx = %q", oor)
 	}
 }

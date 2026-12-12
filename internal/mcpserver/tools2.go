@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"strconv"
 	"strings"
@@ -460,14 +461,14 @@ func filterAndPaginate(records []map[string]any, field string, types []string, p
 	if pageSize <= 0 {
 		pageSize = 20
 	}
-	start = pageIdx * pageSize
-	if start < 0 {
-		start = 0
+	if pageIdx < 0 {
+		pageIdx = 0
 	}
-	if start < int64(total) {
-		end := start + pageSize
-		if end > int64(total) {
-			end = int64(total)
+	if pageIdx <= (int64(total)-1)/pageSize {
+		start = pageIdx * pageSize
+		end := int64(total)
+		if end-start > pageSize {
+			end = start + pageSize
 		}
 		window = indexed[start:end]
 	}
@@ -498,7 +499,13 @@ func (s *Server) listNetwork(in netListIn) (string, error) {
 	if total == 0 {
 		return "## Network requests\n(none captured yet; reload the page after attaching)", nil
 	}
-	lines := []string{fmt.Sprintf("## Network requests (showing %d-%d of %d)", start+1, start+int64(len(window)), total)}
+	var header string
+	if len(window) == 0 {
+		header = fmt.Sprintf("## Network requests (showing 0 of %d)", total)
+	} else {
+		header = fmt.Sprintf("## Network requests (showing %d-%d of %d)", start+1, start+int64(len(window)), total)
+	}
+	lines := []string{header}
 	for _, p := range window {
 		method := strAny(p.rec["method"])
 		if method == "" {
@@ -602,7 +609,13 @@ func (s *Server) listConsole(in consoleListIn) (string, error) {
 	if total == 0 {
 		return "## Console messages\n(none)", nil
 	}
-	lines := []string{fmt.Sprintf("## Console messages (showing %d-%d of %d)", start+1, start+int64(len(window)), total)}
+	var header string
+	if len(window) == 0 {
+		header = fmt.Sprintf("## Console messages (showing 0 of %d)", total)
+	} else {
+		header = fmt.Sprintf("## Console messages (showing %d-%d of %d)", start+1, start+int64(len(window)), total)
+	}
+	lines := []string{header}
 	for _, p := range window {
 		text := strAny(p.rec["text"])
 		if r := []rune(text); len(r) > 300 {
@@ -715,10 +728,12 @@ func (s *Server) emulate(in emulateIn) (string, error) {
 		applied = append(applied, fmt.Sprintf("cpu=%sx", formatMs(*in.CPUThrottlingRate)))
 	}
 	if ptrStr(in.Geolocation) != "" {
-		latS, lonS, _ := strings.Cut(*in.Geolocation, ",")
+		latS, lonS, ok := strings.Cut(*in.Geolocation, ",")
 		lat, err1 := strconv.ParseFloat(strings.TrimSpace(latS), 64)
 		lon, err2 := strconv.ParseFloat(strings.TrimSpace(lonS), 64)
-		if err1 != nil || err2 != nil {
+		if !ok || err1 != nil || err2 != nil ||
+			math.IsNaN(lat) || math.IsInf(lat, 0) ||
+			math.IsNaN(lon) || math.IsInf(lon, 0) {
 			return "", fmt.Errorf("geolocation must be \"lat,long\": %s", *in.Geolocation)
 		}
 		if _, err := s.cdp("Emulation.setGeolocationOverride", map[string]any{
