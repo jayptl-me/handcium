@@ -1,0 +1,7 @@
+branch: stitch/fix-pagination-marshal-and-handler-tests-jm1-59ecf879-56f5-47d8-9a28-94cab7504b06
+head: 7f259aac913eede46ec03d30cf5201003e191b13
+base: 18163e8bffc0820973a06eae26b192e7576c3ec7 (origin/dj/features after turn-lifecycle landing)
+merge-tree: git merge-tree --write-tree origin/dj/features <head> exit=0 (no conflicts)
+proof: go build ./... exit=0 ; go test ./internal/mcpserver/ -> ok github.com/jayptl-me/handcium/internal/mcpserver ; go-test exit=0 (at checked-out exact head)
+visual: NOT RUN - Go MCP server internals, no screen surface; no capture faked.
+verdict: MERGE (slices/handcium.md row 28; lead re-verified sequentially at exact head)
