@@ -2,69 +2,27 @@ package sites
 
 import "strings"
 
-const mistralComposer = "(([...document.querySelectorAll(\"div.ProseMirror[contenteditable='true']\")]" +
-	".find(e => e.getBoundingClientRect().width > 0))" +
-	" || document.querySelector(\"[contenteditable='true']\"))"
+var MistralSample = buildSampleScript(sampleSpec{
+	preamble: `  const clean = (t) => (t || '').split('\n')
+    .filter(line => !/^\s*\d{1,2}:\d{2}\s*(am|pm)?\s*$/i.test(line)).join('\n').trim();`,
+	asstSelector: `[data-message-author-role="assistant"]`,
+	titleRegex:   `/\s*[-–|]\s*Vibe\s*$/`,
+	stopExpr:     anyLabel("stop generation", "stop", "cancel", "arrêter", "annuler"),
+	sendExpr:     submitReady(),
+	textExpr:     `mine.map(e => clean(e.innerText)).join('\n\n')`,
+})
 
-const mistralSampleRaw = `(() => {
-  if (!window.__diaBeat) {
-    window.__diaBeat = { at: Date.now() };
-    new MutationObserver(() => { window.__diaBeat.at = Date.now(); })
-      .observe(document.body, {subtree: true, childList: true, characterData: true, attributes: true});
-  }
-  const c = __COMPOSER__;
-  const asst = [...document.querySelectorAll('[data-message-author-role="assistant"]')];
-  const before = __BEFORE__;
-  const mine = asst.length > before ? asst.slice(before) : asst.slice(-1);
-  const clean = (t) => (t || '').split('\n')
-    .filter(line => !/^\s*\d{1,2}:\d{2}\s*(am|pm)?\s*$/i.test(line)).join('\n').trim();
-  return JSON.stringify({
-    url: location.href,
-    title: (document.title || '').replace(/\s*[-–|]\s*Vibe\s*$/, '').trim(),
-    composer: !!c,
-    draft: c ? (c.innerText || '') : '',
-    stop: __STOP__,
-    send: __SEND__,
-    assistants: asst.length,
-    fresh: asst.length > before,
-    still: Math.round((Date.now() - window.__diaBeat.at) / 1000),
-    text: mine.map(e => clean(e.innerText)).join('\n\n')
-  });
-})()`
-
-var MistralSample = strings.Replace(
-	strings.Replace(mistralSampleRaw, "__STOP__",
-		anyLabel("stop generation", "stop", "cancel", "arrêter", "annuler"), 1),
-	"__SEND__", submitReady(), 1)
-
-const mistralSend = `(async () => {
+var mistralSend = `(async () => {
   const c = __COMPOSER__;
   if (!c) return JSON.stringify({ok: false, why: 'no composer'});
   const form = c.closest('form');
   const send = [...(form || document).querySelectorAll('button[type="submit"]')]
     .filter(b => !b.disabled && b.getBoundingClientRect().width > 0).pop();
   if (!send) return JSON.stringify({ok: false, why: 'no enabled submit button yet'});
-  const before = (c.innerText || '').length;
-  send.click();
-  await new Promise(r => setTimeout(r, 350));
-  const cleared = (c.innerText || '').length < before;
-  const moved = /^\/work\/[0-9a-f-]{8,}/.test(location.pathname);
-  const stopping = [...document.querySelectorAll('button')].some(
-    b => b.getBoundingClientRect().width > 0 &&
-         (b.getAttribute('aria-label') || '').toLowerCase().startsWith('stop'));
-  if (moved || stopping || cleared) return JSON.stringify({ok: true});
-  return JSON.stringify({ok: false, why: 'the click did not take yet'});
+` + confirmSendBlock(`/^\/work\/[0-9a-f-]{8,}/.test(location.pathname)`) + `
 })()`
 
-const mistralStop = `(() => {
-  const stop = [...document.querySelectorAll('button')]
-    .filter(b => b.getBoundingClientRect().width > 0)
-    .find(b => ['stop generation', 'stop', 'cancel', 'arrêter', 'annuler']
-      .includes((b.getAttribute('aria-label') || '').toLowerCase()));
-  if (!stop) return JSON.stringify({ok: false, why: 'no stop control'});
-  stop.click();
-  return JSON.stringify({ok: true});
-})()`
+var mistralStop = stopByLabels(false, "stop generation", "stop", "cancel", "arrêter", "annuler")
 
 const mistralRecord = `(async () => {
   const m = (location.pathname || '').match(/\/work\/([0-9a-f-]{8,})/);
@@ -148,12 +106,12 @@ var Mistral = &Site{
 		`try again (?:in|at|tomorrow)`,
 		`upgrade to (?:pro|continue)`,
 	},
-	Composer:         mistralComposer,
+	Composer:         proseMirrorComposer,
 	Sample:           MistralSample,
-	Type:             claudeType,
+	Type:             proseMirrorType,
 	Send:             mistralSend,
 	Stop:             mistralStop,
-	Clear:            claudeClear,
+	Clear:            proseMirrorClear,
 	Record:           mistralRecord,
 	RecordKind:       "rest",
 	StatesCompletion: false,

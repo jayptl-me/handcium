@@ -1,6 +1,9 @@
 package agent
 
-import "strings"
+import (
+	"strings"
+	"unicode"
+)
 
 // Slash commands: the things handled before the brain, so a local command
 // (/read, /build, /status, /help) never costs a model call, and an unknown
@@ -53,15 +56,15 @@ func (defaultCommands) Available() []map[string]any {
 }
 
 func parseSlash(text string) (string, string, bool) {
-	stripped := strings.TrimLeft(text, " \t\r\n")
+	stripped := strings.TrimLeftFunc(text, unicode.IsSpace)
 	if !strings.HasPrefix(stripped, "/") {
 		return "", "", false
 	}
 	rest := stripped[1:]
 	name := rest
 	arg := ""
-	if i := strings.Index(rest, " "); i >= 0 {
-		name, arg = rest[:i], strings.TrimSpace(rest[i+1:])
+	if i := strings.IndexFunc(rest, unicode.IsSpace); i >= 0 {
+		name, arg = rest[:i], strings.TrimSpace(rest[i:])
 	}
 	name = strings.ToLower(strings.TrimSpace(name))
 	if name == "" {
