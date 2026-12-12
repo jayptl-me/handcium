@@ -695,22 +695,21 @@ func (s *Server) closeTabByID(ctx context.Context, tabID int) error {
 	return fmt.Errorf("no tab driver wired")
 }
 
-func (s *Server) siteFor(sessionID string) *sites.Site {
-	s.mu.Lock()
-	chosen := ""
-	if sess := s.sessions[sessionID]; sess != nil {
-		chosen = sess.Site
-	}
-	s.mu.Unlock()
+func (s *Server) siteByID(siteID string) *sites.Site {
 	if s.ResolveSite != nil {
-		if site, ok := s.ResolveSite(chosen); ok && site != nil {
+		if site, ok := s.ResolveSite(siteID); ok && site != nil {
 			return site
 		}
 	}
-	site, err := sites.Get(chosen)
+	site, err := sites.Get(siteID)
 	if err != nil {
 		def, _ := sites.Get("")
 		return def
 	}
 	return site
+}
+
+func (s *Server) siteFor(sessionID string) *sites.Site {
+	entry := entryOf(s.loadState(), sessionID)
+	return s.siteByID(s.SessionSite(sessionID, entry))
 }

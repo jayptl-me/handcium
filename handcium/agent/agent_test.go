@@ -740,24 +740,24 @@ func (r *recordingTab) Eval(ctx context.Context, script string) (string, error) 
 	return r.fakeTab.Eval(ctx, script)
 }
 
-type fakeDriver struct {
+type stubTabDriver struct {
 	attachTab turn.Tab
 	attachErr error
 	closedIDs []int
 	closeErr  error
 }
 
-func (d *fakeDriver) EnsureWindow(context.Context) (int, error)                      { return 1, nil }
-func (d *fakeDriver) Claim(context.Context, string, bool, int) (turn.Tab, int, error) { return fakeTab{}, 1, nil }
-func (d *fakeDriver) ActivateTab(context.Context, int) error                         { return nil }
-func (d *fakeDriver) Attach(context.Context, int) (turn.Tab, error) {
+func (d *stubTabDriver) EnsureWindow(context.Context) (int, error)                      { return 1, nil }
+func (d *stubTabDriver) Claim(context.Context, string, bool, int) (turn.Tab, int, error) { return fakeTab{}, 1, nil }
+func (d *stubTabDriver) ActivateTab(context.Context, int) error                         { return nil }
+func (d *stubTabDriver) Attach(context.Context, int) (turn.Tab, error) {
 	return d.attachTab, d.attachErr
 }
-func (d *fakeDriver) CloseTab(_ context.Context, tabID int) error {
+func (d *stubTabDriver) CloseTab(_ context.Context, tabID int) error {
 	d.closedIDs = append(d.closedIDs, tabID)
 	return d.closeErr
 }
-func (d *fakeDriver) TidyWindows(context.Context) error { return nil }
+func (d *stubTabDriver) TidyWindows(context.Context) error { return nil }
 
 func TestCancelSession(t *testing.T) {
 	srv, _ := stubServer(t)
@@ -848,7 +848,7 @@ func TestAttachTabAndCloseTabByID(t *testing.T) {
 	})
 
 	t.Run("driver fallback", func(t *testing.T) {
-		drv := &fakeDriver{attachTab: fakeTab{}}
+		drv := &stubTabDriver{attachTab: fakeTab{}}
 		srv := NewServer(&syncBuffer{})
 		srv.Driver = drv
 
@@ -980,6 +980,7 @@ func TestCloseSessionAndForgetSession(t *testing.T) {
 
 func TestSiteFor(t *testing.T) {
 	srv := NewServer(&syncBuffer{})
+	srv.StatePath = filepath.Join(t.TempDir(), "state.json")
 	srv.mu.Lock()
 	srv.sessions["s_claude"] = &Session{ID: "s_claude", Site: "claude"}
 	srv.sessions["s_unknown"] = &Session{ID: "s_unknown", Site: "nonexistent"}
@@ -1001,5 +1002,164 @@ func TestSiteFor(t *testing.T) {
 	}
 	if site := srv.siteFor("s_claude"); site != custom {
 		t.Fatalf("siteFor with ResolveSite hook = %+v, want custom", site)
+	}
+}
+
+type fakeDriverTab struct {
+	id    int
+	url   string
+	title string
+}
+
+func (t *fakeDriverTab) ID() int                      { return t.id }
+func (t *fakeDriverTab) Close() error                 { return nil }
+func (t *fakeDriverTab) Reload(context.Context) error { return nil }
+func (t *fakeDriverTab) CDP(context.Context, string, map[string]any) (any, error) {
+	return nil, nil
+}
+func (t *fakeDriverTab) Eval(_ context.Context, _ string) (string, error) {
+	url := t.url
+	if url == "" {
+		url = "https://claude.ai/chat/12345678"
+	}
+	title := t.title
+	if title == "" {
+		title = "Test Chat"
+	}
+	return `{"composer":true,"title":"` + title + `","url":"` + url + `","assistants":0,"text":""}`, nil
+}
+
+type fakeDriver struct {
+	mu          sync.Mutex
+	nextID      int
+	claimedURLs []string
+	attachFn    func(ctx context.Context, tabID int) (turn.Tab, error)
+	claimFn     func(ctx context.Context, url string, active bool, windowID int) (turn.Tab, int, error)
+}
+
+func (d *fakeDriver) EnsureWindow(context.Context) (int, error) { return 1, nil }
+func (d *fakeDriver) ActivateTab(context.Context, int) error    { return nil }
+func (d *fakeDriver) CloseTab(context.Context, int) error       { return nil }
+func (d *fakeDriver) TidyWindows(context.Context) error         { return nil }
+func (d *fakeDriver) Attach(ctx context.Context, tabID int) (turn.Tab, error) {
+	if d.attachFn != nil {
+		return d.attachFn(ctx, tabID)
+	}
+	return &fakeDriverTab{id: tabID}, nil
+}
+func (d *fakeDriver) Claim(ctx context.Context, url string, active bool, windowID int) (turn.Tab, int, error) {
+	d.mu.Lock()
+	d.claimedURLs = append(d.claimedURLs, url)
+	d.nextID++
+	id := d.nextID
+	d.mu.Unlock()
+	if d.claimFn != nil {
+		return d.claimFn(ctx, url, active, windowID)
+	}
+	return &fakeDriverTab{id: id, url: url}, windowID, nil
+}
+
+func TestConversationForRealResumesPersistedSite(t *testing.T) {
+	dir := t.TempDir()
+	statePath := filepath.Join(dir, "state.json")
+	t.Setenv("HANDCIUM_STATE_PATH", statePath)
+	t.Setenv("HANDCIUM_RECEIPTS_DIR", filepath.Join(dir, "receipts"))
+
+	// Seed persisted state with a non-ChatGPT site (claude).
+	var buf1 bytes.Buffer
+	s1 := NewServer(&buf1)
+	s1.StatePath = statePath
+	s1.stateUpdate("sess_claude", map[string]any{"site": "claude", "cwd": "/tmp/proj"}, nil)
+
+	// Fresh Server simulates a resumed process where sess.Site is empty.
+	var buf2 bytes.Buffer
+	s2 := NewServer(&buf2)
+	s2.StatePath = statePath
+	drv := &fakeDriver{nextID: 100}
+	s2.Driver = drv
+
+	conv, lost, err := s2.conversationForReal(context.Background(), "sess_claude", "/tmp/proj")
+	if err != nil {
+		t.Fatalf("conversationForReal error: %v", err)
+	}
+	if lost {
+		t.Fatalf("lost = true, want false")
+	}
+	if conv.Site == nil || conv.Site.ID != "claude" {
+		t.Fatalf("conv.Site = %+v, want claude", conv.Site)
+	}
+	if len(drv.claimedURLs) != 1 || drv.claimedURLs[0] != sites.Claude.Home {
+		t.Fatalf("claimedURLs = %v, want [%s]", drv.claimedURLs, sites.Claude.Home)
+	}
+}
+
+func TestConversationForRealConcurrentStateUpdatePreservesEntries(t *testing.T) {
+	dir := t.TempDir()
+	statePath := filepath.Join(dir, "state.json")
+	t.Setenv("HANDCIUM_STATE_PATH", statePath)
+	t.Setenv("HANDCIUM_RECEIPTS_DIR", filepath.Join(dir, "receipts"))
+
+	var buf bytes.Buffer
+	srv := NewServer(&buf)
+	srv.StatePath = statePath
+
+	// Pause inside Claim so stateUpdate runs while conversationForReal is in-flight.
+	claimStarted := make(chan struct{})
+	releaseClaim := make(chan struct{})
+	srv.Driver = &fakeDriver{
+		claimFn: func(_ context.Context, url string, _ bool, windowID int) (turn.Tab, int, error) {
+			close(claimStarted)
+			<-releaseClaim
+			return &fakeDriverTab{id: 42, url: url}, windowID, nil
+		},
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		_, _, err := srv.conversationForReal(context.Background(), "sess_a", "/tmp/a")
+		errCh <- err
+	}()
+
+	<-claimStarted
+	srv.stateUpdate("sess_b", map[string]any{"site": "claude", "model": "sonnet-5-5"}, nil)
+	close(releaseClaim)
+
+	if err := <-errCh; err != nil {
+		t.Fatalf("conversationForReal error: %v", err)
+	}
+
+	state := srv.loadState()
+	entryA := entryOf(state, "sess_a")
+	entryB := entryOf(state, "sess_b")
+	if entryA == nil {
+		t.Fatalf("sess_a entry missing: %v", state)
+	}
+	if tabID, ok := intField(entryA, "tabId"); !ok || tabID != 42 {
+		t.Fatalf("sess_a tabId = %v, want 42", entryA)
+	}
+	if entryB == nil || entryB["site"] != "claude" || entryB["model"] != "sonnet-5-5" {
+		t.Fatalf("sess_b entry lost or overwritten: %v", entryB)
+	}
+}
+
+func TestCurrentModelReadsStoredEntry(t *testing.T) {
+	srv, _ := stubServer(t)
+	srv.stateUpdate("sess_saved", map[string]any{"site": "chatgpt", "model": "gpt-x"}, nil)
+
+	// Resumed session has empty sess.Model but persisted model in state.json.
+	sess := &Session{ID: "sess_saved"}
+	if got := srv.currentModel(sess, "chatgpt"); got != "gpt-x" {
+		t.Fatalf("currentModel(resumed) = %q, want gpt-x", got)
+	}
+
+	// Unknown/removed model slug falls back to defaultModelFor(site).
+	srv.stateUpdate("sess_removed", map[string]any{"site": "chatgpt", "model": "deleted-slug"}, nil)
+	if got := srv.currentModel(&Session{ID: "sess_removed"}, "chatgpt"); got != "auto" {
+		t.Fatalf("currentModel(removed) = %q, want auto", got)
+	}
+
+	// Nil session falls back to site default.
+	if got := srv.currentModel(nil, "claude"); got != "sonnet-5-5" {
+		t.Fatalf("currentModel(nil, claude) = %q, want sonnet-5-5", got)
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"strconv"
 	"strings"
@@ -412,9 +413,11 @@ func (s *Server) domAction(in domIn) (any, error) {
 	}
 	cmd := map[string]any{}
 	for k, v := range in.Args {
-		if k != "type" && k != "tabId" {
-			cmd[k] = v
+		switch k {
+		case "type", "tabId", "agent", "force", "includeRecovered":
+			continue
 		}
+		cmd[k] = v
 	}
 	cmd["type"] = "dom_" + in.Action
 	cmd["tabId"] = in.TabID
@@ -590,22 +593,30 @@ func (s *Server) listNetwork(in netListIn) (string, error) {
 		return "## Network requests\n(none captured yet; reload the page after attaching)", nil
 	}
 	pageSize := in.PageSize
-	if pageSize == 0 {
+	if pageSize <= 0 {
 		pageSize = 20
 	}
-	start := in.PageIdx * pageSize
-	if start < 0 {
-		start = 0
+	pageIdx := in.PageIdx
+	if pageIdx < 0 {
+		pageIdx = 0
 	}
+	var start int64
 	var window []pair
-	if start < int64(len(indexed)) {
-		end := start + pageSize
-		if end > int64(len(indexed)) {
-			end = int64(len(indexed))
+	if pageIdx <= (int64(len(indexed))-1)/pageSize {
+		start = pageIdx * pageSize
+		end := int64(len(indexed))
+		if end-start > pageSize {
+			end = start + pageSize
 		}
 		window = indexed[start:end]
 	}
-	lines := []string{fmt.Sprintf("## Network requests (showing %d-%d of %d)", start+1, start+int64(len(window)), len(indexed))}
+	var header string
+	if len(window) == 0 {
+		header = fmt.Sprintf("## Network requests (showing 0 of %d)", len(indexed))
+	} else {
+		header = fmt.Sprintf("## Network requests (showing %d-%d of %d)", start+1, start+int64(len(window)), len(indexed))
+	}
+	lines := []string{header}
 	for _, p := range window {
 		method := strAny(p.rec["method"])
 		if method == "" {
@@ -730,22 +741,30 @@ func (s *Server) listConsole(in consoleListIn) (string, error) {
 		return "## Console messages\n(none)", nil
 	}
 	pageSize := in.PageSize
-	if pageSize == 0 {
+	if pageSize <= 0 {
 		pageSize = 20
 	}
-	start := in.PageIdx * pageSize
-	if start < 0 {
-		start = 0
+	pageIdx := in.PageIdx
+	if pageIdx < 0 {
+		pageIdx = 0
 	}
+	var start int64
 	var window []pair
-	if start < int64(len(indexed)) {
-		end := start + pageSize
-		if end > int64(len(indexed)) {
-			end = int64(len(indexed))
+	if pageIdx <= (int64(len(indexed))-1)/pageSize {
+		start = pageIdx * pageSize
+		end := int64(len(indexed))
+		if end-start > pageSize {
+			end = start + pageSize
 		}
 		window = indexed[start:end]
 	}
-	lines := []string{fmt.Sprintf("## Console messages (showing %d-%d of %d)", start+1, start+int64(len(window)), len(indexed))}
+	var header string
+	if len(window) == 0 {
+		header = fmt.Sprintf("## Console messages (showing 0 of %d)", len(indexed))
+	} else {
+		header = fmt.Sprintf("## Console messages (showing %d-%d of %d)", start+1, start+int64(len(window)), len(indexed))
+	}
+	lines := []string{header}
 	for _, p := range window {
 		text := strAny(p.entry["text"])
 		if r := []rune(text); len(r) > 300 {
@@ -858,10 +877,12 @@ func (s *Server) emulate(in emulateIn) (string, error) {
 		applied = append(applied, fmt.Sprintf("cpu=%sx", formatMs(*in.CPUThrottlingRate)))
 	}
 	if ptrStr(in.Geolocation) != "" {
-		latS, lonS, _ := strings.Cut(*in.Geolocation, ",")
+		latS, lonS, ok := strings.Cut(*in.Geolocation, ",")
 		lat, err1 := strconv.ParseFloat(strings.TrimSpace(latS), 64)
 		lon, err2 := strconv.ParseFloat(strings.TrimSpace(lonS), 64)
-		if err1 != nil || err2 != nil {
+		if !ok || err1 != nil || err2 != nil ||
+			math.IsNaN(lat) || math.IsInf(lat, 0) ||
+			math.IsNaN(lon) || math.IsInf(lon, 0) {
 			return "", fmt.Errorf("geolocation must be \"lat,long\": %s", *in.Geolocation)
 		}
 		if _, err := s.cdp("Emulation.setGeolocationOverride", map[string]any{
