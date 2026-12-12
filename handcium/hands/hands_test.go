@@ -178,6 +178,18 @@ func TestTunnelGrantRefuses(t *testing.T) {
 	if err != nil || res["ok"] != false || res["needs_human"] != true {
 		t.Fatalf("tunnel write without grant = %v err %v", res, err)
 	}
+	errMsg, _ := res["error"].(string)
+	if !strings.Contains(errMsg, "handcium hands allow --minutes 15 --write") {
+		t.Fatalf("tunnel write refusal error = %q, want handcium hands allow --minutes 15 --write", errMsg)
+	}
+	runRes, err := CallTool(ctx, "run_command", map[string]any{"command": "echo hi"}, true)
+	if err != nil || runRes["ok"] != false || runRes["needs_human"] != true {
+		t.Fatalf("tunnel run without grant = %v err %v", runRes, err)
+	}
+	runErrMsg, _ := runRes["error"].(string)
+	if !strings.Contains(runErrMsg, "handcium hands allow --minutes 15 --run") {
+		t.Fatalf("tunnel run refusal error = %q, want handcium hands allow --minutes 15 --run", runErrMsg)
+	}
 	sibling := t.TempDir()
 	res, err = CallTool(ctx, "add_related_folder", map[string]any{"path": sibling, "why": "read"}, true)
 	if err != nil || res["ok"] != false || res["needs_human"] != true {

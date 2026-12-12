@@ -1,10 +1,9 @@
 // Starts the system under test: one bridge (HTTP) and MCP server processes (stdio), with a throwaway token.
-// Configure with env (all optional except one of ROOT or the two CMDs):
-//   DIAMCP_ROOT        repo root of the implementation under test (Python today)
-//   DIAMCP_PY          python for the Python implementation (default python3)
-//   DIAMCP_BRIDGE_CMD  JSON array, e.g. ["/x/diamcp","bridge","serve"]  (default: PY ROOT/tools/bridge.py serve)
-//   DIAMCP_SERVER_CMD  JSON array, e.g. ["/x/diamcp","mcp"]             (default: PY ROOT/mcp_server.py)
-//   DIAMCP_PORT        bridge port (default 9777; the bridge listens there)
+// Configure with env (all optional):
+//   HANDCIUM_BIN         path to the handcium binary (default: "handcium")
+//   HANDCIUM_BRIDGE_CMD  JSON array, e.g. ["/x/handcium","bridge","serve"]  (default: [BIN, "bridge", "serve"])
+//   HANDCIUM_SERVER_CMD  JSON array, e.g. ["/x/handcium","serve"]           (default: [BIN, "serve"])
+//   HANDCIUM_PORT        bridge port (default 9777; the bridge listens there)
 import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -12,20 +11,19 @@ import { randomBytes } from "node:crypto";
 import { McpClient } from "./mcp";
 import { FakeExtension, type Cmd, type Reply } from "./fake_ext";
 
-const ROOT = process.env.DIAMCP_ROOT ?? "";
-const PY = process.env.DIAMCP_PY ?? "python3";
-export const PORT = Number(process.env.DIAMCP_PORT ?? 9777);
+const BIN = process.env.HANDCIUM_BIN ?? "handcium";
+export const PORT = Number(process.env.HANDCIUM_PORT ?? 9777);
 export const BASE = `http://127.0.0.1:${PORT}`;
 
 export function bridgeCmd(): string[] {
-  return process.env.DIAMCP_BRIDGE_CMD ? JSON.parse(process.env.DIAMCP_BRIDGE_CMD) : [PY, join(ROOT, "tools/bridge.py"), "serve"];
+  return process.env.HANDCIUM_BRIDGE_CMD ? JSON.parse(process.env.HANDCIUM_BRIDGE_CMD) : [BIN, "bridge", "serve"];
 }
 export function serverCmd(): string[] {
-  return process.env.DIAMCP_SERVER_CMD ? JSON.parse(process.env.DIAMCP_SERVER_CMD) : [PY, join(ROOT, "mcp_server.py")];
+  return process.env.HANDCIUM_SERVER_CMD ? JSON.parse(process.env.HANDCIUM_SERVER_CMD) : [BIN, "serve"];
 }
 
 export class Rig {
-  dir = mkdtempSync(join(tmpdir(), "diamcp-parity-"));
+  dir = mkdtempSync(join(tmpdir(), "handcium-parity-"));
   tokenPath = join(this.dir, ".bridge-token");
   token = randomBytes(24).toString("hex");
   bridge?: ReturnType<typeof Bun.spawn>;
@@ -35,13 +33,10 @@ export class Rig {
 
   constructor() {
     writeFileSync(this.tokenPath, this.token, { mode: 0o600 });
-    // Today's Python server reads <root>/.bridge-token and ignores DIA_BRIDGE_TOKEN_PATH (probe P3, 6 Dec),
-    // so a box copy of the repo gets the same throwaway token there. Never point DIAMCP_ROOT at a live checkout.
-    if (ROOT && !process.env.DIAMCP_SERVER_CMD) writeFileSync(join(ROOT, ".bridge-token"), this.token, { mode: 0o600 });
   }
 
   env(extra: Record<string, string> = {}): Record<string, string | undefined> {
-    return { ...process.env, DIA_BRIDGE_TOKEN_PATH: this.tokenPath, DIA_BRIDGE_URL: BASE, DIA_WAKE: "0", ...extra };
+    return { ...process.env, DIA_BRIDGE_TOKEN_PATH: this.tokenPath, DIA_BRIDGE_TOKEN_FILE: this.tokenPath, DIA_BRIDGE_URL: BASE, DIA_WAKE: "0", ...extra };
   }
 
   async startBridge(extra: Record<string, string> = {}) {

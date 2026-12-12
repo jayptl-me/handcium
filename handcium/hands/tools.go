@@ -868,7 +868,7 @@ func CallTool(ctx context.Context, name string, args map[string]any, viaTunnel b
 			logLine(fmt.Sprintf("tunnel %s refused: no fresh %s grant", name, need))
 			return map[string]any{
 				"ok": false, "needs_human": true, "tool": name,
-				"error": fmt.Sprintf("the ChatGPT tunnel may not %s without a fresh grant from Jay. He runs, on this Mac: python3 hands.py allow --minutes 15 %s - and this call works until it expires. Nothing was written or run.", what, flag),
+				"error": fmt.Sprintf("the ChatGPT tunnel may not %s without a fresh grant from Jay. He runs, on this Mac: handcium hands allow --minutes 15 %s - and this call works until it expires. Nothing was written or run.", what, flag),
 			}, nil
 		}
 	}
