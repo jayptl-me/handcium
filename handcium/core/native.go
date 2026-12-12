@@ -30,17 +30,6 @@ var AskTimeout = 25 * time.Second
 // (which may carry "error" or "result"), as Python's request does.
 type ClientRequest func(method string, params map[string]any, limit time.Duration) (any, error)
 
-// Capabilities reads the client's capability block out of initialize params.
-func Capabilities(params map[string]any) map[string]any {
-	if params == nil {
-		return map[string]any{}
-	}
-	if caps, isMap := params["clientCapabilities"].(map[string]any); isMap {
-		return caps
-	}
-	return map[string]any{}
-}
-
 // Native routes file and terminal calls to the client when it can serve them.
 type Native struct {
 	Request   ClientRequest
