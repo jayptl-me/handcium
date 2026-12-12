@@ -29,6 +29,7 @@ import (
 
 	"github.com/jayptl-me/handcium/internal/bridgecommand"
 	"github.com/jayptl-me/handcium/internal/lease"
+	"github.com/jayptl-me/handcium/internal/sysutil"
 )
 
 const serverName = "handcium"
@@ -108,7 +109,7 @@ func (s *Server) defaultSpawnBridge() {
 	cmd.Stdout = io.Discard
 	cmd.Stderr = io.Discard
 	cmd.Stdin = nil
-	detach(cmd)
+	sysutil.DetachProcess(cmd)
 	if err := cmd.Start(); err != nil {
 		return
 	}
@@ -123,12 +124,8 @@ func (s *Server) bridgeAlive() bool {
 	if bridgecommand.URLRefusal(s.bridgeURL) != "" {
 		return false
 	}
-	resp, err := bridgecommand.Client().Get(s.bridgeURL + "/health")
-	if err != nil {
-		return false
-	}
-	defer resp.Body.Close()
-	return resp.StatusCode == http.StatusOK
+	res := bridgecommand.ProbeHealth(context.Background(), bridgecommand.Client(), s.bridgeURL+"/health")
+	return res.Status == bridgecommand.HealthOK
 }
 
 func (s *Server) ensureBridge() {
@@ -203,8 +200,7 @@ func (s *Server) bridge(cmd map[string]any, timeout float64) (map[string]any, er
 	}
 	req.Header.Set("content-type", "application/json")
 	req.Header.Set("x-bridge-token", bridgeToken())
-	client := *bridgecommand.Client()
-	client.Timeout = time.Duration(window+10) * time.Second
+	client := bridgecommand.ClientWithTimeout(time.Duration(window+10) * time.Second)
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("bridge unreachable (%s). Check that Dia is running with "+
@@ -232,14 +228,11 @@ func (s *Server) health() map[string]any {
 	if bridgecommand.URLRefusal(s.bridgeURL) != "" {
 		return nil
 	}
-	resp, err := bridgecommand.Client().Get(s.bridgeURL + "/health")
-	if err != nil {
+	res := bridgecommand.ProbeHealth(context.Background(), bridgecommand.Client(), s.bridgeURL+"/health")
+	if res.Status != bridgecommand.HealthOK {
 		return nil
 	}
-	defer resp.Body.Close()
-	out := map[string]any{}
-	_ = json.NewDecoder(resp.Body).Decode(&out)
-	return out
+	return res.Data
 }
 
 func (s *Server) pollerAge() *float64 {
@@ -315,8 +308,7 @@ func (s *Server) call(cmd map[string]any, timeout float64) (any, error) {
 	}
 	// Retry only what the bridge proves never started and can no longer start:
 	// a second send of a click that did run would click twice.
-	if !truthy(res["ok"]) && strings.Contains(strAny(res["error"]), "timeout waiting for extension") &&
-		res["started"] == false && truthy(res["withdrawn"]) {
+	if bridgecommand.NeverStarted(res) {
 		wakeDia()
 		res, err = s.bridge(cmd, math.Max(45, window))
 		if err != nil {
@@ -566,13 +558,16 @@ func (s *Server) callOnElement(backendNodeID int64, function string, args []any)
 		if desc == "" {
 			desc = strAny(dm["text"])
 		}
+		if desc == "" {
+			desc = "script evaluation failed"
+		}
 		return nil, errors.New(desc)
 	}
 	result, _ := res["result"].(map[string]any)
 	return result["value"], nil
 }
 
-type box struct{ X, Y, Width, Height float64 }
+type box struct{ X, Y, Left, Top, Width, Height float64 }
 
 func (s *Server) elemBox(backendNodeID int64) (box, error) {
 	if err := s.ensureDOM(); err != nil {
@@ -596,11 +591,15 @@ func (s *Server) elemBox(backendNodeID int64) (box, error) {
 	}
 	xs := []float64{quad[0], quad[2], quad[4], quad[6]}
 	ys := []float64{quad[1], quad[3], quad[5], quad[7]}
+	minX, maxX := minF(xs), maxF(xs)
+	minY, maxY := minF(ys), maxF(ys)
 	return box{
-		X:      (minF(xs) + maxF(xs)) / 2,
-		Y:      (minF(ys) + maxF(ys)) / 2,
-		Width:  maxF(xs) - minF(xs),
-		Height: maxF(ys) - minF(ys),
+		X:      (minX + maxX) / 2,
+		Y:      (minY + maxY) / 2,
+		Left:   minX,
+		Top:    minY,
+		Width:  maxX - minX,
+		Height: maxY - minY,
 	}, nil
 }
 

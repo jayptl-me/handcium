@@ -342,10 +342,10 @@ type typeTextIn struct {
 }
 
 type evaluateIn struct {
-	PageID   *int64            `json:"pageId,omitempty" jsonschema:"Page to evaluate in"`
-	Function string            `json:"function,omitempty" jsonschema:"Function to call, for example () => document.title"`
-	Args     []json.RawMessage `json:"args,omitempty" jsonschema:"Arguments, either plain values or objects with a uid key"`
-	FilePath *string           `json:"filePath,omitempty" jsonschema:"Path inside the server file root (DIA_FILE_ROOT) to write the JSON result to instead of returning it (must not already exist)"`
+	PageID   *int64  `json:"pageId,omitempty" jsonschema:"Page to evaluate in"`
+	Function string  `json:"function,omitempty" jsonschema:"Function to call, for example () => document.title"`
+	Args     []any   `json:"args,omitempty" jsonschema:"Arguments, either plain values or objects with a uid key"`
+	FilePath *string `json:"filePath,omitempty" jsonschema:"Path inside the server file root (DIA_FILE_ROOT) to write the JSON result to instead of returning it (must not already exist)"`
 }
 
 type screenshotIn struct {
@@ -605,12 +605,7 @@ func (s *Server) evaluate(in evaluateIn) (string, error) {
 	if in.Function == "" {
 		return "", errors.New("function is required")
 	}
-	args := make([]any, 0, len(in.Args))
-	for _, raw := range in.Args {
-		var v any
-		_ = json.Unmarshal(raw, &v)
-		args = append(args, v)
-	}
+	args := in.Args
 	var value any
 	var uidArg map[string]any
 	for _, a := range args {
@@ -626,26 +621,10 @@ func (s *Server) evaluate(in evaluateIn) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		objectID, err := s.resolveObject(backend)
+		value, err = s.callOnElement(backend, fmt.Sprintf("function(){ return (%s)(this); }", in.Function), nil)
 		if err != nil {
 			return "", err
 		}
-		res, err := s.cdp("Runtime.callFunctionOn", map[string]any{
-			"objectId":            objectID,
-			"functionDeclaration": fmt.Sprintf("function(){ return (%s)(this); }", in.Function),
-			"returnByValue":       true,
-			"awaitPromise":        true,
-		}, 0)
-		if err != nil {
-			return "", err
-		}
-		if detail, has := res["exceptionDetails"]; has && detail != nil {
-			dm, _ := detail.(map[string]any)
-			exc, _ := dm["exception"].(map[string]any)
-			return "", errors.New(strAny(exc["description"]))
-		}
-		result, _ := res["result"].(map[string]any)
-		value = result["value"]
 	} else {
 		plain := make([]any, len(args))
 		for i, a := range args {
@@ -701,7 +680,7 @@ func (s *Server) screenshot(in screenshotIn) (*mcp.CallToolResult, any, error) {
 		if err != nil {
 			return nil, nil, err
 		}
-		params["clip"] = map[string]any{"x": b.X, "y": b.Y, "width": b.Width, "height": b.Height, "scale": 1}
+		params["clip"] = map[string]any{"x": b.Left, "y": b.Top, "width": b.Width, "height": b.Height, "scale": 1}
 	} else if in.FullPage {
 		resAny, err := s.call(map[string]any{"type": "eval", "expression": "({w: document.documentElement.scrollWidth, h: document.documentElement.scrollHeight})"}, 0)
 		if err != nil {

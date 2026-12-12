@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/jayptl-me/handcium/internal/lease"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -139,7 +140,7 @@ func TestToolsListAndListPages(t *testing.T) {
 	}
 }
 
-func newTestMCPClient(t *testing.T, fileRoot string, onCDP func(method string, params map[string]any) (any, bool)) (*Server, *mcp.ClientSession) {
+func newConfinedFileTestClient(t *testing.T, fileRoot string, onCDP func(method string, params map[string]any) (any, bool)) (*Server, *mcp.ClientSession) {
 	t.Helper()
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
@@ -285,7 +286,7 @@ func TestConfinedFileWrites(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	_, cs := newTestMCPClient(t, root, nil)
+	_, cs := newConfinedFileTestClient(t, root, nil)
 	ctx := context.Background()
 
 	// 1. Valid take_snapshot write via relative path (creates root on demand).
@@ -450,7 +451,7 @@ func TestConfinedUploadFile(t *testing.T) {
 	}
 
 	var uploadedFiles []string
-	_, cs := newTestMCPClient(t, root, func(method string, params map[string]any) (any, bool) {
+	_, cs := newConfinedFileTestClient(t, root, func(method string, params map[string]any) (any, bool) {
 		if method == "DOM.setFileInputFiles" {
 			if files, ok := params["files"].([]any); ok {
 				for _, f := range files {
@@ -550,5 +551,64 @@ func TestConfinedUploadFile(t *testing.T) {
 				t.Fatalf("DOM.setFileInputFiles was called with %v for rejected path %q", uploadedFiles, tc.filePath)
 			}
 		})
+	}
+}
+
+func TestDomActionStripsReservedKeysAndStampsAgent(t *testing.T) {
+	var gotCmd map[string]any
+	mux := http.NewServeMux()
+	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"pollers": 1})
+	})
+	mux.HandleFunc("/request", func(w http.ResponseWriter, r *http.Request) {
+		var payload struct {
+			Cmd map[string]any `json:"cmd"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+		gotCmd = payload.Cmd
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": map[string]any{"done": true}})
+	})
+	bridge := httptest.NewServer(mux)
+	defer bridge.Close()
+
+	s := New()
+	s.bridgeURL = bridge.URL
+	s.spawnBridge = func() {}
+
+	_, err := s.domAction(domIn{
+		Action: "click",
+		TabID:  42,
+		Args: map[string]any{
+			"selector":         "#submit",
+			"agent":            "spoofed-agent",
+			"force":            true,
+			"type":             "release",
+			"tabId":            999,
+			"includeRecovered": true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("domAction returned error: %v", err)
+	}
+	if gotCmd == nil {
+		t.Fatal("bridge did not receive command")
+	}
+	if gotCmd["type"] != "dom_click" {
+		t.Fatalf("cmd.type = %v, want dom_click", gotCmd["type"])
+	}
+	if gotCmd["tabId"] != float64(42) {
+		t.Fatalf("cmd.tabId = %v, want 42", gotCmd["tabId"])
+	}
+	if gotCmd["agent"] != lease.AgentID {
+		t.Fatalf("cmd.agent = %v, want %q", gotCmd["agent"], lease.AgentID)
+	}
+	if _, hasForce := gotCmd["force"]; hasForce {
+		t.Fatalf("cmd.force must be stripped, got %v", gotCmd)
+	}
+	if _, hasRecovered := gotCmd["includeRecovered"]; hasRecovered {
+		t.Fatalf("cmd.includeRecovered must be stripped, got %v", gotCmd)
+	}
+	if gotCmd["selector"] != "#submit" {
+		t.Fatalf("cmd.selector = %v, want #submit", gotCmd["selector"])
 	}
 }

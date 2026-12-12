@@ -20,15 +20,15 @@ type bridgeCall struct {
 	Timeout float64        `json:"timeout"`
 }
 
-type mockBridge struct {
+type tools2MockBridge struct {
 	server *httptest.Server
 	mu     sync.Mutex
 	calls  []bridgeCall
 }
 
-func newMockBridge(t *testing.T, handler func(cmd map[string]any, timeout float64) map[string]any) *mockBridge {
+func newTools2MockBridge(t *testing.T, handler func(cmd map[string]any, timeout float64) map[string]any) *tools2MockBridge {
 	t.Helper()
-	mb := &mockBridge{}
+	mb := &tools2MockBridge{}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"pollers": 1, "last_poll_seconds_ago": 1})
@@ -63,7 +63,7 @@ func newMockBridge(t *testing.T, handler func(cmd map[string]any, timeout float6
 	return mb
 }
 
-func (mb *mockBridge) recordedCalls() []bridgeCall {
+func (mb *tools2MockBridge) recordedCalls() []bridgeCall {
 	mb.mu.Lock()
 	defer mb.mu.Unlock()
 	out := make([]bridgeCall, len(mb.calls))
@@ -71,7 +71,7 @@ func (mb *mockBridge) recordedCalls() []bridgeCall {
 	return out
 }
 
-func newTestServer(t *testing.T, mb *mockBridge) *Server {
+func newTools2TestServer(t *testing.T, mb *tools2MockBridge) *Server {
 	t.Helper()
 	s := New()
 	s.bridgeURL = mb.server.URL
@@ -117,7 +117,7 @@ func float64Ptr(v float64) *float64 { return &v }
 func strPtrVal(v string) *string   { return &v }
 
 func TestListNetworkPaginationBugs(t *testing.T) {
-	mb := newMockBridge(t, func(cmd map[string]any, _ float64) map[string]any {
+	mb := newTools2MockBridge(t, func(cmd map[string]any, _ float64) map[string]any {
 		if cmd["type"] == "network" {
 			return map[string]any{
 				"ok": true,
@@ -131,7 +131,7 @@ func TestListNetworkPaginationBugs(t *testing.T) {
 		}
 		return nil
 	})
-	s := newTestServer(t, mb)
+	s := newTools2TestServer(t, mb)
 
 	t.Run("negative pageSize defaults to 20 without panicking", func(t *testing.T) {
 		out, err := s.listNetwork(netListIn{PageSize: -5, PageIdx: 0})
@@ -185,7 +185,7 @@ func TestListNetworkPaginationBugs(t *testing.T) {
 }
 
 func TestListNetworkDefaultsForMissingFields(t *testing.T) {
-	mb := newMockBridge(t, func(cmd map[string]any, _ float64) map[string]any {
+	mb := newTools2MockBridge(t, func(cmd map[string]any, _ float64) map[string]any {
 		if cmd["type"] == "network" {
 			return map[string]any{
 				"ok": true,
@@ -198,7 +198,7 @@ func TestListNetworkDefaultsForMissingFields(t *testing.T) {
 		}
 		return nil
 	})
-	s := newTestServer(t, mb)
+	s := newTools2TestServer(t, mb)
 
 	out, err := s.listNetwork(netListIn{})
 	if err != nil {
@@ -212,7 +212,7 @@ func TestListNetworkDefaultsForMissingFields(t *testing.T) {
 func TestGetNetwork(t *testing.T) {
 	t.Run("auto-populates netIDs and returns latest or specific request", func(t *testing.T) {
 		bodyResp := map[string]any{"ok": true, "result": map[string]any{"body": `{"ok":true}`}}
-		mb := newMockBridge(t, func(cmd map[string]any, _ float64) map[string]any {
+		mb := newTools2MockBridge(t, func(cmd map[string]any, _ float64) map[string]any {
 			switch cmd["type"] {
 			case "network":
 				return map[string]any{
@@ -229,7 +229,7 @@ func TestGetNetwork(t *testing.T) {
 			}
 			return nil
 		})
-		s := newTestServer(t, mb)
+		s := newTools2TestServer(t, mb)
 
 		// Default reqid picks the latest request (2).
 		out, err := s.getNetwork(netGetIn{})
@@ -278,13 +278,13 @@ func TestGetNetwork(t *testing.T) {
 	})
 
 	t.Run("no captured requests returns error", func(t *testing.T) {
-		mb := newMockBridge(t, func(cmd map[string]any, _ float64) map[string]any {
+		mb := newTools2MockBridge(t, func(cmd map[string]any, _ float64) map[string]any {
 			if cmd["type"] == "network" {
 				return map[string]any{"ok": true, "result": map[string]any{"requests": []any{}}}
 			}
 			return nil
 		})
-		s := newTestServer(t, mb)
+		s := newTools2TestServer(t, mb)
 		if _, err := s.getNetwork(netGetIn{}); err == nil || !strings.Contains(err.Error(), "no requests captured") {
 			t.Fatalf("got err=%v, want no requests captured", err)
 		}
@@ -293,7 +293,7 @@ func TestGetNetwork(t *testing.T) {
 
 func TestListConsolePaginationBugs(t *testing.T) {
 	longText := strings.Repeat("a", 350)
-	mb := newMockBridge(t, func(cmd map[string]any, _ float64) map[string]any {
+	mb := newTools2MockBridge(t, func(cmd map[string]any, _ float64) map[string]any {
 		if cmd["type"] == "console" {
 			return map[string]any{
 				"ok": true,
@@ -307,7 +307,7 @@ func TestListConsolePaginationBugs(t *testing.T) {
 		}
 		return nil
 	})
-	s := newTestServer(t, mb)
+	s := newTools2TestServer(t, mb)
 
 	t.Run("negative pageSize defaults to 20 without panicking", func(t *testing.T) {
 		out, err := s.listConsole(consoleListIn{PageSize: -5, PageIdx: 0})
@@ -362,7 +362,7 @@ func TestListConsolePaginationBugs(t *testing.T) {
 }
 
 func TestGetConsole(t *testing.T) {
-	mb := newMockBridge(t, func(cmd map[string]any, _ float64) map[string]any {
+	mb := newTools2MockBridge(t, func(cmd map[string]any, _ float64) map[string]any {
 		if cmd["type"] == "console" {
 			return map[string]any{
 				"ok": true,
@@ -376,7 +376,7 @@ func TestGetConsole(t *testing.T) {
 		}
 		return nil
 	})
-	s := newTestServer(t, mb)
+	s := newTools2TestServer(t, mb)
 
 	// Default msgid=0 -> 1, auto-populating consoleIDs.
 	out, err := s.getConsole(consoleGetIn{})
@@ -403,10 +403,10 @@ func TestGetConsole(t *testing.T) {
 }
 
 func TestDomAction(t *testing.T) {
-	mb := newMockBridge(t, func(cmd map[string]any, _ float64) map[string]any {
+	mb := newTools2MockBridge(t, func(cmd map[string]any, _ float64) map[string]any {
 		return map[string]any{"ok": true, "result": map[string]any{"done": cmd["type"]}}
 	})
-	s := newTestServer(t, mb)
+	s := newTools2TestServer(t, mb)
 
 	t.Run("invalid action", func(t *testing.T) {
 		if _, err := s.domAction(domIn{Action: "bogus", TabID: 101}); err == nil {
@@ -471,8 +471,8 @@ func TestDomAction(t *testing.T) {
 
 func TestClaimReleaseAndDetach(t *testing.T) {
 	t.Run("claim existing tabId", func(t *testing.T) {
-		mb := newMockBridge(t, nil)
-		s := newTestServer(t, mb)
+		mb := newTools2MockBridge(t, nil)
+		s := newTools2TestServer(t, mb)
 
 		out, err := s.claim(claimIn{TabID: int64Ptr(101)})
 		if err != nil {
@@ -494,7 +494,7 @@ func TestClaimReleaseAndDetach(t *testing.T) {
 			"why":           "shared",
 			"sharedWith":    []any{404},
 		}
-		mb := newMockBridge(t, func(cmd map[string]any, _ float64) map[string]any {
+		mb := newTools2MockBridge(t, func(cmd map[string]any, _ float64) map[string]any {
 			switch cmd["type"] {
 			case "ensure_window":
 				return map[string]any{"ok": true, "result": map[string]any{"windowId": 55}}
@@ -505,7 +505,7 @@ func TestClaimReleaseAndDetach(t *testing.T) {
 			}
 			return nil
 		})
-		s := newTestServer(t, mb)
+		s := newTools2TestServer(t, mb)
 
 		claimed, err := s.claim(claimIn{URL: strPtrVal("https://example.org")})
 		if err != nil {
@@ -542,7 +542,7 @@ func TestClaimReleaseAndDetach(t *testing.T) {
 	})
 
 	t.Run("claim returns error when extension returns no tabId", func(t *testing.T) {
-		mb := newMockBridge(t, func(cmd map[string]any, _ float64) map[string]any {
+		mb := newTools2MockBridge(t, func(cmd map[string]any, _ float64) map[string]any {
 			switch cmd["type"] {
 			case "ensure_window":
 				return map[string]any{"ok": true, "result": map[string]any{"windowId": 55}}
@@ -551,7 +551,7 @@ func TestClaimReleaseAndDetach(t *testing.T) {
 			}
 			return nil
 		})
-		s := newTestServer(t, mb)
+		s := newTools2TestServer(t, mb)
 		if _, err := s.claim(claimIn{}); err == nil {
 			t.Fatalf("expected error when extension opens no tab")
 		}
@@ -559,13 +559,13 @@ func TestClaimReleaseAndDetach(t *testing.T) {
 
 	t.Run("callDetachLocked clears state and propagates error", func(t *testing.T) {
 		failDetach := false
-		mb := newMockBridge(t, func(cmd map[string]any, _ float64) map[string]any {
+		mb := newTools2MockBridge(t, func(cmd map[string]any, _ float64) map[string]any {
 			if cmd["type"] == "detach" && failDetach {
 				return map[string]any{"ok": false, "error": "detach failed"}
 			}
 			return nil
 		})
-		s := newTestServer(t, mb)
+		s := newTools2TestServer(t, mb)
 		s.attachedTab = int64Ptr(101)
 		s.current = int64Ptr(1)
 		s.uids["1_1"] = 42
@@ -587,8 +587,8 @@ func TestClaimReleaseAndDetach(t *testing.T) {
 
 func TestWaitFor(t *testing.T) {
 	t.Run("empty text returns error", func(t *testing.T) {
-		mb := newMockBridge(t, nil)
-		s := newTestServer(t, mb)
+		mb := newTools2MockBridge(t, nil)
+		s := newTools2TestServer(t, mb)
 		if _, err := s.waitFor(waitIn{}); err == nil {
 			t.Fatalf("expected error for empty text")
 		}
@@ -596,7 +596,7 @@ func TestWaitFor(t *testing.T) {
 
 	t.Run("finds text after polling", func(t *testing.T) {
 		evalCount := 0
-		mb := newMockBridge(t, func(cmd map[string]any, _ float64) map[string]any {
+		mb := newTools2MockBridge(t, func(cmd map[string]any, _ float64) map[string]any {
 			if cmd["type"] == "eval" {
 				evalCount++
 				if evalCount >= 2 {
@@ -606,7 +606,7 @@ func TestWaitFor(t *testing.T) {
 			}
 			return nil
 		})
-		s := newTestServer(t, mb)
+		s := newTools2TestServer(t, mb)
 
 		out, err := s.waitFor(waitIn{Text: []string{"Checkout"}, Timeout: 2000})
 		if err != nil {
@@ -618,13 +618,13 @@ func TestWaitFor(t *testing.T) {
 	})
 
 	t.Run("timeout returns formatted error", func(t *testing.T) {
-		mb := newMockBridge(t, func(cmd map[string]any, _ float64) map[string]any {
+		mb := newTools2MockBridge(t, func(cmd map[string]any, _ float64) map[string]any {
 			if cmd["type"] == "eval" {
 				return map[string]any{"ok": true, "result": map[string]any{"value": nil}}
 			}
 			return nil
 		})
-		s := newTestServer(t, mb)
+		s := newTools2TestServer(t, mb)
 
 		_, err := s.waitFor(waitIn{Text: []string{"Never"}, Timeout: 50.5})
 		if err == nil || !strings.Contains(err.Error(), "within 50.5 ms") {
@@ -635,8 +635,8 @@ func TestWaitFor(t *testing.T) {
 
 func TestEmulate(t *testing.T) {
 	t.Run("all valid emulation options", func(t *testing.T) {
-		mb := newMockBridge(t, nil)
-		s := newTestServer(t, mb)
+		mb := newTools2MockBridge(t, nil)
+		s := newTools2TestServer(t, mb)
 
 		out, err := s.emulate(emulateIn{
 			NetworkConditions:    strPtrVal("Slow 3G"),
@@ -661,8 +661,8 @@ func TestEmulate(t *testing.T) {
 	})
 
 	t.Run("empty emulate reports nothing", func(t *testing.T) {
-		mb := newMockBridge(t, nil)
-		s := newTestServer(t, mb)
+		mb := newTools2MockBridge(t, nil)
+		s := newTools2TestServer(t, mb)
 
 		out, err := s.emulate(emulateIn{})
 		if err != nil {
@@ -674,8 +674,8 @@ func TestEmulate(t *testing.T) {
 	})
 
 	t.Run("invalid networkConditions and viewport", func(t *testing.T) {
-		mb := newMockBridge(t, nil)
-		s := newTestServer(t, mb)
+		mb := newTools2MockBridge(t, nil)
+		s := newTools2TestServer(t, mb)
 
 		if _, err := s.emulate(emulateIn{NetworkConditions: strPtrVal("Dialup")}); err == nil {
 			t.Fatalf("expected error for unknown networkConditions")
@@ -693,8 +693,8 @@ func TestEmulateRejectsNonFiniteGeolocation(t *testing.T) {
 	cases := []string{"NaN,0", "0,NaN", "Inf,0", "-Inf,0", "0,+Inf", "0,-Inf"}
 	for _, geo := range cases {
 		t.Run(geo, func(t *testing.T) {
-			mb := newMockBridge(t, nil)
-			s := newTestServer(t, mb)
+			mb := newTools2MockBridge(t, nil)
+			s := newTools2TestServer(t, mb)
 			_, err := s.emulate(emulateIn{Geolocation: strPtrVal(geo)})
 			if err == nil {
 				t.Fatalf("emulate(%q) succeeded, want error", geo)
@@ -709,8 +709,8 @@ func TestEmulateRejectsNonFiniteGeolocation(t *testing.T) {
 }
 
 func TestBridgeMarshalErrorSendsNoRequest(t *testing.T) {
-	mb := newMockBridge(t, nil)
-	s := newTestServer(t, mb)
+	mb := newTools2MockBridge(t, nil)
+	s := newTools2TestServer(t, mb)
 
 	_, err := s.bridge(map[string]any{"type": "cdp", "bad": math.NaN()}, 5)
 	if err == nil {
@@ -724,7 +724,7 @@ func TestBridgeMarshalErrorSendsNoRequest(t *testing.T) {
 func TestCSSStyles(t *testing.T) {
 	var matchedRules []any
 	var pushedNodeIDs []any
-	mb := newMockBridge(t, func(cmd map[string]any, _ float64) map[string]any {
+	mb := newTools2MockBridge(t, func(cmd map[string]any, _ float64) map[string]any {
 		if cmd["type"] == "cdp" {
 			switch cmd["method"] {
 			case "DOM.pushNodesByBackendIdsToFrontend":
@@ -735,7 +735,7 @@ func TestCSSStyles(t *testing.T) {
 		}
 		return nil
 	})
-	s := newTestServer(t, mb)
+	s := newTools2TestServer(t, mb)
 	s.uids["1_1"] = 42
 
 	t.Run("unknown uid", func(t *testing.T) {
@@ -795,7 +795,7 @@ func TestCSSStyles(t *testing.T) {
 }
 
 func TestRegisteredTools2MCPHandlers(t *testing.T) {
-	mb := newMockBridge(t, func(cmd map[string]any, _ float64) map[string]any {
+	mb := newTools2MockBridge(t, func(cmd map[string]any, _ float64) map[string]any {
 		switch cmd["type"] {
 		case "status":
 			return map[string]any{"ok": true, "result": map[string]any{"attached": true}}
@@ -810,7 +810,7 @@ func TestRegisteredTools2MCPHandlers(t *testing.T) {
 		}
 		return nil
 	})
-	s := newTestServer(t, mb)
+	s := newTools2TestServer(t, mb)
 	s.uids["1_1"] = 77
 	cs := newTestClientSession(t, s)
 	ctx := context.Background()
