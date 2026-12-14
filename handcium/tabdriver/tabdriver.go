@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -18,6 +19,7 @@ import (
 	"time"
 
 	"github.com/jayptl-me/handcium/internal/bridgecommand"
+	"github.com/jayptl-me/handcium/internal/lease"
 )
 
 // CallWait and TabWait mirror CALL_WAIT_S and TAB_WAIT_S.
@@ -129,11 +131,24 @@ var sendFunc = func(body []byte, timeout time.Duration) (map[string]any, error) 
 	if err != nil {
 		return nil, err
 	}
-	if len(bytes.TrimSpace(data)) == 0 {
-		data = []byte("{}")
+	trimmed := bytes.TrimSpace(data)
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		if len(trimmed) > 0 {
+			var out map[string]any
+			if json.Unmarshal(trimmed, &out) == nil && out != nil {
+				if errMsg, ok := out["error"].(string); ok && strings.TrimSpace(errMsg) != "" {
+					out["ok"] = false
+					return out, nil
+				}
+			}
+		}
+		return nil, &BridgeUnavailable{Msg: fmt.Sprintf("browser bridge returned HTTP %d", resp.StatusCode)}
+	}
+	if len(trimmed) == 0 {
+		trimmed = []byte("{}")
 	}
 	var out map[string]any
-	if err := json.Unmarshal(data, &out); err != nil {
+	if err := json.Unmarshal(trimmed, &out); err != nil {
 		return nil, err
 	}
 	if out == nil {
@@ -148,10 +163,12 @@ func NeverStarted(response map[string]any) bool {
 	return bridgecommand.NeverStarted(response)
 }
 
-// Post wraps every command as {"cmd": {...}, "timeout": N} and re-sends once
-// when the first answer proves the command never started.
+// Post wraps every command as {"cmd": {...}, "timeout": N}, stamps the
+// process agent identity without mutating cmd, and re-sends once when the
+// first answer proves the command never started.
 func Post(cmd map[string]any, timeout time.Duration) (map[string]any, error) {
-	body, err := json.Marshal(map[string]any{"cmd": cmd, "timeout": timeout.Seconds()})
+	stamped := lease.Stamp(cmd, lease.AgentID)
+	body, err := json.Marshal(map[string]any{"cmd": stamped, "timeout": timeout.Seconds()})
 	if err != nil {
 		return nil, err
 	}
@@ -259,7 +276,7 @@ func Count(value any) (int, bool) {
 		// encoding/json without UseNumber lands here; an integral value is
 		// the bridge's int seen through Go's decoder. Wire reads use
 		// UseNumber, so fractional floats stay unreadable via json.Number.
-		if v == float64(int64(v)) {
+		if !math.IsNaN(v) && !math.IsInf(v, 0) && v == float64(int64(v)) {
 			return int(v), true
 		}
 		return 0, false
@@ -413,10 +430,15 @@ func (t *Tab) Release() {
 	_, _ = Post(cmd, CallWait)
 }
 
-// Close closes this tab, and only this one. Best effort; the Post error
-// is returned so callers that close a probe tab can report a failed close.
+// Close closes this tab, and only this one. Best effort; bridge and Post
+// errors are returned so callers that close a probe tab can report a failed
+// close.
 func (t *Tab) Close() error {
-	_, err := Post(map[string]any{"type": "close_tab", "tabId": t.ID}, CallWait)
+	response, err := Post(map[string]any{"type": "close_tab", "tabId": t.ID}, CallWait)
+	if err != nil {
+		return err
+	}
+	_, err = resultOf(response, "close_tab", &t.ID)
 	return err
 }
 
@@ -437,11 +459,6 @@ func Claim(url string, active bool) (*Tab, error) {
 		return nil, fmt.Errorf("claim failed")
 	}
 	tabID, ok := Count(m["tabId"])
-	if !ok {
-		if f, isFloat := m["tabId"].(float64); isFloat {
-			tabID, ok = int(f), true
-		}
-	}
 	if !ok {
 		return nil, fmt.Errorf("claim failed: no tabId in %v", m["tabId"])
 	}
