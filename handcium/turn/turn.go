@@ -701,8 +701,6 @@ func freshRecord(msg, base Record) bool {
 	return strings.TrimSpace(msg.Text) != strings.TrimSpace(base.Text)
 }
 
-func round1(f float64) float64 { return float64(int64(f*10+0.5)) / 10 }
-
 // sampleInterval is the tuned sample cadence, floored so a zero override
 // can never panic a ticker (Python sleep(0) merely raced).
 func sampleInterval(c *Conversation) time.Duration {
@@ -728,7 +726,7 @@ func stopRequested(ctx context.Context, shouldStop func() bool) bool {
 // `unknown` is a real outcome; a timeout is never dressed as success.
 func (c *Conversation) Wait(ctx context.Context, opts WaitOptions) (Result, error) {
 	started := time.Now()
-	elapsed := func() float64 { return round1(time.Since(started).Seconds()) }
+	elapsed := func() float64 { return sysutil.Round1(time.Since(started).Seconds()) }
 	lastText := ""
 	var stillSince, asleepSince *time.Time
 	sawRunning, changed, reloaded := false, false, false
@@ -1048,7 +1046,7 @@ func (c *Conversation) Recovered(ctx context.Context) (*RecoveredTurn, error) {
 		return nil, nil
 	}
 	ReceiptClear(c.Site.ID, c.Session)
-	minutes := round1((float64(time.Now().UnixMicro())/1e6 - data.At) / 60)
+	minutes := sysutil.Round1((float64(time.Now().UnixMicro())/1e6 - data.At) / 60)
 	return &RecoveredTurn{Text: text, Sent: data.Sent, Minutes: minutes}, nil
 }
 

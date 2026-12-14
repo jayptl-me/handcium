@@ -550,8 +550,6 @@ func asString(v any) string {
 	}
 }
 
-func round1(f float64) float64 { return math.Round(f*10) / 10 }
-
 func marshalJSON(v any) []byte {
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
@@ -616,10 +614,10 @@ func (s *Server) doGet(w http.ResponseWriter, r *http.Request) {
 		now := time.Now()
 		var age, rage, oldestAge, leasedAge any
 		if s.lastPollSet {
-			age = round1(now.Sub(s.lastPollAt).Seconds())
+			age = sysutil.Round1(now.Sub(s.lastPollAt).Seconds())
 		}
 		if s.refusedSet {
-			rage = round1(now.Sub(s.refusedAt).Seconds())
+			rage = sysutil.Round1(now.Sub(s.refusedAt).Seconds())
 		}
 		var oldest *time.Time
 		for _, e := range s.inflight {
@@ -629,7 +627,7 @@ func (s *Server) doGet(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if oldest != nil {
-			oldestAge = round1(now.Sub(*oldest).Seconds())
+			oldestAge = sysutil.Round1(now.Sub(*oldest).Seconds())
 		}
 		if len(s.leases) > 0 {
 			min := math.Inf(1)
@@ -638,7 +636,7 @@ func (s *Server) doGet(w http.ResponseWriter, r *http.Request) {
 					min = t
 				}
 			}
-			leasedAge = round1(float64(now.UnixNano())/1e9 - min)
+			leasedAge = sysutil.Round1(float64(now.UnixNano())/1e9 - min)
 		}
 		lastPollUnix := 0.0
 		if s.lastPollSet {
