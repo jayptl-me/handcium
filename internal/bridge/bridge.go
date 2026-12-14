@@ -28,7 +28,6 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -114,34 +113,16 @@ type Server struct {
 // checkout's .bridge-token, found by walking up from the cwd (then the
 // executable's directory), else .bridge-token in the cwd.
 func DefaultTokenPath() string {
-	if p := os.Getenv("DIA_BRIDGE_TOKEN_PATH"); p != "" {
-		return p
-	}
-	if cwd, err := os.Getwd(); err == nil {
-		if found, ok := bridgecommand.WalkUpFile(cwd, ".bridge-token"); ok {
-			return found
-		}
-	}
-	if exe, err := os.Executable(); err == nil {
-		if found, ok := bridgecommand.WalkUpFile(filepath.Dir(exe), ".bridge-token"); ok {
-			return found
-		}
-	}
-	abs, err := filepath.Abs(".bridge-token")
-	if err != nil {
-		return ".bridge-token"
-	}
-	return abs
+	return bridgecommand.TokenPath(bridgecommand.TokenPathOptions{
+		EnvVars: []string{"DIA_BRIDGE_TOKEN_PATH"},
+		WalkUp:  true,
+	})
 }
 
 // LoadToken reads and trims the token at path, failing closed when empty.
 func LoadToken(path string) (string, error) {
-	data, err := os.ReadFile(path)
-	tok := ""
-	if err == nil {
-		tok = strings.TrimSpace(string(data))
-	}
-	if tok == "" {
+	tok, err := bridgecommand.ReadTokenFile(path)
+	if err != nil || tok == "" {
 		return "", fmt.Errorf("bridge token missing or empty: %s "+
 			"(create both copies with: python3 tools/rotate-token.py --apply)", path)
 	}

@@ -50,20 +50,20 @@ func (e *CannotRun) Error() string { return e.Line }
 
 // TokenPath is $DIA_BRIDGE_TOKEN_PATH, else .bridge-token at the root.
 func TokenPath(c Config) string {
-	if p := os.Getenv("DIA_BRIDGE_TOKEN_PATH"); p != "" {
-		return p
-	}
-	return filepath.Join(c.withDefaults().Root, ".bridge-token")
+	return bridgecommand.TokenPath(bridgecommand.TokenPathOptions{
+		EnvVars:  []string{"DIA_BRIDGE_TOKEN_PATH"},
+		Fallback: filepath.Join(c.withDefaults().Root, bridgecommand.DefaultTokenFile),
+	})
 }
 
 // LoadToken is the bridge's local secret, or "" when there is none. The
 // value is never printed.
 func LoadToken(c Config) string {
-	data, err := os.ReadFile(TokenPath(c))
+	tok, err := bridgecommand.ReadTokenFile(TokenPath(c))
 	if err != nil {
 		return ""
 	}
-	return strings.TrimSpace(string(data))
+	return tok
 }
 
 func missingTokenLine(c Config) string {

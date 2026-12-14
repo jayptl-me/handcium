@@ -78,11 +78,7 @@ func (c Config) withDefaults() Config {
 		c.Binary = pickBinary(c)
 	}
 	if c.BridgeURL == "" {
-		if v := os.Getenv("DIA_BRIDGE_URL"); v != "" {
-			c.BridgeURL = v
-		} else {
-			c.BridgeURL = "http://127.0.0.1:9777"
-		}
+		c.BridgeURL = bridgecommand.BridgeURL("DIA_BRIDGE_URL")
 	}
 	if c.Out == nil {
 		c.Out = os.Stdout
