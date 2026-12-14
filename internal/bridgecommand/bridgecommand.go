@@ -227,6 +227,85 @@ func ProbeHealth(ctx context.Context, client *http.Client, healthURL string) Hea
 	return HealthProbe{Status: HealthOK, Data: m, StatusCode: resp.StatusCode}
 }
 
+// DefaultBridgeURL is the loopback URL the local bridge listens on by default.
+const DefaultBridgeURL = "http://127.0.0.1:9777"
+
+// BridgeURL returns the first non-empty value among envVars, or DefaultBridgeURL.
+func BridgeURL(envVars ...string) string {
+	for _, env := range envVars {
+		if v := os.Getenv(env); v != "" {
+			return v
+		}
+	}
+	return DefaultBridgeURL
+}
+
+// DefaultTokenFile is the filename used to store the local bridge token.
+const DefaultTokenFile = ".bridge-token"
+
+// TokenPathOptions controls how TokenPath locates the bridge token file.
+type TokenPathOptions struct {
+	// EnvVars are checked in order; the first non-empty value wins.
+	EnvVars []string
+	// WalkUp enables walking upward from the working directory and then the
+	// executable's directory via WalkUpFile to locate DefaultTokenFile.
+	WalkUp bool
+	// Fallback is returned when no env var is set and WalkUp does not find a
+	// file. When empty, TokenPath falls back to filepath.Abs(DefaultTokenFile)
+	// (or DefaultTokenFile if Abs fails).
+	Fallback string
+}
+
+// TokenPath locates the bridge token file according to opts.
+func TokenPath(opts TokenPathOptions) string {
+	for _, env := range opts.EnvVars {
+		if v := os.Getenv(env); v != "" {
+			return v
+		}
+	}
+	if opts.WalkUp {
+		if cwd, err := os.Getwd(); err == nil {
+			if found, ok := WalkUpFile(cwd, DefaultTokenFile); ok {
+				return found
+			}
+		}
+		if exe, err := os.Executable(); err == nil {
+			if found, ok := WalkUpFile(filepath.Dir(exe), DefaultTokenFile); ok {
+				return found
+			}
+		}
+	}
+	if opts.Fallback != "" {
+		return opts.Fallback
+	}
+	if abs, err := filepath.Abs(DefaultTokenFile); err == nil {
+		return abs
+	}
+	return DefaultTokenFile
+}
+
+// ReadTokenFile reads and trims the bridge token stored at path using
+// os.OpenRoot on the parent directory and root.ReadFile on the base filename.
+func ReadTokenFile(path string) (string, error) {
+	if path == "" {
+		return "", os.ErrNotExist
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	root, err := os.OpenRoot(filepath.Dir(abs))
+	if err != nil {
+		return "", err
+	}
+	defer root.Close()
+	data, err := root.ReadFile(filepath.Base(abs))
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(string(data)), nil
+}
+
 // TokenHeader is the header every bridge command carries.
 const TokenHeader = "x-bridge-token"
 
