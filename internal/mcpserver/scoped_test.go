@@ -577,7 +577,7 @@ func TestScopedClientsGetDistinctLeasedWindowsAndThirdIsRefused(t *testing.T) {
 				t.Errorf("release for %s named the wrong window: %v want %d", owner, op, win)
 			}
 			scopedSuccess(w, map[string]any{
-				"closed": []int64{tabs[owner]}, "detached": []int64{tabs[owner]},
+				"closed": []int{tabs[owner]}, "detached": []int{tabs[owner]},
 				"failedToClose": []int{}, "failedToDetach": []int{}, "unattributed": []int{},
 				"windowRemoved": true,
 			})

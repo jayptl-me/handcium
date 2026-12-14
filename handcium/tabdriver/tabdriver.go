@@ -573,7 +573,7 @@ func EnsureWindow(owner string) (int, error) {
 			return 0, fmt.Errorf("%s; %s", reason, fix)
 		}
 		if reason != "" {
-			return 0, errors.New(reason)
+			return 0, fmt.Errorf("%s", reason)
 		}
 	}
 	win, ok := Count(m["windowId"])
