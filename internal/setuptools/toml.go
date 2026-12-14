@@ -120,8 +120,10 @@ func (p *tomlParser) expectLineEnd() error {
 	return p.errAt("unexpected trailing characters")
 }
 
-func (p *tomlParser) parseHeader(root map[string]any) (map[string]any, error) {
-	p.pos++ // [
+func (p *tomlParser) scanHeader() ([]string, bool, error) {
+	if err := p.expect('['); err != nil {
+		return nil, false, err
+	}
 	array := false
 	if !p.eof() && p.s[p.pos] == '[' {
 		array = true
@@ -134,7 +136,7 @@ func (p *tomlParser) parseHeader(root map[string]any) (map[string]any, error) {
 	for !p.eof() {
 		c := p.s[p.pos]
 		if c == '\n' {
-			return nil, p.errAt("unterminated table header")
+			return nil, false, p.errAt("unterminated table header")
 		}
 		if inBasic {
 			if escaped {
@@ -170,25 +172,33 @@ func (p *tomlParser) parseHeader(root map[string]any) (map[string]any, error) {
 		p.pos++
 	}
 	if p.eof() {
-		return nil, p.errAt("unterminated table header")
+		return nil, false, p.errAt("unterminated table header")
 	}
 	inner := p.s[start:p.pos]
 	p.pos++ // ]
 	if array {
 		if err := p.expect(']'); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 	}
 	sub := &tomlParser{s: inner}
 	segs, err := sub.parseDottedKey()
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if !sub.eof() {
 		sub.skipInlineWS()
 		if !sub.eof() {
-			return nil, p.errAt("bad table header")
+			return nil, false, p.errAt("bad table header")
 		}
+	}
+	return segs, array, nil
+}
+
+func (p *tomlParser) parseHeader(root map[string]any) (map[string]any, error) {
+	segs, array, err := p.scanHeader()
+	if err != nil {
+		return nil, err
 	}
 	if array {
 		return navigateTOMLArray(root, segs)

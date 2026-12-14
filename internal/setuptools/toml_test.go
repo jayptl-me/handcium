@@ -217,3 +217,41 @@ func TestSpliceTOML(t *testing.T) {
 		t.Fatalf("servers = %#v", servers)
 	}
 }
+
+func TestParseTOMLQuotedCRLFHeaders(t *testing.T) {
+	text := "[mcp_servers.\"a]b\"] # comment\r\ncommand = \"/bin/other\"\r\n" +
+		"[mcp_servers.\"dia\"]\r\ncommand = \"/old/python\"\r\n" +
+		"[mcp_servers.'c]d']\r\ncommand = \"/bin/third\"\r\n"
+
+	doc, err := parseTOML(text)
+	if err != nil {
+		t.Fatalf("parseTOML failed on CRLF quoted headers: %v", err)
+	}
+	servers, ok := doc["mcp_servers"].(map[string]any)
+	if !ok {
+		t.Fatalf("mcp_servers = %#v", doc["mcp_servers"])
+	}
+	for _, k := range []string{"a]b", "dia", "c]d"} {
+		if _, ok := servers[k].(map[string]any); !ok {
+			t.Fatalf("missing key %q in %#v", k, servers)
+		}
+	}
+
+	segs, isArray, headerEnd, ok := parseTOMLHeaderAt(text, 0)
+	if !ok || isArray || !reflect.DeepEqual(segs, []string{"mcp_servers", "a]b"}) {
+		t.Fatalf("parseTOMLHeaderAt = (%#v, %v, %d, %v)", segs, isArray, headerEnd, ok)
+	}
+	wantEnd := strings.Index(text, "\r\n") + 2
+	if headerEnd != wantEnd {
+		t.Fatalf("headerEnd = %d, want %d (past CRLF)", headerEnd, wantEnd)
+	}
+
+	start, end, ok := tomlSpan(text)
+	if !ok {
+		t.Fatal("tomlSpan must match quoted [mcp_servers.\"dia\"] with CRLF")
+	}
+	got := text[start:end]
+	if !strings.Contains(got, `command = "/old/python"`) || strings.Contains(got, "c]d") || strings.Contains(got, "a]b") {
+		t.Fatalf("unexpected CRLF span: %q", got)
+	}
+}

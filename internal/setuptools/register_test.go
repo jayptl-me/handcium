@@ -548,3 +548,75 @@ func TestListAndRegisterMainFlags(t *testing.T) {
 		t.Fatalf("unknown flag rc=%d, want 2", rc)
 	}
 }
+
+func TestHasDiaStrictCommandAndNoSlices(t *testing.T) {
+	// Type-only dia entry must be rejected by hasDiaAt and hasDiaAnyDepth.
+	typeOnly := map[string]any{
+		"mcpServers": map[string]any{
+			"dia": map[string]any{"type": "stdio"},
+		},
+	}
+	if hasDiaAt(typeOnly, []string{"mcpServers"}) {
+		t.Fatal("hasDiaAt must require command, not type")
+	}
+	if hasDiaAnyDepth(typeOnly) {
+		t.Fatal("hasDiaAnyDepth must require command, not type")
+	}
+
+	// Slice-nested dia entry must be ignored by hasDiaAnyDepth.
+	sliceNested := map[string]any{
+		"items": []any{
+			map[string]any{
+				"dia": map[string]any{"command": "/bin/dia"},
+			},
+			map[string]any{
+				"name":    "dia",
+				"command": "/bin/dia",
+			},
+		},
+	}
+	if hasDiaAnyDepth(sliceNested) {
+		t.Fatal("hasDiaAnyDepth must not recurse into slices")
+	}
+
+	// Map-nested dia entry with command must be accepted.
+	withCommand := map[string]any{
+		"mcpServers": map[string]any{
+			"dia": map[string]any{"command": "/bin/dia", "type": "stdio"},
+		},
+	}
+	if !hasDiaAt(withCommand, []string{"mcpServers"}) {
+		t.Fatal("hasDiaAt must accept dia entry with command")
+	}
+	if !hasDiaAnyDepth(withCommand) {
+		t.Fatal("hasDiaAnyDepth must accept dia entry with command")
+	}
+
+	// Already with explicit parent rejects type-only entry.
+	dir := t.TempDir()
+	p := filepath.Join(dir, "claude.json")
+	writeFile(t, p, `{"mcpServers":{"dia":{"type":"stdio"}}}`)
+	if Already(p, []string{"mcpServers"}) {
+		t.Fatal("Already must return false for type-only dia entry")
+	}
+}
+
+func TestStrictSpliceJSONPartialParentAndWrap(t *testing.T) {
+	// Partial parent chain is refused strictly by SpliceJSON.
+	if _, err := SpliceJSON(`{"mcp":{"other":1}}`, []string{"mcp", "servers"}, "dia", testBlock); err == nil {
+		t.Fatal("SpliceJSON must refuse when outer parent exists without inner key")
+	}
+
+	// Absent parent chain wraps all keys in order.
+	out, err := SpliceJSON(`{"theme":"dark"}`, []string{"a", "b", "c"}, "dia", testBlock)
+	if err != nil {
+		t.Fatalf("SpliceJSON failed: %v", err)
+	}
+	if err := Validate("json", out); err != nil {
+		t.Fatalf("SpliceJSON output invalid: %v\n%s", err, out)
+	}
+	obj, err := parseJSONAny(out)
+	if err != nil || !hasDiaAt(obj, []string{"a", "b", "c"}) {
+		t.Fatalf("wrapped chain missing dia at a.b.c: err=%v out=%s", err, out)
+	}
+}

@@ -364,6 +364,14 @@ func Validate(format, text string) error {
 	return nil
 }
 
+func wrapParentChain(parent []string, key string, block map[string]any) map[string]any {
+	node := map[string]any{key: block}
+	for i := len(parent) - 1; i >= 0; i-- {
+		node = map[string]any{parent[i]: node}
+	}
+	return node
+}
+
 // SpliceJSON inserts one entry after the opening brace of the parent
 // object, textually, so comments and formatting survive. It refuses when
 // the first parent key exists without the rest of the chain.
@@ -387,11 +395,7 @@ func SpliceJSON(text string, parent []string, key string, block map[string]any) 
 			return "", fmt.Errorf("refusing: the file has a %q entry but no %q inside it. "+
 				"Add this and run again:  %s", parent[0], parent[len(parent)-1], chain)
 		}
-		var node any = map[string]any{key: block}
-		for i := len(parent) - 1; i >= 0; i-- {
-			node = map[string]any{parent[i]: node}
-		}
-		rendered := marshalNoEscape(node)
+		rendered := marshalNoEscape(wrapParentChain(parent, key, block))
 		return text[:idx+1] + "\n  " + rendered[1:len(rendered)-1] + "," + text[idx+1:], nil
 	}
 	end := anchor[1]
@@ -575,12 +579,28 @@ func WriteWithBackup(c Config, path, newText string) (string, error) {
 	return bak, nil
 }
 
-func planRegister(c Config, h Harness) (path, old, newText string, err error) {
+type configWritePlanOptions struct {
+	includeAbsPathsInMissing bool
+	checkUnmergeable         bool
+	spliceJSON               func(text string, parent []string, key string, block map[string]any) (string, error)
+}
+
+func planConfigWrite(c Config, h Harness, opts configWritePlanOptions) (path, old, newText string, err error) {
+	c = c.withDefaults()
 	path, ok := Find(c, h)
 	if !ok {
-		looked := strings.Join(h.absPaths(c.withDefaults()), " or ")
-		return "", "", "", fmt.Errorf("no config file at %s. Run %s once so it writes its own config, "+
-			"then retry this command.", looked, h.Key)
+		if opts.includeAbsPathsInMissing {
+			looked := strings.Join(h.absPaths(c), " or ")
+			return "", "", "", fmt.Errorf("no config file at %s. Run %s once so it writes its own config, "+
+				"then retry this command.", looked, h.Key)
+		}
+		return "", "", "", fmt.Errorf("no config file for %s. Run %s once so it writes its own config, "+
+			"then retry this command.", h.Key, h.Key)
+	}
+	if opts.checkUnmergeable {
+		if why := unmergeableWhy(path, h.Format, h.Parent); why != "" {
+			return path, "", "", fmt.Errorf("refusing: %s; nothing was written.", why)
+		}
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -588,12 +608,16 @@ func planRegister(c Config, h Harness) (path, old, newText string, err error) {
 	}
 	old = string(data)
 	if h.Format == "json" || h.Format == "jsonc" {
-		newText, err = SpliceJSON(old, h.Parent, "dia", h.build(c.withDefaults()))
+		splicer := opts.spliceJSON
+		if splicer == nil {
+			splicer = SpliceJSON
+		}
+		newText, err = splicer(old, h.Parent, "dia", h.build(c))
 		if err != nil {
 			return path, old, "", err
 		}
 	} else {
-		newText = SpliceTOML(old, "dia", h.build(c.withDefaults()), h.Format == "toml-array", c.withDefaults().Now())
+		newText = SpliceTOML(old, "dia", h.build(c), h.Format == "toml-array", c.Now())
 	}
 	if h.Format == "json" && len(h.Parent) > 0 {
 		newText, _ = StripRootKey(newText, "dia")
@@ -607,43 +631,86 @@ func planRegister(c Config, h Harness) (path, old, newText string, err error) {
 	return path, old, newText, nil
 }
 
-func hasDiaAnyDepth(obj any) bool {
-	m, ok := obj.(map[string]any)
-	if !ok {
-		return false
+func planRegister(c Config, h Harness) (path, old, newText string, err error) {
+	return planConfigWrite(c, h, configWritePlanOptions{
+		includeAbsPathsInMissing: true,
+		spliceJSON:               SpliceJSON,
+	})
+}
+
+type diaSearchOptions struct {
+	allowType   bool
+	walkSlices  bool
+	matchByName bool
+}
+
+func isDiaEntry(m map[string]any, allowType bool) bool {
+	if _, has := m["command"]; has {
+		return true
 	}
-	if dia, ok := m["dia"].(map[string]any); ok {
-		if _, has := dia["command"]; has {
-			return true
-		}
-	}
-	for _, v := range m {
-		if hasDiaAnyDepth(v) {
+	if allowType {
+		if _, has := m["type"]; has {
 			return true
 		}
 	}
 	return false
 }
 
-func hasDiaAt(obj any, parent []string) bool {
+func findDiaIn(obj any, opts diaSearchOptions) map[string]any {
+	switch o := obj.(type) {
+	case map[string]any:
+		if opts.matchByName && o["name"] == "dia" {
+			switch o["command"].(type) {
+			case string, []any:
+				return o
+			}
+		}
+		if dia, ok := o["dia"].(map[string]any); ok && isDiaEntry(dia, opts.allowType) {
+			return dia
+		}
+		for _, v := range o {
+			if found := findDiaIn(v, opts); found != nil {
+				return found
+			}
+		}
+	case []any:
+		if opts.walkSlices {
+			for _, v := range o {
+				if found := findDiaIn(v, opts); found != nil {
+					return found
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func lookupDiaAt(obj any, parent []string, allowType bool) map[string]any {
 	node := obj
-	for _, k := range parent {
+	for _, key := range parent {
 		m, ok := node.(map[string]any)
 		if !ok {
-			return false
+			return nil
 		}
-		node = m[k]
+		node = m[key]
 	}
 	m, ok := node.(map[string]any)
 	if !ok {
-		return false
+		return nil
 	}
 	dia, ok := m["dia"].(map[string]any)
-	if !ok {
-		return false
+	if !ok || !isDiaEntry(dia, allowType) {
+		return nil
 	}
-	_, has := dia["command"]
-	return has
+	return dia
+}
+
+func hasDiaAnyDepth(obj any) bool {
+	return findDiaIn(obj, diaSearchOptions{}) != nil
+}
+
+func hasDiaAt(obj any, parent []string) bool {
+	return lookupDiaAt(obj, parent, false) != nil
 }
 
 var tomlServersRe = regexp.MustCompile(`(?m)^\[\[?mcp_servers`)
