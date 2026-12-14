@@ -224,7 +224,7 @@ func marshalNoEscape(v any) string {
 	if err := enc.Encode(v); err != nil {
 		return "null"
 	}
-	return strings.TrimRight(string(buf.Bytes()), "\n")
+	return strings.TrimRight(buf.String(), "\n")
 }
 
 var secretKeyRe = regexp.MustCompile(`(?i)(token|key|secret|password|auth|cookie|bearer)`)
@@ -348,15 +348,15 @@ func Validate(format, text string) error {
 	switch format {
 	case "json":
 		if _, err := parseJSONAny(text); err != nil {
-			return fmt.Errorf("refusing: the file would not parse after the edit (%v); nothing was written.", err)
+			return fmt.Errorf("refusing: the file would not parse after the edit (%v); nothing was written", err)
 		}
 	case "jsonc":
 		if _, err := parseJSONAny(stripJSONC(text)); err != nil {
-			return fmt.Errorf("refusing: the file would not parse after the edit (%v); nothing was written.", err)
+			return fmt.Errorf("refusing: the file would not parse after the edit (%v); nothing was written", err)
 		}
 	case "toml", "toml-array":
 		if _, err := parseTOML(text); err != nil {
-			return fmt.Errorf("refusing: the file would not parse after the edit (%v); nothing was written.", err)
+			return fmt.Errorf("refusing: the file would not parse after the edit (%v); nothing was written", err)
 		}
 	default:
 		return fmt.Errorf("refusing: cannot verify a %s file", format)
@@ -371,7 +371,7 @@ func SpliceJSON(text string, parent []string, key string, block map[string]any) 
 	body := marshalNoEscape(block)
 	idx := strings.Index(text, "{")
 	if idx < 0 {
-		return "", errors.New("refusing: the config has no object to insert into; nothing was written.")
+		return "", errors.New("refusing: the config has no object to insert into; nothing was written")
 	}
 	if len(parent) == 0 {
 		return text[:idx+1] + fmt.Sprintf("\n  %q: %s,", key, body) + text[idx+1:], nil
@@ -410,12 +410,12 @@ func jsonStringEnd(text string, i int) (int, error) {
 		}
 		i++
 	}
-	return 0, errors.New("refusing: an unterminated string in the config; nothing was written.")
+	return 0, errors.New("refusing: an unterminated string in the config; nothing was written")
 }
 
 func jsonValueEnd(text string, start int) (int, error) {
 	if start >= len(text) {
-		return 0, errors.New("refusing: an unbalanced object in the config; nothing was written.")
+		return 0, errors.New("refusing: an unbalanced object in the config; nothing was written")
 	}
 	if text[start] == '{' || text[start] == '[' {
 		depth := 0
@@ -439,7 +439,7 @@ func jsonValueEnd(text string, start int) (int, error) {
 			}
 			i++
 		}
-		return 0, errors.New("refusing: an unbalanced object in the config; nothing was written.")
+		return 0, errors.New("refusing: an unbalanced object in the config; nothing was written")
 	}
 	if text[start] == '"' {
 		return jsonStringEnd(text, start)
@@ -580,7 +580,7 @@ func planRegister(c Config, h Harness) (path, old, newText string, err error) {
 	if !ok {
 		looked := strings.Join(h.absPaths(c.withDefaults()), " or ")
 		return "", "", "", fmt.Errorf("no config file at %s. Run %s once so it writes its own config, "+
-			"then retry this command.", looked, h.Key)
+			"then retry this command", looked, h.Key)
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {

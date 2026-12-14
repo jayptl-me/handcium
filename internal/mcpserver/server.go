@@ -12,7 +12,6 @@ package mcpserver
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -198,7 +197,7 @@ func (s *Server) bridge(cmd map[string]any, timeout float64) (map[string]any, er
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("bridge unreachable (%s). Check that Dia is running with "+
-			"the Handcium extension loaded: chrome://extensions, Developer mode, Load unpacked.", err)
+			"the Handcium extension loaded: chrome://extensions, Developer mode, Load unpacked", err)
 	}
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(resp.Body)
@@ -320,11 +319,11 @@ func (s *Server) call(cmd map[string]any, timeout float64) (any, error) {
 				state = "It started, so it may still finish: check the page before repeating it."
 			}
 			if stale := bridgecommand.PollDiagnosis(s.health()); stale != "" {
-				return nil, fmt.Errorf("Dia's extension did not answer. %s", stale)
+				return nil, fmt.Errorf("the Dia extension did not answer. %s", stale)
 			}
-			return nil, fmt.Errorf("Dia's extension did not answer in time. %s Its worker may be parked: "+
+			return nil, fmt.Errorf("the Dia extension did not answer in time. %s Its worker may be parked: "+
 				"call status to wake it (the 1-minute alarm also does), then call again. If it "+
-				"never answers, reload the extension in chrome://extensions.", state)
+				"never answers, reload the extension in chrome://extensions", state)
 		}
 		return nil, errors.New(msg)
 	}
@@ -419,7 +418,7 @@ func (s *Server) usePage(pageID *int64) (int64, error) {
 	if pageID != nil {
 		if _, has := pages[*pageID]; !has {
 			return 0, fmt.Errorf("unknown pageId %d: that page is closed or was never opened. "+
-				"Call list_pages for the current ids.", *pageID)
+				"Call list_pages for the current ids", *pageID)
 		}
 	}
 	var pid int64
@@ -503,7 +502,7 @@ func (s *Server) pagesText() (string, error) {
 func (s *Server) uidNode(uid string) (int64, error) {
 	backend, has := s.uids[uid]
 	if !has {
-		return 0, fmt.Errorf("unknown uid %q. Call take_snapshot first and use a uid from it.", uid)
+		return 0, fmt.Errorf("unknown uid %q. Call take_snapshot first and use a uid from it", uid)
 	}
 	return backend, nil
 }
@@ -707,7 +706,7 @@ func (s *Server) snapshotText(pageID int64) (string, error) {
 }
 
 func unsupported(what, why, alternative string) error {
-	return fmt.Errorf("%s is not available when driving Dia. %s Use %s instead.", what, why, alternative)
+	return fmt.Errorf("%s is not available when driving Dia. %s Use %s instead", what, why, alternative)
 }
 
 // num clamps a caller number like run-limits.js; non-numbers take the default.
@@ -808,6 +807,3 @@ func maxF(xs []float64) float64 {
 	}
 	return m
 }
-
-var _ = base64.StdEncoding
-var _ = context.Background

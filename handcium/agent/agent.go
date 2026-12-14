@@ -223,6 +223,9 @@ func (s *Server) Serve(ctx context.Context, in io.Reader) error {
 	s.logf("started, protocol %d", ProtocolVersion)
 	reader := bufio.NewReader(in)
 	for {
+		if ctx.Err() != nil {
+			break
+		}
 		line, err := reader.ReadString('\n')
 		if line != "" {
 			s.HandleLine(line)
@@ -232,11 +235,6 @@ func (s *Server) Serve(ctx context.Context, in io.Reader) error {
 				s.logf("stdin read: %v", err)
 			}
 			break
-		}
-		select {
-		case <-ctx.Done():
-			break
-		default:
 		}
 	}
 	s.logf("stdin closed, exiting")
