@@ -12,8 +12,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -33,46 +31,27 @@ var TokenPath string
 // (DIA_TOKEN_FILE, then HANDCIUM_TOKEN_FILE, then DIA_BRIDGE_TOKEN_PATH),
 // then walk up from cwd, then walk up from the executable's directory.
 func defaultTokenPath() string {
-	for _, env := range []string{"DIA_TOKEN_FILE", "HANDCIUM_TOKEN_FILE", "DIA_BRIDGE_TOKEN_PATH"} {
-		if v := os.Getenv(env); v != "" {
-			return v
-		}
-	}
-	if cwd, err := os.Getwd(); err == nil {
-		if found, ok := walkUpToken(cwd); ok {
-			return found
-		}
-	}
-	if exe, err := os.Executable(); err == nil {
-		if found, ok := walkUpToken(filepath.Dir(exe)); ok {
-			return found
-		}
-	}
-	if abs, err := filepath.Abs(".bridge-token"); err == nil {
-		return abs
-	}
-	return ".bridge-token"
+	return bridgecommand.TokenPath(bridgecommand.TokenPathOptions{
+		EnvVars: []string{"DIA_TOKEN_FILE", "HANDCIUM_TOKEN_FILE", "DIA_BRIDGE_TOKEN_PATH"},
+		WalkUp:  true,
+	})
 }
 
 func walkUpToken(start string) (string, bool) {
-	return bridgecommand.WalkUpFile(start, ".bridge-token")
+	return bridgecommand.WalkUpFile(start, bridgecommand.DefaultTokenFile)
 }
 
 func init() {
-	if v := os.Getenv("DIA_BRIDGE_TOKEN"); v != "" {
-		TokenPath = v
-	} else {
-		TokenPath = defaultTokenPath()
-	}
+	TokenPath = bridgecommand.TokenPath(bridgecommand.TokenPathOptions{
+		EnvVars: []string{"DIA_BRIDGE_TOKEN", "DIA_TOKEN_FILE", "HANDCIUM_TOKEN_FILE", "DIA_BRIDGE_TOKEN_PATH"},
+		WalkUp:  true,
+	})
 }
 
 // BridgeURL is DIA_BRIDGE, refused unless loopback http: this process sends
 // the bridge token to it, so a non-loopback URL would leak the credential.
 func BridgeURL() (string, error) {
-	raw := os.Getenv("DIA_BRIDGE")
-	if raw == "" {
-		raw = "http://127.0.0.1:9777"
-	}
+	raw := bridgecommand.BridgeURL("DIA_BRIDGE")
 	if !bridgecommand.IsLoopbackHTTP(raw) {
 		return "", fmt.Errorf("DIA_BRIDGE must be a loopback http URL (127.0.0.1, ::1 or localhost): this process sends the bridge token to it, so %q is refused. Leave DIA_BRIDGE unset when the bridge is on this machine", raw)
 	}
@@ -91,11 +70,7 @@ func (e *TabClosed) Error() string { return e.Msg }
 
 // Token reads the bridge token file.
 func Token() (string, error) {
-	b, err := os.ReadFile(TokenPath)
-	if err != nil {
-		return "", err
-	}
-	return strings.TrimSpace(string(b)), nil
+	return bridgecommand.ReadTokenFile(TokenPath)
 }
 
 // No proxies, ever: a request to 127.0.0.1 carrying the token must not go to
@@ -119,7 +94,7 @@ var sendFunc = func(body []byte, timeout time.Duration) (map[string]any, error) 
 		return nil, err
 	}
 	req.Header.Set("content-type", "application/json")
-	req.Header.Set("x-bridge-token", token)
+	bridgecommand.SetTokenHeader(req, token)
 	resp, err := httpClient.Do(req)
 	if err != nil {
 		return nil, &BridgeUnavailable{Msg: fmt.Sprintf("browser bridge connection failed: %v", err)}

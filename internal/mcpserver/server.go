@@ -21,7 +21,6 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -69,10 +68,7 @@ type Server struct {
 }
 
 func New() *Server {
-	bridgeURL := os.Getenv("DIA_BRIDGE_URL")
-	if bridgeURL == "" {
-		bridgeURL = "http://127.0.0.1:9777"
-	}
+	bridgeURL := bridgecommand.BridgeURL("DIA_BRIDGE_URL")
 	callTimeout := 60.0
 	if v := os.Getenv("DIA_CALL_TIMEOUT"); v != "" {
 		if f, err := strconv.ParseFloat(v, 64); err == nil {
@@ -139,29 +135,18 @@ func (s *Server) ensureBridge() {
 // bridgeToken reads the token per call so a rotation takes effect without a
 // restart; the value is never logged.
 func bridgeToken() string {
-	candidates := []string{}
 	if v := os.Getenv("DIA_BRIDGE_TOKEN"); v != "" {
 		return v
 	}
-	if v := os.Getenv("DIA_BRIDGE_TOKEN_FILE"); v != "" {
-		candidates = append(candidates, v)
+	path := bridgecommand.TokenPath(bridgecommand.TokenPathOptions{
+		EnvVars: []string{"DIA_BRIDGE_TOKEN_FILE"},
+		WalkUp:  true,
+	})
+	tok, err := bridgecommand.ReadTokenFile(path)
+	if err != nil {
+		return ""
 	}
-	candidates = append(candidates, ".bridge-token")
-	if exe, err := os.Executable(); err == nil {
-		dir := filepath.Dir(exe)
-		candidates = append(candidates,
-			filepath.Join(dir, ".bridge-token"),
-			filepath.Join(dir, "..", ".bridge-token"),
-			filepath.Join(dir, "..", "..", ".bridge-token"),
-		)
-	}
-	for _, p := range candidates {
-		b, err := os.ReadFile(p)
-		if err == nil {
-			return strings.TrimSpace(string(b))
-		}
-	}
-	return ""
+	return tok
 }
 
 func (s *Server) bridge(cmd map[string]any, timeout float64) (map[string]any, error) {
@@ -193,7 +178,7 @@ func (s *Server) bridge(cmd map[string]any, timeout float64) (map[string]any, er
 		return nil, err
 	}
 	req.Header.Set("content-type", "application/json")
-	req.Header.Set("x-bridge-token", bridgeToken())
+	bridgecommand.SetTokenHeader(req, bridgeToken())
 	client := bridgecommand.ClientWithTimeout(time.Duration(window+10) * time.Second)
 	resp, err := client.Do(req)
 	if err != nil {
