@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/jayptl-me/handcium/internal/sysutil"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -61,16 +62,16 @@ func TestTakeScreenshotElementClipOrigin(t *testing.T) {
 	if clip == nil {
 		t.Fatalf("Page.captureScreenshot missing clip: %v", shots[0])
 	}
-	if x, _ := numVal(clip["x"]); x != 100 {
+	if x, _ := sysutil.AsFloat(clip["x"]); x != 100 {
 		t.Errorf("clip.x = %v, want 100 (quad minX, not center 140)", clip["x"])
 	}
-	if y, _ := numVal(clip["y"]); y != 200 {
+	if y, _ := sysutil.AsFloat(clip["y"]); y != 200 {
 		t.Errorf("clip.y = %v, want 200 (quad minY, not center 220)", clip["y"])
 	}
-	if w, _ := numVal(clip["width"]); w != 80 {
+	if w, _ := sysutil.AsFloat(clip["width"]); w != 80 {
 		t.Errorf("clip.width = %v, want 80", clip["width"])
 	}
-	if h, _ := numVal(clip["height"]); h != 40 {
+	if h, _ := sysutil.AsFloat(clip["height"]); h != 40 {
 		t.Errorf("clip.height = %v, want 40", clip["height"])
 	}
 
@@ -81,10 +82,10 @@ func TestTakeScreenshotElementClipOrigin(t *testing.T) {
 	if len(mouseCalls) != 1 {
 		t.Fatalf("hover mouse calls = %d, want 1", len(mouseCalls))
 	}
-	if x, _ := numVal(mouseCalls[0]["x"]); x != 140 {
+	if x, _ := sysutil.AsFloat(mouseCalls[0]["x"]); x != 140 {
 		t.Errorf("hover x = %v, want 140 (center)", mouseCalls[0]["x"])
 	}
-	if y, _ := numVal(mouseCalls[0]["y"]); y != 220 {
+	if y, _ := sysutil.AsFloat(mouseCalls[0]["y"]); y != 220 {
 		t.Errorf("hover y = %v, want 220 (center)", mouseCalls[0]["y"])
 	}
 
@@ -95,17 +96,17 @@ func TestTakeScreenshotElementClipOrigin(t *testing.T) {
 	if len(dragCalls) != 8 {
 		t.Fatalf("drag mouse calls = %d, want 8 (move, press, 5 steps, release)", len(dragCalls))
 	}
-	if x, _ := numVal(dragCalls[0]["x"]); x != 140 {
+	if x, _ := sysutil.AsFloat(dragCalls[0]["x"]); x != 140 {
 		t.Errorf("drag start x = %v, want 140 (center)", dragCalls[0]["x"])
 	}
-	if y, _ := numVal(dragCalls[0]["y"]); y != 220 {
+	if y, _ := sysutil.AsFloat(dragCalls[0]["y"]); y != 220 {
 		t.Errorf("drag start y = %v, want 220 (center)", dragCalls[0]["y"])
 	}
 	last := dragCalls[len(dragCalls)-1]
-	if x, _ := numVal(last["x"]); x != 330 {
+	if x, _ := sysutil.AsFloat(last["x"]); x != 330 {
 		t.Errorf("drag end x = %v, want 330 (center)", last["x"])
 	}
-	if y, _ := numVal(last["y"]); y != 410 {
+	if y, _ := sysutil.AsFloat(last["y"]); y != 410 {
 		t.Errorf("drag end y = %v, want 410 (center)", last["y"])
 	}
 }

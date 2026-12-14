@@ -8,6 +8,8 @@ import (
 	"os"
 	"regexp"
 	"strings"
+
+	"github.com/jayptl-me/handcium/internal/sysutil"
 )
 
 const setupTotal = 4
@@ -893,11 +895,11 @@ func bridgeState(c Config, dry bool) {
 		return
 	}
 	when := "no poll since start"
-	if ago, ok := numField(health, "last_poll_seconds_ago"); ok {
+	if ago, ok := sysutil.AsFloat(health["last_poll_seconds_ago"]); ok {
 		when = fmt.Sprintf("last poll %.0fs ago", ago)
 	}
 	state := "polling"
-	if pollers, _ := numField(health, "pollers"); pollers == 0 {
+	if pollers, _ := sysutil.AsFloat(health["pollers"]); pollers == 0 {
 		state = fmt.Sprintf("parked (%s)", when)
 	}
 	say(c, 4, fmt.Sprintf("bridge        up, extension %s", state))

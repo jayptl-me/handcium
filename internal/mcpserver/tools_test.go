@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/jayptl-me/handcium/internal/sysutil"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -136,7 +137,7 @@ func TestNavigatePageTool(t *testing.T) {
 		t.Fatalf("reload = %q", out)
 	}
 	reloads := mb.cdpCalls("Page.reload")
-	if len(reloads) != 1 || !truthy(reloads[0]["ignoreCache"]) {
+	if len(reloads) != 1 || !sysutil.StrictBool(reloads[0]["ignoreCache"]) {
 		t.Fatalf("Page.reload calls = %v, want ignoreCache=true", reloads)
 	}
 
@@ -500,10 +501,10 @@ func TestTakeScreenshotTool(t *testing.T) {
 	}
 	shots = mb.cdpCalls("Page.captureScreenshot")
 	clip, _ = shots[0]["clip"].(map[string]any)
-	if x, _ := numVal(clip["x"]); x != 5 {
+	if x, _ := sysutil.AsFloat(clip["x"]); x != 5 {
 		t.Fatalf("uid clip.x = %v, want 5", clip["x"])
 	}
-	if y, _ := numVal(clip["y"]); y != 15 {
+	if y, _ := sysutil.AsFloat(clip["y"]); y != 15 {
 		t.Fatalf("uid clip.y = %v, want 15", clip["y"])
 	}
 

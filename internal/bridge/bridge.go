@@ -35,6 +35,7 @@ import (
 	"time"
 
 	"github.com/jayptl-me/handcium/internal/bridgecommand"
+	"github.com/jayptl-me/handcium/internal/sysutil"
 )
 
 const (
@@ -549,21 +550,6 @@ func asString(v any) string {
 	}
 }
 
-func asFloat(v any) (float64, bool) {
-	switch t := v.(type) {
-	case float64:
-		return t, true
-	case json.Number:
-		f, err := t.Float64()
-		return f, err == nil
-	case int64:
-		return float64(t), true
-	case int:
-		return float64(t), true
-	}
-	return 0, false
-}
-
 func round1(f float64) float64 { return math.Round(f*10) / 10 }
 
 func marshalJSON(v any) []byte {
@@ -808,7 +794,7 @@ func (s *Server) doPost(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "ack needs an id"})
 			return
 		}
-		lease, hasLease := asFloat(payload["lease"])
+		lease, hasLease := sysutil.AsFloat(payload["lease"])
 		s.mu.Lock()
 		entry, ok := s.unacked[cid]
 		if !ok || !hasLease || float64(entry.lease) != lease {
@@ -875,7 +861,7 @@ func (s *Server) doPost(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		timeout := s.cfg.CallWait
-		if f, ok := asFloat(payload["timeout"]); ok && f != 0 {
+		if f, ok := sysutil.AsFloat(payload["timeout"]); ok && f != 0 {
 			timeout = time.Duration(f * float64(time.Second))
 		}
 		cid := s.Enqueue(cmd)

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jayptl-me/handcium/internal/sysutil"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -522,7 +523,7 @@ func (s *Server) release(includeRecovered bool) (map[string]any, error) {
 		}
 		// Another agent is still in it: the claim stays, and so does our memory
 		// of it. Any other answer means we gave it up.
-		if truthy(res["windowRemoved"]) || len(shared) == 0 {
+		if sysutil.StrictBool(res["windowRemoved"]) || len(shared) == 0 {
 			s.window = nil
 		}
 	}

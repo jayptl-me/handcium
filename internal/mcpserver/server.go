@@ -234,7 +234,7 @@ func (s *Server) pollerAge() *float64 {
 	if h == nil {
 		return nil
 	}
-	if f, ok := numVal(h["last_poll_seconds_ago"]); ok {
+	if f, ok := sysutil.AsFloat(h["last_poll_seconds_ago"]); ok {
 		return &f
 	}
 	return nil
@@ -309,14 +309,14 @@ func (s *Server) call(cmd map[string]any, timeout float64) (any, error) {
 			return nil, err
 		}
 	}
-	if !truthy(res["ok"]) {
+	if !sysutil.StrictBool(res["ok"]) {
 		msg := strAny(res["error"])
 		if msg == "" {
 			msg = "unknown bridge error"
 		}
 		if strings.Contains(msg, "timeout waiting for extension") {
 			state := "It never started."
-			if truthy(res["started"]) {
+			if sysutil.StrictBool(res["started"]) {
 				state = "It started, so it may still finish: check the page before repeating it."
 			}
 			if stale := bridgecommand.PollDiagnosis(s.health()); stale != "" {
@@ -581,7 +581,7 @@ func (s *Server) elemBox(backendNodeID int64) (box, error) {
 	}
 	quad := make([]float64, 8)
 	for i := 0; i < 8; i++ {
-		quad[i], _ = numVal(quadAny[i])
+		quad[i], _ = sysutil.AsFloat(quadAny[i])
 	}
 	xs := []float64{quad[0], quad[2], quad[4], quad[6]}
 	ys := []float64{quad[1], quad[3], quad[5], quad[7]}
@@ -679,7 +679,7 @@ func (s *Server) snapshotText(pageID int64) (string, error) {
 	index := 0
 	for _, elAny := range elements {
 		el, _ := elAny.(map[string]any)
-		backend, has := numVal(el["backendNodeId"])
+		backend, has := sysutil.AsFloat(el["backendNodeId"])
 		if !has {
 			// The extension's snapshot rows carry ref ("e<backendNodeId>")
 			// and no backendNodeId field; the ref IS the backend id.
@@ -712,7 +712,7 @@ func unsupported(what, why, alternative string) error {
 
 // num clamps a caller number like run-limits.js; non-numbers take the default.
 func num(v any, def, lo, hi float64) float64 {
-	f, ok := numVal(v)
+	f, ok := sysutil.AsFloat(v)
 	if !ok || math.IsNaN(f) {
 		return def
 	}
@@ -760,33 +760,12 @@ func strAny(v any) string {
 	}
 }
 
-func numVal(v any) (float64, bool) {
-	switch t := v.(type) {
-	case float64:
-		return t, true
-	case int:
-		return float64(t), true
-	case int64:
-		return float64(t), true
-	case json.Number:
-		f, err := t.Float64()
-		return f, err == nil
-	default:
-		return 0, false
-	}
-}
-
 func intVal(v any) int64 {
-	f, ok := numVal(v)
+	f, ok := sysutil.AsFloat(v)
 	if !ok {
 		return 0
 	}
 	return int64(f)
-}
-
-func truthy(v any) bool {
-	b, _ := v.(bool)
-	return b
 }
 
 func minF(xs []float64) float64 {

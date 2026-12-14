@@ -12,6 +12,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/jayptl-me/handcium/internal/sysutil"
 )
 
 const testToken = "test-token"
@@ -142,7 +144,7 @@ func (f *fixture) livePoller(ack bool, delay time.Duration) {
 		f.seenMu.Unlock()
 		if ack {
 			_, r := f.ack(id, cmd["lease"])
-			if !truthy(r["ok"]) {
+			if !sysutil.StrictBool(r["ok"]) {
 				return // the bridge took it back: never run it
 			}
 		}
@@ -159,7 +161,7 @@ func TestClosedPollerNeverTakesTheCommand(t *testing.T) {
 	f.livePoller(false, 300*time.Millisecond)
 	_, res := f.post(t, "/request", map[string]any{
 		"cmd": map[string]any{"type": "status"}, "timeout": 4.0})
-	if !truthy(res["ok"]) || res["result"] != "status" {
+	if !sysutil.StrictBool(res["ok"]) || res["result"] != "status" {
 		t.Fatalf("res = %v", res)
 	}
 }
@@ -172,7 +174,7 @@ func TestUnconfirmedCommandIsRequeuedToALivePoller(t *testing.T) {
 	f.livePoller(true, 300*time.Millisecond)
 	_, res := f.post(t, "/request", map[string]any{
 		"cmd": map[string]any{"type": "list_tabs"}, "timeout": 5.0})
-	if !truthy(res["ok"]) || res["result"] != "list_tabs" {
+	if !sysutil.StrictBool(res["ok"]) || res["result"] != "list_tabs" {
 		t.Fatalf("res = %v", res)
 	}
 }
@@ -185,7 +187,7 @@ func TestNonConfirmingPollerIsNeverReplayed(t *testing.T) {
 	f.livePoller(false, 300*time.Millisecond)
 	_, res := f.post(t, "/request", map[string]any{
 		"cmd": map[string]any{"type": "click"}, "timeout": 2.0})
-	if truthy(res["ok"]) {
+	if sysutil.StrictBool(res["ok"]) {
 		t.Fatalf("res = %v, want failure", res)
 	}
 	f.seenMu.Lock()
@@ -199,7 +201,7 @@ func TestTimedOutCommandThatNeverStartedIsWithdrawn(t *testing.T) {
 	f := newFixture(t, 500*time.Millisecond, 3*time.Second)
 	_, res := f.post(t, "/request", map[string]any{
 		"cmd": map[string]any{"type": "click"}, "timeout": 0.6})
-	if truthy(res["ok"]) || res["started"] != false || res["withdrawn"] != true {
+	if sysutil.StrictBool(res["ok"]) || res["started"] != false || res["withdrawn"] != true {
 		t.Fatalf("res = %v", res)
 	}
 	if n := len(f.srv.QueueSnapshot()); n != 0 {
@@ -224,10 +226,10 @@ func TestLateAckAfterRequeueIsRejected(t *testing.T) {
 	if cmdA["lease"] == cmdB["lease"] {
 		t.Fatalf("leases must differ, both %v", cmdA["lease"])
 	}
-	if _, late := f.ack(asString(cmdA["id"]), cmdA["lease"]); truthy(late["ok"]) {
+	if _, late := f.ack(asString(cmdA["id"]), cmdA["lease"]); sysutil.StrictBool(late["ok"]) {
 		t.Fatal("late ack for an old lease must be refused")
 	}
-	if _, okResp := f.ack(asString(cmdB["id"]), cmdB["lease"]); !truthy(okResp["ok"]) {
+	if _, okResp := f.ack(asString(cmdB["id"]), cmdB["lease"]); !sysutil.StrictBool(okResp["ok"]) {
 		t.Fatalf("live lease ack refused: %v", okResp)
 	}
 	f.postErr2("/result", map[string]any{"id": cmdB["id"], "ok": true})
@@ -252,7 +254,7 @@ func TestTimeoutWhileUnackedRejectsTheLateAck(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("request never timed out")
 	}
-	if _, late := f.ack(asString(cmd["id"]), cmd["lease"]); truthy(late["ok"]) {
+	if _, late := f.ack(asString(cmd["id"]), cmd["lease"]); sysutil.StrictBool(late["ok"]) {
 		t.Fatal("withdrawn means it must never run")
 	}
 }
@@ -274,7 +276,7 @@ func TestCallerChosenIDIgnored(t *testing.T) {
 func TestAckWithoutIDIsRefused(t *testing.T) {
 	f := newFixture(t, 500*time.Millisecond, 3*time.Second)
 	code, m := f.post(t, "/ack", map[string]any{})
-	if code != 400 || truthy(m["ok"]) {
+	if code != 400 || sysutil.StrictBool(m["ok"]) {
 		t.Fatalf("code=%d res=%v", code, m)
 	}
 }
@@ -285,7 +287,7 @@ func TestStalePollerIsClosedOnTimeout(t *testing.T) {
 	defer stale.Close()
 	_, out := f.post(t, "/request", map[string]any{
 		"cmd": map[string]any{"type": "status"}, "timeout": 1.0})
-	if truthy(out["ok"]) || out["error"] != "timeout waiting for extension" {
+	if sysutil.StrictBool(out["ok"]) || out["error"] != "timeout waiting for extension" {
 		t.Fatalf("out = %v", out)
 	}
 	f.post(t, "/request", map[string]any{

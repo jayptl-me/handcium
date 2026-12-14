@@ -139,7 +139,7 @@ func (c Config) call(cmd map[string]any, timeout time.Duration) (map[string]any,
 }
 
 func okRow(c Config, name string, res map[string]any, detail string) bool {
-	good := truthyVal(res["ok"])
+	good := sysutil.StrictBool(res["ok"])
 	mark := "PASS"
 	if !good {
 		mark = "FAIL"
@@ -178,11 +178,6 @@ func pythonStr(v any) string {
 	}
 }
 
-func truthyVal(v any) bool {
-	b, ok := v.(bool)
-	return ok && b
-}
-
 func resultMap(res map[string]any) map[string]any {
 	if m, ok := res["result"].(map[string]any); ok {
 		return m
@@ -191,7 +186,7 @@ func resultMap(res map[string]any) map[string]any {
 }
 
 func resultValue(res map[string]any) any {
-	if !truthyVal(res["ok"]) {
+	if !sysutil.StrictBool(res["ok"]) {
 		return nil
 	}
 	return resultMap(res)["value"]
@@ -323,7 +318,7 @@ func runChecks(c Config, results *[]bool) (stop *CannotRun) {
 	}
 
 	res := call(map[string]any{"type": "attach"}, 20*time.Second)
-	attached := truthyVal(res["ok"])
+	attached := sysutil.StrictBool(res["ok"])
 	homeTab := resultMap(res)["tabId"]
 	if !attached && noExtension(res) {
 		panic(&CannotRun{Line: extensionLine(res), Reason: "without Dia"})
@@ -393,7 +388,7 @@ func runChecks(c Config, results *[]bool) (stop *CannotRun) {
 		".then(r=>r.status).catch(e=>'ERR '+e)"
 	res = defaultCall(map[string]any{"type": "eval", "expression": fetchExpr, "awaitPromise": true})
 	fetchValue := resultValue(res)
-	if status := HTTPStatus(fetchValue); !truthyVal(res["ok"]) {
+	if status := HTTPStatus(fetchValue); !sysutil.StrictBool(res["ok"]) {
 		appendOK("fetch completes on focused tab", res, "")
 	} else if status == nil {
 		// A delivered command is not a completed fetch: the page's own
@@ -427,7 +422,7 @@ func runChecks(c Config, results *[]bool) (stop *CannotRun) {
 	case len(withStatus) > 0:
 		target = withStatus[len(withStatus)-1]
 	}
-	if !truthyVal(res["ok"]) {
+	if !sysutil.StrictBool(res["ok"]) {
 		appendOK("network capture", res, "")
 	} else if len(withStatus) == 0 {
 		// Counting requests is not capturing one: no status, no response.
@@ -462,7 +457,7 @@ func runChecks(c Config, results *[]bool) (stop *CannotRun) {
 			res = defaultCall(map[string]any{"type": "body",
 				"requestId": ownProbe[len(ownProbe)-1]["requestId"], "max": 200})
 			body := ""
-			if truthyVal(res["ok"]) {
+			if sysutil.StrictBool(res["ok"]) {
 				if s, ok := resultMap(res)["body"].(string); ok {
 					body = s
 				}
@@ -498,7 +493,7 @@ func runChecks(c Config, results *[]bool) (stop *CannotRun) {
 
 	res = call(map[string]any{"type": "shot", "format": "png"}, 60*time.Second)
 	data := ""
-	if truthyVal(res["ok"]) {
+	if sysutil.StrictBool(res["ok"]) {
 		if s, ok := resultMap(res)["base64"].(string); ok {
 			data = s
 		}

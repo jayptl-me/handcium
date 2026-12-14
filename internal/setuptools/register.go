@@ -731,21 +731,6 @@ func fetchHealth(c Config) (map[string]any, error) {
 	return res.Data, nil
 }
 
-func numField(m map[string]any, key string) (float64, bool) {
-	switch v := m[key].(type) {
-	case float64:
-		return v, true
-	case int:
-		return float64(v), true
-	case int64:
-		return float64(v), true
-	case json.Number:
-		f, err := v.Float64()
-		return f, err == nil
-	}
-	return 0, false
-}
-
 func errKind(err error) string {
 	var opErr *net.OpError
 	if errors.As(err, &opErr) {
@@ -847,18 +832,18 @@ func Doctor(c Config) int {
 		fmt.Fprintf(c.Out, "        start it: %s bridge serve\n", c.Binary)
 	} else {
 		polls := "?"
-		if v, ok := numField(health, "polls"); ok {
+		if v, ok := sysutil.AsFloat(health["polls"]); ok {
 			polls = fmt.Sprintf("%v", v)
 			if v == float64(int64(v)) {
 				polls = fmt.Sprintf("%d", int64(v))
 			}
 		}
 		fmt.Fprintf(c.Out, "  OK  listening, %s polls so far\n", polls)
-		ago, agoOK := numField(health, "last_poll_seconds_ago")
+		ago, agoOK := sysutil.AsFloat(health["last_poll_seconds_ago"])
 		if stale := bridgecommand.PollDiagnosis(health); stale != "" {
 			fmt.Fprintf(c.Out, "  FAIL  %s\n", stale)
 			faults = append(faults, stale)
-		} else if pollers, _ := numField(health, "pollers"); pollers == 0 || (agoOK && ago > 30) {
+		} else if pollers, _ := sysutil.AsFloat(health["pollers"]); pollers == 0 || (agoOK && ago > 30) {
 			when := "no poll since it started"
 			if agoOK {
 				when = fmt.Sprintf("last poll %.0fs ago", ago)

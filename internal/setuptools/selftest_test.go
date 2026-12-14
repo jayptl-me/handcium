@@ -13,6 +13,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/jayptl-me/handcium/internal/sysutil"
 )
 
 const selftestToken = "walk-token-3dec"
@@ -64,7 +66,7 @@ func TestSelftestSendsTheToken(t *testing.T) {
 	cfg, root := selftestCfg(t, fake.srv.URL)
 	writeFile(t, filepath.Join(root, ".bridge-token"), selftestToken+"\n")
 	res, stop := HTTPCall(cfg, map[string]any{"type": "status"}, 10*time.Second)
-	if stop != nil || !truthyVal(res["ok"]) {
+	if stop != nil || !sysutil.StrictBool(res["ok"]) {
 		t.Fatalf("res=%v stop=%v", res, stop)
 	}
 	fake.mu.Lock()

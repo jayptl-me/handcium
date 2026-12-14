@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jayptl-me/handcium/internal/sysutil"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -687,7 +688,7 @@ func (s *Server) screenshot(in screenshotIn) (*mcp.CallToolResult, any, error) {
 		}
 		res, _ := resAny.(map[string]any)
 		size, _ := res["value"].(map[string]any)
-		if size != nil && truthy(size["w"]) || size != nil && intVal(size["w"]) != 0 {
+		if size != nil && sysutil.StrictBool(size["w"]) || size != nil && intVal(size["w"]) != 0 {
 			params["clip"] = map[string]any{"x": 0, "y": 0, "width": size["w"], "height": size["h"], "scale": 1}
 		}
 	}

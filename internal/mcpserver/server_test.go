@@ -7,6 +7,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"github.com/jayptl-me/handcium/internal/sysutil"
 )
 
 func TestEnsureBridge(t *testing.T) {
@@ -326,7 +328,7 @@ func TestCDPAndEnsureDOM(t *testing.T) {
 		}
 	})
 	res, err = s.cdp("Custom.flat", map[string]any{"a": 1}, 5)
-	if err != nil || !truthy(res["direct"]) {
+	if err != nil || !sysutil.StrictBool(res["direct"]) {
 		t.Fatalf("cdp flat = (%v, %v), want direct=true", res, err)
 	}
 

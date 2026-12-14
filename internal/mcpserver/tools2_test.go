@@ -12,6 +12,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/jayptl-me/handcium/internal/sysutil"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -535,7 +536,7 @@ func TestClaimReleaseAndDetach(t *testing.T) {
 		if err != nil {
 			t.Fatalf("unexpected second release error: %v", err)
 		}
-		if !truthy(rel["windowRemoved"]) || s.window != nil {
+		if !sysutil.StrictBool(rel["windowRemoved"]) || s.window != nil {
 			t.Fatalf("expected window removed and s.window nil, got rel=%+v window=%v", rel, s.window)
 		}
 	})
