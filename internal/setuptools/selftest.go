@@ -525,7 +525,7 @@ func runChecks(c Config, results *[]bool) (stop *CannotRun) {
 			if path == "" {
 				path = "/tmp/dia-live-selftest.png"
 			}
-			if err := os.WriteFile(path, raw, 0o644); err != nil {
+			if err := os.WriteFile(path, raw, 0o600); err != nil {
 				appendOK("screenshot",
 					map[string]any{"ok": false, "error": fmt.Sprintf("could not write screenshot %s: %v", path, err)},
 					"")
