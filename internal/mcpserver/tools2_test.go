@@ -1,134 +1,29 @@
 package mcpserver
 
 import (
-	"context"
-	"encoding/json"
 	"math"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
-
-	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
-
-type bridgeCall struct {
-	Cmd     map[string]any `json:"cmd"`
-	Timeout float64        `json:"timeout"`
-}
-
-type mockBridge struct {
-	server *httptest.Server
-	mu     sync.Mutex
-	calls  []bridgeCall
-}
-
-func newMockBridge(t *testing.T, handler func(cmd map[string]any, timeout float64) map[string]any) *mockBridge {
-	t.Helper()
-	mb := &mockBridge{}
-	mux := http.NewServeMux()
-	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{"pollers": 1, "last_poll_seconds_ago": 1})
-	})
-	mux.HandleFunc("/request", func(w http.ResponseWriter, r *http.Request) {
-		var payload bridgeCall
-		_ = json.NewDecoder(r.Body).Decode(&payload)
-		mb.mu.Lock()
-		mb.calls = append(mb.calls, payload)
-		mb.mu.Unlock()
-
-		if handler != nil {
-			if resp := handler(payload.Cmd, payload.Timeout); resp != nil {
-				_ = json.NewEncoder(w).Encode(resp)
-				return
-			}
-		}
-		switch payload.Cmd["type"] {
-		case "list_tabs":
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"ok": true,
-				"result": []any{
-					map[string]any{"tabId": 101, "windowId": 10, "title": "Example", "url": "https://example.com"},
-				},
-			})
-		default:
-			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": map[string]any{}})
-		}
-	})
-	mb.server = httptest.NewServer(mux)
-	t.Cleanup(mb.server.Close)
-	return mb
-}
-
-func (mb *mockBridge) recordedCalls() []bridgeCall {
-	mb.mu.Lock()
-	defer mb.mu.Unlock()
-	out := make([]bridgeCall, len(mb.calls))
-	copy(out, mb.calls)
-	return out
-}
-
-func newTestServer(t *testing.T, mb *mockBridge) *Server {
-	t.Helper()
-	s := New()
-	s.bridgeURL = mb.server.URL
-	s.spawnBridge = func() {}
-	return s
-}
-
-func newTestClientSession(t *testing.T, s *Server) *mcp.ClientSession {
-	t.Helper()
-	srv := mcp.NewServer(&mcp.Implementation{Name: serverName, Version: serverVersion},
-		&mcp.ServerOptions{Instructions: instructions})
-	s.register(srv)
-
-	ctx := context.Background()
-	t1, t2 := mcp.NewInMemoryTransports()
-	if _, err := srv.Connect(ctx, t1, nil); err != nil {
-		t.Fatal(err)
-	}
-	client := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "0"}, nil)
-	cs, err := client.Connect(ctx, t2, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = cs.Close() })
-	return cs
-}
-
-func toolText(t *testing.T, res *mcp.CallToolResult) string {
-	t.Helper()
-	if len(res.Content) == 0 {
-		t.Fatalf("empty tool result content")
-	}
-	tc, ok := res.Content[0].(*mcp.TextContent)
-	if !ok {
-		t.Fatalf("tool result content is %T, want *mcp.TextContent", res.Content[0])
-	}
-	return tc.Text
-}
 
 func int64Ptr(v int64) *int64      { return &v }
 func float64Ptr(v float64) *float64 { return &v }
 func strPtrVal(v string) *string   { return &v }
 
 func TestListNetworkPaginationBugs(t *testing.T) {
-	mb := newMockBridge(t, func(cmd map[string]any, _ float64) map[string]any {
-		if cmd["type"] == "network" {
-			return map[string]any{
-				"ok": true,
-				"result": map[string]any{
-					"requests": []any{
-						map[string]any{"requestId": "r1", "method": "GET", "url": "https://example.com/1", "status": 200, "type": "document", "bytes": 100},
-						map[string]any{"requestId": "r2", "method": "POST", "url": "https://example.com/2", "status": 201, "type": "fetch", "bytes": 200},
-					},
+	mb := newMockBridge(t)
+	mb.onCmd("network", func(_ map[string]any) map[string]any {
+		return map[string]any{
+			"ok": true,
+			"result": map[string]any{
+				"requests": []any{
+					map[string]any{"requestId": "r1", "method": "GET", "url": "https://example.com/1", "status": 200, "type": "document", "bytes": 100},
+					map[string]any{"requestId": "r2", "method": "POST", "url": "https://example.com/2", "status": 201, "type": "fetch", "bytes": 200},
 				},
-			}
+			},
 		}
-		return nil
 	})
 	s := newTestServer(t, mb)
 
@@ -184,18 +79,16 @@ func TestListNetworkPaginationBugs(t *testing.T) {
 }
 
 func TestListNetworkDefaultsForMissingFields(t *testing.T) {
-	mb := newMockBridge(t, func(cmd map[string]any, _ float64) map[string]any {
-		if cmd["type"] == "network" {
-			return map[string]any{
-				"ok": true,
-				"result": map[string]any{
-					"requests": []any{
-						map[string]any{"requestId": "r1", "url": "https://example.com/pending", "bytes": 0},
-					},
+	mb := newMockBridge(t)
+	mb.onCmd("network", func(_ map[string]any) map[string]any {
+		return map[string]any{
+			"ok": true,
+			"result": map[string]any{
+				"requests": []any{
+					map[string]any{"requestId": "r1", "url": "https://example.com/pending", "bytes": 0},
 				},
-			}
+			},
 		}
-		return nil
 	})
 	s := newTestServer(t, mb)
 
@@ -211,22 +104,20 @@ func TestListNetworkDefaultsForMissingFields(t *testing.T) {
 func TestGetNetwork(t *testing.T) {
 	t.Run("auto-populates netIDs and returns latest or specific request", func(t *testing.T) {
 		bodyResp := map[string]any{"ok": true, "result": map[string]any{"body": `{"ok":true}`}}
-		mb := newMockBridge(t, func(cmd map[string]any, _ float64) map[string]any {
-			switch cmd["type"] {
-			case "network":
-				return map[string]any{
-					"ok": true,
-					"result": map[string]any{
-						"requests": []any{
-							map[string]any{"requestId": "r1", "method": "GET", "url": "https://example.com/a", "status": 200, "type": "document", "bytes": 12},
-							map[string]any{"requestId": "r2", "method": "POST", "url": "https://example.com/b", "status": 201, "type": "fetch", "bytes": 34},
-						},
+		mb := newMockBridge(t)
+		mb.onCmd("network", func(_ map[string]any) map[string]any {
+			return map[string]any{
+				"ok": true,
+				"result": map[string]any{
+					"requests": []any{
+						map[string]any{"requestId": "r1", "method": "GET", "url": "https://example.com/a", "status": 200, "type": "document", "bytes": 12},
+						map[string]any{"requestId": "r2", "method": "POST", "url": "https://example.com/b", "status": 201, "type": "fetch", "bytes": 34},
 					},
-				}
-			case "body":
-				return bodyResp
+				},
 			}
-			return nil
+		})
+		mb.onCmd("body", func(_ map[string]any) map[string]any {
+			return bodyResp
 		})
 		s := newTestServer(t, mb)
 
@@ -277,11 +168,9 @@ func TestGetNetwork(t *testing.T) {
 	})
 
 	t.Run("no captured requests returns error", func(t *testing.T) {
-		mb := newMockBridge(t, func(cmd map[string]any, _ float64) map[string]any {
-			if cmd["type"] == "network" {
-				return map[string]any{"ok": true, "result": map[string]any{"requests": []any{}}}
-			}
-			return nil
+		mb := newMockBridge(t)
+		mb.onCmd("network", func(_ map[string]any) map[string]any {
+			return map[string]any{"ok": true, "result": map[string]any{"requests": []any{}}}
 		})
 		s := newTestServer(t, mb)
 		if _, err := s.getNetwork(netGetIn{}); err == nil || !strings.Contains(err.Error(), "no requests captured") {
@@ -292,19 +181,17 @@ func TestGetNetwork(t *testing.T) {
 
 func TestListConsolePaginationBugs(t *testing.T) {
 	longText := strings.Repeat("a", 350)
-	mb := newMockBridge(t, func(cmd map[string]any, _ float64) map[string]any {
-		if cmd["type"] == "console" {
-			return map[string]any{
-				"ok": true,
-				"result": map[string]any{
-					"entries": []any{
-						map[string]any{"level": "error", "text": "boom"},
-						map[string]any{"level": "info", "text": longText},
-					},
+	mb := newMockBridge(t)
+	mb.onCmd("console", func(_ map[string]any) map[string]any {
+		return map[string]any{
+			"ok": true,
+			"result": map[string]any{
+				"entries": []any{
+					map[string]any{"level": "error", "text": "boom"},
+					map[string]any{"level": "info", "text": longText},
 				},
-			}
+			},
 		}
-		return nil
 	})
 	s := newTestServer(t, mb)
 
@@ -361,19 +248,17 @@ func TestListConsolePaginationBugs(t *testing.T) {
 }
 
 func TestGetConsole(t *testing.T) {
-	mb := newMockBridge(t, func(cmd map[string]any, _ float64) map[string]any {
-		if cmd["type"] == "console" {
-			return map[string]any{
-				"ok": true,
-				"result": map[string]any{
-					"entries": []any{
-						map[string]any{"level": "error", "text": "first error"},
-						map[string]any{"level": "warn", "text": strings.Repeat("w", 4500)},
-					},
+	mb := newMockBridge(t)
+	mb.onCmd("console", func(_ map[string]any) map[string]any {
+		return map[string]any{
+			"ok": true,
+			"result": map[string]any{
+				"entries": []any{
+					map[string]any{"level": "error", "text": "first error"},
+					map[string]any{"level": "warn", "text": strings.Repeat("w", 4500)},
 				},
-			}
+			},
 		}
-		return nil
 	})
 	s := newTestServer(t, mb)
 
@@ -402,9 +287,13 @@ func TestGetConsole(t *testing.T) {
 }
 
 func TestDomAction(t *testing.T) {
-	mb := newMockBridge(t, func(cmd map[string]any, _ float64) map[string]any {
+	mb := newMockBridge(t)
+	domHandler := func(cmd map[string]any) map[string]any {
 		return map[string]any{"ok": true, "result": map[string]any{"done": cmd["type"]}}
-	})
+	}
+	mb.onCmd("dom_read", domHandler)
+	mb.onCmd("dom_collect", domHandler)
+	mb.onCmd("dom_scroll", domHandler)
 	s := newTestServer(t, mb)
 
 	t.Run("invalid action", func(t *testing.T) {
@@ -426,7 +315,7 @@ func TestDomAction(t *testing.T) {
 		if m["done"] != "dom_read" {
 			t.Fatalf("got %v", res)
 		}
-		calls := mb.recordedCalls()
+		calls := mb.requests()
 		last := calls[len(calls)-1]
 		if last.Cmd["type"] != "dom_read" || intVal(last.Cmd["tabId"]) != 101 || last.Cmd["selector"] != "main" {
 			t.Fatalf("unexpected cmd: %+v", last.Cmd)
@@ -445,7 +334,7 @@ func TestDomAction(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		calls := mb.recordedCalls()
+		calls := mb.requests()
 		if got := calls[len(calls)-1].Timeout; got != 125 {
 			t.Fatalf("collect timeout = %v, want 125", got)
 		}
@@ -460,7 +349,7 @@ func TestDomAction(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		calls := mb.recordedCalls()
+		calls := mb.requests()
 		// 20 * 2000 / 1000 + 25 = 65
 		if got := calls[len(calls)-1].Timeout; got != 65 {
 			t.Fatalf("scroll timeout = %v, want 65", got)
@@ -470,7 +359,8 @@ func TestDomAction(t *testing.T) {
 
 func TestClaimReleaseAndDetach(t *testing.T) {
 	t.Run("claim existing tabId", func(t *testing.T) {
-		mb := newMockBridge(t, nil)
+		mb := newMockBridge(t)
+		mb.setTabs(map[string]any{"tabId": 101, "windowId": 10, "title": "Example", "url": "https://example.com"})
 		s := newTestServer(t, mb)
 
 		out, err := s.claim(claimIn{TabID: int64Ptr(101)})
@@ -493,16 +383,15 @@ func TestClaimReleaseAndDetach(t *testing.T) {
 			"why":           "shared",
 			"sharedWith":    []any{404},
 		}
-		mb := newMockBridge(t, func(cmd map[string]any, _ float64) map[string]any {
-			switch cmd["type"] {
-			case "ensure_window":
-				return map[string]any{"ok": true, "result": map[string]any{"windowId": 55}}
-			case "claim":
-				return map[string]any{"ok": true, "result": map[string]any{"tabId": 202, "windowId": 55}}
-			case "release":
-				return map[string]any{"ok": true, "result": releaseResp}
-			}
-			return nil
+		mb := newMockBridge(t)
+		mb.onCmd("ensure_window", func(_ map[string]any) map[string]any {
+			return map[string]any{"ok": true, "result": map[string]any{"windowId": 55}}
+		})
+		mb.onCmd("claim", func(_ map[string]any) map[string]any {
+			return map[string]any{"ok": true, "result": map[string]any{"tabId": 202, "windowId": 55}}
+		})
+		mb.onCmd("release", func(_ map[string]any) map[string]any {
+			return map[string]any{"ok": true, "result": releaseResp}
 		})
 		s := newTestServer(t, mb)
 
@@ -541,14 +430,12 @@ func TestClaimReleaseAndDetach(t *testing.T) {
 	})
 
 	t.Run("claim returns error when extension returns no tabId", func(t *testing.T) {
-		mb := newMockBridge(t, func(cmd map[string]any, _ float64) map[string]any {
-			switch cmd["type"] {
-			case "ensure_window":
-				return map[string]any{"ok": true, "result": map[string]any{"windowId": 55}}
-			case "claim":
-				return map[string]any{"ok": true, "result": map[string]any{}}
-			}
-			return nil
+		mb := newMockBridge(t)
+		mb.onCmd("ensure_window", func(_ map[string]any) map[string]any {
+			return map[string]any{"ok": true, "result": map[string]any{"windowId": 55}}
+		})
+		mb.onCmd("claim", func(_ map[string]any) map[string]any {
+			return map[string]any{"ok": true, "result": map[string]any{}}
 		})
 		s := newTestServer(t, mb)
 		if _, err := s.claim(claimIn{}); err == nil {
@@ -558,11 +445,12 @@ func TestClaimReleaseAndDetach(t *testing.T) {
 
 	t.Run("callDetachLocked clears state and propagates error", func(t *testing.T) {
 		failDetach := false
-		mb := newMockBridge(t, func(cmd map[string]any, _ float64) map[string]any {
-			if cmd["type"] == "detach" && failDetach {
+		mb := newMockBridge(t)
+		mb.onCmd("detach", func(_ map[string]any) map[string]any {
+			if failDetach {
 				return map[string]any{"ok": false, "error": "detach failed"}
 			}
-			return nil
+			return map[string]any{"ok": true, "result": map[string]any{}}
 		})
 		s := newTestServer(t, mb)
 		s.attachedTab = int64Ptr(101)
@@ -586,7 +474,7 @@ func TestClaimReleaseAndDetach(t *testing.T) {
 
 func TestWaitFor(t *testing.T) {
 	t.Run("empty text returns error", func(t *testing.T) {
-		mb := newMockBridge(t, nil)
+		mb := newMockBridge(t)
 		s := newTestServer(t, mb)
 		if _, err := s.waitFor(waitIn{}); err == nil {
 			t.Fatalf("expected error for empty text")
@@ -595,15 +483,13 @@ func TestWaitFor(t *testing.T) {
 
 	t.Run("finds text after polling", func(t *testing.T) {
 		evalCount := 0
-		mb := newMockBridge(t, func(cmd map[string]any, _ float64) map[string]any {
-			if cmd["type"] == "eval" {
-				evalCount++
-				if evalCount >= 2 {
-					return map[string]any{"ok": true, "result": map[string]any{"value": "Checkout"}}
-				}
-				return map[string]any{"ok": true, "result": map[string]any{"value": nil}}
+		mb := newMockBridge(t)
+		mb.onCmd("eval", func(_ map[string]any) map[string]any {
+			evalCount++
+			if evalCount >= 2 {
+				return map[string]any{"ok": true, "result": map[string]any{"value": "Checkout"}}
 			}
-			return nil
+			return map[string]any{"ok": true, "result": map[string]any{"value": nil}}
 		})
 		s := newTestServer(t, mb)
 
@@ -617,11 +503,9 @@ func TestWaitFor(t *testing.T) {
 	})
 
 	t.Run("timeout returns formatted error", func(t *testing.T) {
-		mb := newMockBridge(t, func(cmd map[string]any, _ float64) map[string]any {
-			if cmd["type"] == "eval" {
-				return map[string]any{"ok": true, "result": map[string]any{"value": nil}}
-			}
-			return nil
+		mb := newMockBridge(t)
+		mb.onCmd("eval", func(_ map[string]any) map[string]any {
+			return map[string]any{"ok": true, "result": map[string]any{"value": nil}}
 		})
 		s := newTestServer(t, mb)
 
@@ -634,7 +518,7 @@ func TestWaitFor(t *testing.T) {
 
 func TestEmulate(t *testing.T) {
 	t.Run("all valid emulation options", func(t *testing.T) {
-		mb := newMockBridge(t, nil)
+		mb := newMockBridge(t)
 		s := newTestServer(t, mb)
 
 		out, err := s.emulate(emulateIn{
@@ -660,7 +544,7 @@ func TestEmulate(t *testing.T) {
 	})
 
 	t.Run("empty emulate reports nothing", func(t *testing.T) {
-		mb := newMockBridge(t, nil)
+		mb := newMockBridge(t)
 		s := newTestServer(t, mb)
 
 		out, err := s.emulate(emulateIn{})
@@ -673,7 +557,7 @@ func TestEmulate(t *testing.T) {
 	})
 
 	t.Run("invalid networkConditions and viewport", func(t *testing.T) {
-		mb := newMockBridge(t, nil)
+		mb := newMockBridge(t)
 		s := newTestServer(t, mb)
 
 		if _, err := s.emulate(emulateIn{NetworkConditions: strPtrVal("Dialup")}); err == nil {
@@ -692,30 +576,28 @@ func TestEmulateRejectsNonFiniteGeolocation(t *testing.T) {
 	cases := []string{"NaN,0", "0,NaN", "Inf,0", "-Inf,0", "0,+Inf", "0,-Inf"}
 	for _, geo := range cases {
 		t.Run(geo, func(t *testing.T) {
-			mb := newMockBridge(t, nil)
+			mb := newMockBridge(t)
 			s := newTestServer(t, mb)
 			_, err := s.emulate(emulateIn{Geolocation: strPtrVal(geo)})
 			if err == nil {
 				t.Fatalf("emulate(%q) succeeded, want error", geo)
 			}
-			for _, c := range mb.recordedCalls() {
-				if c.Cmd["type"] == "cdp" && c.Cmd["method"] == "Emulation.setGeolocationOverride" {
-					t.Fatalf("emulate(%q) unexpectedly dispatched CDP geolocation override", geo)
-				}
+			if len(mb.cdpCalls("Emulation.setGeolocationOverride")) > 0 {
+				t.Fatalf("emulate(%q) unexpectedly dispatched CDP geolocation override", geo)
 			}
 		})
 	}
 }
 
 func TestBridgeMarshalErrorSendsNoRequest(t *testing.T) {
-	mb := newMockBridge(t, nil)
+	mb := newMockBridge(t)
 	s := newTestServer(t, mb)
 
 	_, err := s.bridge(map[string]any{"type": "cdp", "bad": math.NaN()}, 5)
 	if err == nil {
 		t.Fatalf("bridge with NaN payload succeeded, want marshal error")
 	}
-	if got := len(mb.recordedCalls()); got != 0 {
+	if got := len(mb.requests()); got != 0 {
 		t.Fatalf("recorded %d HTTP /request calls on marshal error, want 0", got)
 	}
 }
@@ -723,16 +605,12 @@ func TestBridgeMarshalErrorSendsNoRequest(t *testing.T) {
 func TestCSSStyles(t *testing.T) {
 	var matchedRules []any
 	var pushedNodeIDs []any
-	mb := newMockBridge(t, func(cmd map[string]any, _ float64) map[string]any {
-		if cmd["type"] == "cdp" {
-			switch cmd["method"] {
-			case "DOM.pushNodesByBackendIdsToFrontend":
-				return map[string]any{"ok": true, "result": map[string]any{"nodeIds": pushedNodeIDs}}
-			case "CSS.getMatchedStylesForNode":
-				return map[string]any{"ok": true, "result": map[string]any{"matchedCSSRules": matchedRules}}
-			}
-		}
-		return nil
+	mb := newMockBridge(t)
+	mb.onCDP("DOM.pushNodesByBackendIdsToFrontend", func(_ map[string]any) map[string]any {
+		return map[string]any{"ok": true, "result": map[string]any{"nodeIds": pushedNodeIDs}}
+	})
+	mb.onCDP("CSS.getMatchedStylesForNode", func(_ map[string]any) map[string]any {
+		return map[string]any{"ok": true, "result": map[string]any{"matchedCSSRules": matchedRules}}
 	})
 	s := newTestServer(t, mb)
 	s.uids["1_1"] = 42
@@ -794,155 +672,87 @@ func TestCSSStyles(t *testing.T) {
 }
 
 func TestRegisteredTools2MCPHandlers(t *testing.T) {
-	mb := newMockBridge(t, func(cmd map[string]any, _ float64) map[string]any {
-		switch cmd["type"] {
-		case "status":
-			return map[string]any{"ok": true, "result": map[string]any{"attached": true}}
-		case "ensure_window":
-			return map[string]any{"ok": true, "result": map[string]any{"windowId": 10}}
-		case "claim":
-			return map[string]any{"ok": true, "result": map[string]any{"tabId": 101, "windowId": 10}}
-		case "release":
-			return map[string]any{"ok": true, "result": map[string]any{"closed": []any{101}, "windowRemoved": true}}
-		case "cdp":
-			return map[string]any{"ok": true, "result": map[string]any{"frameId": "F1"}}
-		}
-		return nil
+	mb := newMockBridge(t)
+	mb.onCmd("status", func(_ map[string]any) map[string]any {
+		return map[string]any{"ok": true, "result": map[string]any{"attached": true}}
+	})
+	mb.onCmd("ensure_window", func(_ map[string]any) map[string]any {
+		return map[string]any{"ok": true, "result": map[string]any{"windowId": 10}}
+	})
+	mb.onCmd("claim", func(_ map[string]any) map[string]any {
+		return map[string]any{"ok": true, "result": map[string]any{"tabId": 101, "windowId": 10}}
+	})
+	mb.onCmd("release", func(_ map[string]any) map[string]any {
+		return map[string]any{"ok": true, "result": map[string]any{"closed": []any{101}, "windowRemoved": true}}
+	})
+	mb.onCmd("cdp", func(_ map[string]any) map[string]any {
+		return map[string]any{"ok": true, "result": map[string]any{"frameId": "F1"}}
+	})
+	mb.onCmd("dom_read", func(_ map[string]any) map[string]any {
+		return map[string]any{"ok": true, "result": map[string]any{}}
 	})
 	s := newTestServer(t, mb)
 	s.uids["1_1"] = 77
-	cs := newTestClientSession(t, s)
-	ctx := context.Background()
+	cs := newTestMCPClient(t, s)
 
 	t.Run("handle_dialog", func(t *testing.T) {
-		res, err := cs.CallTool(ctx, &mcp.CallToolParams{
-			Name:      "handle_dialog",
-			Arguments: map[string]any{"action": "dismiss", "promptText": "hello"},
-		})
-		if err != nil || res.IsError {
-			t.Fatalf("handle_dialog failed: res=%+v err=%v", res, err)
-		}
-		if got := toolText(t, res); got != "dialog dismissed" {
+		got := callToolText(t, cs, "handle_dialog", map[string]any{"action": "dismiss", "promptText": "hello"})
+		if got != "dialog dismissed" {
 			t.Fatalf("got %q, want dialog dismissed", got)
 		}
 	})
 
 	t.Run("resize_page", func(t *testing.T) {
-		res, err := cs.CallTool(ctx, &mcp.CallToolParams{
-			Name:      "resize_page",
-			Arguments: map[string]any{},
-		})
-		if err != nil || res.IsError {
-			t.Fatalf("resize_page failed: res=%+v err=%v", res, err)
-		}
-		if got := toolText(t, res); got != "page 1 viewport is now 1280x800" {
+		got := callToolText(t, cs, "resize_page", map[string]any{})
+		if got != "page 1 viewport is now 1280x800" {
 			t.Fatalf("got %q", got)
 		}
 	})
 
 	t.Run("upload_file", func(t *testing.T) {
 		// Empty path -> tool error.
-		res, err := cs.CallTool(ctx, &mcp.CallToolParams{
-			Name:      "upload_file",
-			Arguments: map[string]any{"uid": "1_1", "filePath": ""},
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !res.IsError {
-			t.Fatalf("expected error for empty filePath")
-		}
+		callToolError(t, cs, "upload_file", map[string]any{"uid": "1_1", "filePath": ""})
 
 		// Nonexistent path -> tool error.
-		res, err = cs.CallTool(ctx, &mcp.CallToolParams{
-			Name:      "upload_file",
-			Arguments: map[string]any{"uid": "1_1", "filePath": filepath.Join(t.TempDir(), "missing.txt")},
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !res.IsError {
-			t.Fatalf("expected error for missing file")
-		}
+		callToolError(t, cs, "upload_file", map[string]any{"uid": "1_1", "filePath": filepath.Join(t.TempDir(), "missing.txt")})
 
 		// Existing file -> succeeds.
 		tmpFile := filepath.Join(t.TempDir(), "sample.txt")
 		if err := os.WriteFile(tmpFile, []byte("hi"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		res, err = cs.CallTool(ctx, &mcp.CallToolParams{
-			Name:      "upload_file",
-			Arguments: map[string]any{"uid": "1_1", "filePath": tmpFile},
-		})
-		if err != nil || res.IsError {
-			t.Fatalf("upload_file failed: res=%+v err=%v", res, err)
-		}
-		if got := toolText(t, res); !strings.Contains(got, "attached "+tmpFile+" to uid=1_1") {
+		got := callToolText(t, cs, "upload_file", map[string]any{"uid": "1_1", "filePath": tmpFile})
+		if !strings.Contains(got, "attached "+tmpFile+" to uid=1_1") {
 			t.Fatalf("got %q", got)
 		}
 	})
 
 	t.Run("dia_status", func(t *testing.T) {
-		res, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "dia_status"})
-		if err != nil || res.IsError {
-			t.Fatalf("dia_status failed: res=%+v err=%v", res, err)
-		}
-		if got := toolText(t, res); !strings.Contains(got, `"attached_tab"`) || !strings.Contains(got, `"bridge"`) {
+		got := callToolText(t, cs, "dia_status", nil)
+		if !strings.Contains(got, `"attached_tab"`) || !strings.Contains(got, `"bridge"`) {
 			t.Fatalf("unexpected dia_status output: %q", got)
 		}
 	})
 
 	t.Run("dia_cdp", func(t *testing.T) {
-		res, err := cs.CallTool(ctx, &mcp.CallToolParams{
-			Name:      "dia_cdp",
-			Arguments: map[string]any{"method": "Page.getFrameTree"},
-		})
-		if err != nil || res.IsError {
-			t.Fatalf("dia_cdp failed: res=%+v err=%v", res, err)
-		}
-		if got := toolText(t, res); !strings.Contains(got, `"frameId"`) {
+		got := callToolText(t, cs, "dia_cdp", map[string]any{"method": "Page.getFrameTree"})
+		if !strings.Contains(got, `"frameId"`) {
 			t.Fatalf("unexpected dia_cdp output: %q", got)
 		}
 	})
 
 	t.Run("dia_dom_claim_release_detach_close_session", func(t *testing.T) {
-		res, err := cs.CallTool(ctx, &mcp.CallToolParams{
-			Name:      "dia_dom",
-			Arguments: map[string]any{"action": "read", "tab_id": 101},
-		})
-		if err != nil || res.IsError {
-			t.Fatalf("dia_dom failed: res=%+v err=%v", res, err)
-		}
+		callToolText(t, cs, "dia_dom", map[string]any{"action": "read", "tab_id": 101})
+		callToolText(t, cs, "dia_claim", map[string]any{"url": "https://example.com"})
+		callToolText(t, cs, "dia_release", map[string]any{})
 
-		res, err = cs.CallTool(ctx, &mcp.CallToolParams{
-			Name:      "dia_claim",
-			Arguments: map[string]any{"url": "https://example.com"},
-		})
-		if err != nil || res.IsError {
-			t.Fatalf("dia_claim failed: res=%+v err=%v", res, err)
-		}
-
-		res, err = cs.CallTool(ctx, &mcp.CallToolParams{
-			Name:      "dia_release",
-			Arguments: map[string]any{},
-		})
-		if err != nil || res.IsError {
-			t.Fatalf("dia_release failed: res=%+v err=%v", res, err)
-		}
-
-		res, err = cs.CallTool(ctx, &mcp.CallToolParams{Name: "dia_detach"})
-		if err != nil || res.IsError {
-			t.Fatalf("dia_detach failed: res=%+v err=%v", res, err)
-		}
-		if got := toolText(t, res); got != "detached" {
+		got := callToolText(t, cs, "dia_detach", nil)
+		if got != "detached" {
 			t.Fatalf("dia_detach = %q, want detached", got)
 		}
 
-		res, err = cs.CallTool(ctx, &mcp.CallToolParams{Name: "dia_close_session"})
-		if err != nil || res.IsError {
-			t.Fatalf("dia_close_session failed: res=%+v err=%v", res, err)
-		}
-		if got := toolText(t, res); !strings.Contains(got, `"detached":"detached"`) {
+		got = callToolText(t, cs, "dia_close_session", nil)
+		if !strings.Contains(got, `"detached":"detached"`) {
 			t.Fatalf("dia_close_session = %q", got)
 		}
 	})
@@ -952,14 +762,8 @@ func TestRegisteredTools2MCPHandlers(t *testing.T) {
 		if direct == nil || !strings.Contains(direct.Error(), "lighthouse_audit is not available when driving Dia.") {
 			t.Fatalf("unexpected unsupported() error: %v", direct)
 		}
-		res, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "lighthouse_audit"})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !res.IsError {
-			t.Fatalf("expected lighthouse_audit to return tool error")
-		}
-		if got := toolText(t, res); !strings.Contains(got, "lighthouse_audit is not available when driving Dia.") {
+		got := callToolError(t, cs, "lighthouse_audit", nil)
+		if !strings.Contains(got, "lighthouse_audit is not available when driving Dia.") {
 			t.Fatalf("unexpected unsupported tool output: %q", got)
 		}
 	})
