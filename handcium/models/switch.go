@@ -366,12 +366,24 @@ func Switch(value string, tab Tab, site string) SwitchResult {
 			return err
 		}
 		found := hit(list)
-		if found == nil && site == "claude" {
-			if _, err := jsString(tab, ClaudeExpand); err == nil {
+		if found == nil && (site == "chatgpt" || site == "claude") {
+			raw, err := jsString(tab, SubmenuExpand)
+			if err != nil {
+				return err
+			}
+			var expanded struct {
+				OK bool `json:"ok"`
+			}
+			if err := json.Unmarshal([]byte(rawOrEmpty(raw)), &expanded); err != nil {
+				return err
+			}
+			if expanded.OK {
 				SwitchSleep(700 * time.Millisecond)
-				if list2, err2 := items(); err2 == nil {
-					found = hit(list2)
+				list2, err := items()
+				if err != nil {
+					return err
 				}
+				found = hit(list2)
 			}
 		}
 		if found == nil {
@@ -389,6 +401,16 @@ func Switch(value string, tab Tab, site string) SwitchResult {
 		}
 		SwitchSleep(800 * time.Millisecond)
 		after := Page(tab, site)
+		if okFlag, _ := after["ok"].(bool); !okFlag {
+			label, _ := after["label"].(string)
+			out.Page = label
+			if why, ok := after["why"].(string); ok && why != "" {
+				out.Why = why
+			} else {
+				out.Why = "the page has no model picker"
+			}
+			return nil
+		}
 		if label, ok := after["label"].(string); ok && label != "" {
 			out.Page = label
 		}
