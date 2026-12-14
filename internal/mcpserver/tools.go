@@ -10,17 +10,22 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jayptl-me/handcium/internal/lease"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 // Run serves the MCP server over stdio until the client disconnects.
 // No banner: anything extra on stdout pollutes JSON-RPC for CLI clients.
 func Run(ctx context.Context) error {
-	s := New()
+	return runWithTransport(ctx, New(), &mcp.StdioTransport{})
+}
+
+func runWithTransport(ctx context.Context, s *Server, transport mcp.Transport) error {
+	defer lease.RunExit()
 	srv := mcp.NewServer(&mcp.Implementation{Name: serverName, Version: serverVersion},
 		&mcp.ServerOptions{Instructions: instructions})
 	s.register(srv)
-	return srv.Run(ctx, &mcp.StdioTransport{})
+	return srv.Run(ctx, transport)
 }
 
 func textResult(text string) *mcp.CallToolResult {
