@@ -3,8 +3,11 @@ package mcpclient
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -21,6 +24,7 @@ func TestHelperProcess(t *testing.T) {
 }
 
 func runFakeServer() {
+	mode := os.Getenv("MCP_TEST_MODE")
 	in := bufio.NewScanner(os.Stdin)
 	in.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	out := bufio.NewWriter(os.Stdout)
@@ -45,9 +49,27 @@ func runFakeServer() {
 				"protocolVersion": Protocol,
 				"serverInfo":      map[string]any{"name": "fake", "version": "1"},
 			}})
+			if mode == "chatty" || mode == "chatty_hang" {
+				for i := 0; i < 100; i++ {
+					fmt.Fprintf(out, "chatty log line %d\n", i)
+				}
+				out.Flush()
+				if mode == "chatty_hang" {
+					time.Sleep(30 * time.Second)
+					return
+				}
+			}
 		case "notifications/initialized":
 			// no reply, by design
+		case "notifications/ping":
+			// no reply, by design
 		case "tools/list":
+			if mode == "tools_list_error" {
+				enc(map[string]any{"jsonrpc": "2.0", "id": id, "error": map[string]any{
+					"code": -32000, "message": "list failed",
+				}})
+				continue
+			}
 			enc(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{
 				"tools": []any{
 					map[string]any{"name": "echo", "description": "echo text",
@@ -69,24 +91,51 @@ func runFakeServer() {
 				"content": []any{map[string]any{"type": "text", "text": "echo:" + text}},
 			}})
 		default:
-			enc(map[string]any{"jsonrpc": "2.0", "id": id, "error": map[string]any{
-				"code": -32601, "message": "unknown method",
-			}})
+			switch mode {
+			case "null_error":
+				enc(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      id,
+					"error":   nil,
+					"result":  map[string]any{"ok": true},
+				})
+			case "timeout":
+				time.Sleep(5 * time.Second)
+			case "early_exit":
+				return
+			case "non_map_result":
+				enc(map[string]any{"jsonrpc": "2.0", "id": id, "result": "scalar-result"})
+			case "rpc_error_non_map":
+				enc(map[string]any{"jsonrpc": "2.0", "id": id, "error": "plain error string"})
+			default:
+				enc(map[string]any{"jsonrpc": "2.0", "id": id, "error": map[string]any{
+					"code": -32601, "message": "unknown method",
+				}})
+			}
 		}
 	}
 }
 
-func fakeServer(t *testing.T) *Server {
+func fakeServerWithMode(t *testing.T, mode string, timeout time.Duration) *Server {
 	t.Helper()
+	env := map[string]string{"GO_WANT_HELPER_PROCESS": "1"}
+	if mode != "" {
+		env["MCP_TEST_MODE"] = mode
+	}
 	s := NewServer("fake", os.Args[0],
 		[]string{"-test.run=TestHelperProcess"},
-		map[string]string{"GO_WANT_HELPER_PROCESS": "1"},
-		10*time.Second)
+		env,
+		timeout)
 	if err := s.Start(); err != nil {
-		t.Fatalf("start: %v", err)
+		t.Fatalf("start(%s): %v", mode, err)
 	}
 	t.Cleanup(s.Close)
 	return s
+}
+
+func fakeServer(t *testing.T) *Server {
+	t.Helper()
+	return fakeServerWithMode(t, "", 10*time.Second)
 }
 
 func TestHandshakeListCall(t *testing.T) {
@@ -171,3 +220,204 @@ func TestServersFromEnvShapes(t *testing.T) {
 		t.Fatalf("args = %v", servers[0].Args)
 	}
 }
+
+func TestNullErrorIgnored(t *testing.T) {
+	s := fakeServerWithMode(t, "null_error", 5*time.Second)
+	res, err := s.Request("custom/null_err", nil)
+	if err != nil {
+		t.Fatalf("Request with error:null failed: %v", err)
+	}
+	if ok, _ := res["ok"].(bool); !ok {
+		t.Fatalf("res = %v, want ok=true", res)
+	}
+}
+
+func TestChattyCloseDoesNotLeakOrRace(t *testing.T) {
+	s := fakeServerWithMode(t, "chatty", 5*time.Second)
+	s.mu.Lock()
+	readerDone := s.readerDone
+	s.mu.Unlock()
+	// Allow the fake server to emit >64 lines and fill the lines channel buffer.
+	time.Sleep(100 * time.Millisecond)
+
+	closed := make(chan struct{})
+	go func() {
+		s.Close()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close() deadlocked on chatty server")
+	}
+	select {
+	case <-readerDone:
+	default:
+		t.Fatal("reader goroutine did not exit before Close() returned")
+	}
+}
+
+func TestCloseKillsUnresponsiveChattyServer(t *testing.T) {
+	s := fakeServerWithMode(t, "chatty_hang", 5*time.Second)
+	s.mu.Lock()
+	readerDone := s.readerDone
+	s.mu.Unlock()
+	time.Sleep(100 * time.Millisecond)
+
+	start := time.Now()
+	closed := make(chan struct{})
+	go func() {
+		s.Close()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close() deadlocked on unresponsive chatty server")
+	}
+	if elapsed := time.Since(start); elapsed < 1800*time.Millisecond {
+		t.Fatalf("Close() returned too early (%v); expected ~2s grace window", elapsed)
+	}
+	select {
+	case <-readerDone:
+	default:
+		t.Fatal("reader goroutine did not exit before Close() returned")
+	}
+}
+
+func TestConcurrentNotifyAndClose(t *testing.T) {
+	for i := 0; i < 10; i++ {
+		s := fakeServer(t)
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		for g := 0; g < 4; g++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				for j := 0; j < 20; j++ {
+					if err := s.Notify("notifications/ping", nil); err != nil {
+						var mcpErr *Error
+						if !errors.As(err, &mcpErr) {
+							t.Errorf("Notify returned non-*Error: %T %v", err, err)
+						}
+					}
+				}
+			}()
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			s.Close()
+		}()
+		close(start)
+		wg.Wait()
+	}
+}
+
+func TestReadResultTimeoutAndEarlyExit(t *testing.T) {
+	sTimeout := fakeServerWithMode(t, "timeout", 150*time.Millisecond)
+	_, err := sTimeout.Request("custom/hang", nil)
+	if err == nil || !strings.Contains(err.Error(), "no answer within") {
+		t.Fatalf("timeout err = %v, want 'no answer within'", err)
+	}
+
+	sExit := fakeServerWithMode(t, "early_exit", 5*time.Second)
+	_, err = sExit.Request("custom/bye", nil)
+	if err == nil || !strings.Contains(err.Error(), "exited before answering") {
+		t.Fatalf("early exit err = %v, want 'exited before answering'", err)
+	}
+}
+
+func TestReadResultErrorsAndNonMapResult(t *testing.T) {
+	s := fakeServer(t)
+	_, err := s.Request("custom/unknown", nil)
+	if err == nil || !strings.Contains(err.Error(), "unknown method") {
+		t.Fatalf("rpc map error = %v, want 'unknown method'", err)
+	}
+
+	sNonMapErr := fakeServerWithMode(t, "rpc_error_non_map", 5*time.Second)
+	_, err = sNonMapErr.Request("custom/str_err", nil)
+	if err == nil || !strings.Contains(err.Error(), "plain error string") {
+		t.Fatalf("rpc non-map error = %v, want 'plain error string'", err)
+	}
+
+	sScalar := fakeServerWithMode(t, "non_map_result", 5*time.Second)
+	res, err := sScalar.Request("custom/scalar", nil)
+	if err != nil {
+		t.Fatalf("non-map result err = %v", err)
+	}
+	if len(res) != 0 {
+		t.Fatalf("non-map result = %v, want empty map", res)
+	}
+}
+
+func TestNotRunningErrorPaths(t *testing.T) {
+	checkNotRunning := func(t *testing.T, s *Server) {
+		t.Helper()
+		if err := s.write(map[string]any{"jsonrpc": "2.0"}); err == nil || !strings.Contains(err.Error(), "not running") {
+			t.Fatalf("write err = %v, want 'not running'", err)
+		}
+		if _, err := s.Request("tools/list", nil); err == nil || !strings.Contains(err.Error(), "not running") {
+			t.Fatalf("Request err = %v, want 'not running'", err)
+		}
+		if err := s.Notify("notifications/ping", nil); err == nil || !strings.Contains(err.Error(), "not running") {
+			t.Fatalf("Notify err = %v, want 'not running'", err)
+		}
+		if _, err := s.readResult(1); err == nil || !strings.Contains(err.Error(), "not running") {
+			t.Fatalf("readResult err = %v, want 'not running'", err)
+		}
+	}
+
+	t.Run("unstarted", func(t *testing.T) {
+		s := NewServer("idle", "true", nil, nil, time.Second)
+		checkNotRunning(t, s)
+	})
+
+	t.Run("after_close", func(t *testing.T) {
+		s := fakeServer(t)
+		s.Close()
+		checkNotRunning(t, s)
+	})
+}
+
+func TestIdempotentStartAndClose(t *testing.T) {
+	idle := NewServer("idle", "true", nil, nil, time.Second)
+	idle.Close()
+	idle.Close()
+
+	s := fakeServer(t)
+	if err := s.Start(); err != nil {
+		t.Fatalf("second Start() err = %v", err)
+	}
+	s.Close()
+	s.Close()
+}
+
+func TestPoolStartHandlesToolsListError(t *testing.T) {
+	srv := NewServer("broken_list", os.Args[0],
+		[]string{"-test.run=TestHelperProcess"},
+		map[string]string{
+			"GO_WANT_HELPER_PROCESS": "1",
+			"MCP_TEST_MODE":          "tools_list_error",
+		},
+		5*time.Second)
+	var logs []string
+	pool := NewPool([]*Server{srv}, func(msg string) {
+		logs = append(logs, msg)
+	})
+	pool.Start()
+	defer pool.Close()
+
+	if msg := pool.Broken["broken_list"]; !strings.Contains(msg, "list failed") {
+		t.Fatalf("pool.Broken = %v, want broken_list containing 'list failed'", pool.Broken)
+	}
+	if len(pool.Tools) != 0 {
+		t.Fatalf("pool.Tools = %v, want empty", pool.Tools)
+	}
+	if len(logs) == 0 || !strings.Contains(logs[0], "list failed") {
+		t.Fatalf("logs = %v, want log containing 'list failed'", logs)
+	}
+}
+

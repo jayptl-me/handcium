@@ -41,6 +41,8 @@ type Server struct {
 	stdin      io.WriteCloser
 	mu         sync.Mutex
 	lines      chan string
+	stopReader chan struct{}
+	readerDone chan struct{}
 	nextID     int
 	ServerInfo map[string]any
 }
@@ -61,7 +63,9 @@ func (s *Server) running() bool { return s.cmd != nil }
 
 // Start launches the server and handshakes. Idempotent.
 func (s *Server) Start() error {
+	s.mu.Lock()
 	if s.running() {
+		s.mu.Unlock()
 		return nil
 	}
 	cmd := exec.Command(s.Command, s.Args...)
@@ -77,29 +81,48 @@ func (s *Server) Start() error {
 	cmd.Env = env
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
+		s.mu.Unlock()
 		return &Error{Msg: fmt.Sprintf("%s: cannot start %q: %v", s.Name, s.Command, err)}
 	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
+		s.mu.Unlock()
 		return &Error{Msg: fmt.Sprintf("%s: cannot start %q: %v", s.Name, s.Command, err)}
 	}
 	cmd.Stderr = io.Discard
 	if err := cmd.Start(); err != nil {
+		s.mu.Unlock()
 		return &Error{Msg: fmt.Sprintf("%s: cannot start %q: %v", s.Name, s.Command, err)}
 	}
+	lines := make(chan string, 64)
+	stopReader := make(chan struct{})
+	readerDone := make(chan struct{})
 	s.cmd = cmd
 	s.stdin = stdin
-	s.lines = make(chan string, 64)
+	s.lines = lines
+	s.stopReader = stopReader
+	s.readerDone = readerDone
 	// One reader goroutine: a buffered stream defeats select-style reads,
 	// and the goroutine gives a definite end-of-stream (closed channel).
 	go func() {
+		defer close(readerDone)
+		defer close(lines)
 		scanner := bufio.NewScanner(stdout)
 		scanner.Buffer(make([]byte, 0, 64*1024), 10*1024*1024)
+		stopped := false
 		for scanner.Scan() {
-			s.lines <- scanner.Text()
+			if stopped {
+				continue
+			}
+			line := scanner.Text()
+			select {
+			case lines <- line:
+			case <-stopReader:
+				stopped = true
+			}
 		}
-		close(s.lines)
 	}()
+	s.mu.Unlock()
 	if _, err := s.Initialize(); err != nil {
 		s.Close()
 		return err
@@ -109,21 +132,50 @@ func (s *Server) Start() error {
 
 // Close stops the server: stdin closed, a short grace, then kill.
 func (s *Server) Close() {
+	s.mu.Lock()
 	if !s.running() {
+		s.mu.Unlock()
 		return
 	}
 	cmd := s.cmd
+	stdin := s.stdin
+	stopReader := s.stopReader
+	readerDone := s.readerDone
 	s.cmd = nil
-	if s.stdin != nil {
-		_ = s.stdin.Close()
-		s.stdin = nil
+	s.stdin = nil
+	s.lines = nil
+	s.stopReader = nil
+	s.readerDone = nil
+	s.mu.Unlock()
+
+	if stopReader != nil {
+		close(stopReader)
 	}
+	if stdin != nil {
+		_ = stdin.Close()
+	}
+
+	timer := time.NewTimer(2 * time.Second)
+	defer timer.Stop()
+	if readerDone != nil {
+		select {
+		case <-readerDone:
+		case <-timer.C:
+			if cmd.Process != nil {
+				_ = cmd.Process.Kill()
+			}
+			<-readerDone
+		}
+	}
+
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
 	select {
 	case <-done:
-	case <-time.After(2 * time.Second):
-		_ = cmd.Process.Kill()
+	case <-timer.C:
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
 		<-done
 	}
 }
@@ -143,7 +195,7 @@ func (s *Server) write(message map[string]any) error {
 }
 
 func (s *Server) readResult(wantID int) (map[string]any, error) {
-	if !s.running() {
+	if !s.running() || s.lines == nil {
 		return nil, &Error{Msg: fmt.Sprintf("%s: not running", s.Name)}
 	}
 	deadline := time.NewTimer(s.Timeout)
@@ -168,7 +220,7 @@ func (s *Server) readResult(wantID int) (map[string]any, error) {
 			if !isNum || int(idFloat) != wantID {
 				continue
 			}
-			if rawErr, hasErr := message["error"]; hasErr {
+			if rawErr, hasErr := message["error"]; hasErr && rawErr != nil {
 				if m, isMap := rawErr.(map[string]any); isMap {
 					if msg, isStr := m["message"].(string); isStr && msg != "" {
 						return nil, &Error{Msg: fmt.Sprintf("%s: %s", s.Name, msg)}
@@ -201,6 +253,8 @@ func (s *Server) Request(method string, params map[string]any) (map[string]any, 
 
 // Notify sends a notification (no id, no answer expected).
 func (s *Server) Notify(method string, params map[string]any) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if params == nil {
 		params = map[string]any{}
 	}

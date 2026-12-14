@@ -603,3 +603,44 @@ func TestCurrentModelReadsStoredEntry(t *testing.T) {
 	}
 }
 
+func TestPromptWithNilPool(t *testing.T) {
+	srv, buf := stubServer(t)
+	newPoolCalled := false
+	srv.NewPool = func(servers []any) PoolIface {
+		newPoolCalled = true
+		return nil
+	}
+	srv.HandleLine(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}}`)
+	srv.HandleLine(`{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp/proj","mcpServers":[{"name":"remote","url":"https://example.com/mcp"}]}}`)
+	msgs := decodeLines(t, buf)
+	m := findID(msgs, 2)
+	if m == nil || m.Result == nil {
+		t.Fatalf("no session/new reply: %+v", msgs)
+	}
+	sessionID := m.Result["sessionId"].(string)
+
+	promptLine, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0", "id": 5, "method": "session/prompt",
+		"params": map[string]any{
+			"sessionId": sessionID,
+			"prompt":    []any{map[string]any{"type": "text", "text": "<user_request>hi with remote mcp</user_request>"}},
+		},
+	})
+	srv.HandleLine(string(promptLine))
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if strings.Contains(buf.String(), `"stopReason":"end_turn"`) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !newPoolCalled {
+		t.Fatal("expected NewPool to be called for non-empty mcpServers")
+	}
+	done := findID(decodeLines(t, buf), 5)
+	if done == nil || done.Result == nil || done.Result["stopReason"] != "end_turn" {
+		t.Fatalf("prompt finish = %+v", done)
+	}
+}
+
+
