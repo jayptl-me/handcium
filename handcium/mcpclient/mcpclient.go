@@ -61,33 +61,6 @@ func NewServer(name, command string, args []string, env map[string]string, timeo
 
 func (s *Server) running() bool { return s.cmd != nil }
 
-func mergeEnv(base []string, overrides map[string]string) []string {
-	merged := make(map[string]string, len(base)+len(overrides))
-	for _, kv := range base {
-		k, v, ok := strings.Cut(kv, "=")
-		if !ok || k == "" {
-			continue
-		}
-		merged[k] = v
-	}
-	for k, v := range overrides {
-		if k == "" {
-			continue
-		}
-		merged[k] = v
-	}
-	keys := make([]string, 0, len(merged))
-	for k := range merged {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	env := make([]string, 0, len(keys))
-	for _, k := range keys {
-		env = append(env, k+"="+merged[k])
-	}
-	return env
-}
-
 // Start launches the server and handshakes. Idempotent.
 func (s *Server) Start() error {
 	if s.running() {
@@ -125,6 +98,33 @@ func (s *Server) Start() error {
 		return err
 	}
 	return nil
+}
+
+func mergeEnv(base []string, overrides map[string]string) []string {
+	merged := make(map[string]string, len(base)+len(overrides))
+	for _, kv := range base {
+		k, v, ok := strings.Cut(kv, "=")
+		if !ok || k == "" {
+			continue
+		}
+		merged[k] = v
+	}
+	for k, v := range overrides {
+		if k == "" {
+			continue
+		}
+		merged[k] = v
+	}
+	keys := make([]string, 0, len(merged))
+	for k := range merged {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	env := make([]string, 0, len(keys))
+	for _, k := range keys {
+		env = append(env, k+"="+merged[k])
+	}
+	return env
 }
 
 // Close stops the server: stdin closed, a short grace, then kill.
