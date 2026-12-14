@@ -340,7 +340,7 @@ func TestCloseSessionIsOneRelease(t *testing.T) {
 	var requests atomic.Int32
 	s := newScopedFixture(t, func(w http.ResponseWriter, op map[string]any) {
 		requests.Add(1)
-		if op["type"] != "release" || op["windowId"] != float64(17) || len(op) != 3 {
+		if op["type"] != "release" || op["windowId"] != float64(17) || op["requireOwner"] != true || len(op) != 4 {
 			t.Errorf("unexpected cleanup: %v", op)
 		}
 		scopedSuccess(w, map[string]any{
