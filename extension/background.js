@@ -212,14 +212,18 @@ async function attach(tabId) {
   return { tabId, url: tab.url, title: tab.title };
 }
 
-async function detachTab(tabId) {
-  if (!attached.has(tabId)) return { tabId, detached: false };
-  try { await chrome.debugger.detach({ tabId }); } catch (e) {}
+function cleanupDetachedTab(tabId) {
   attached.delete(tabId);
   deleteTabState(tabStates, tabId);
   forgetLastTab(tabId);
   if (lastTabId === tabId) lastTabId = attached.keys().next().value ?? null;
   if (attachedTabId === tabId) attachedTabId = lastTabId;
+}
+
+async function detachTab(tabId) {
+  if (!attached.has(tabId)) return { tabId, detached: false };
+  try { await chrome.debugger.detach({ tabId }); } catch (e) {}
+  cleanupDetachedTab(tabId);
   return { tabId, detached: true };
 }
 
@@ -283,11 +287,7 @@ function toOffscreen(msg, ms = 5000) {
 
 chrome.debugger.onDetach.addListener((source, reason) => {
   if (!attached.has(source.tabId)) return;
-  attached.delete(source.tabId);
-  deleteTabState(tabStates, source.tabId);
-  forgetLastTab(source.tabId);
-  if (lastTabId === source.tabId) lastTabId = attached.keys().next().value ?? null;
-  if (attachedTabId === source.tabId) attachedTabId = lastTabId;
+  cleanupDetachedTab(source.tabId);
   post('/report', { stage: 'detached', reason });
 });
 
@@ -608,6 +608,17 @@ async function requireWebPage(type, tabId) {
   }
 }
 
+async function removeEmptyShellSiblings(windowId, keepTabId) {
+  const sibs = await chrome.tabs.query({ windowId }).catch(() => []);
+  for (const s of sibs) {
+    if (s.id !== keepTabId && ownedTabs.has(s.id) && isEmptyShell(s.url, OUR_ORIGIN)) {
+      forgetTab(ownedTabs, owners, s.id);
+      try { await chrome.tabs.remove(s.id); } catch (e) {}
+    }
+  }
+  saveOwned();
+}
+
 async function run(cmd) {
   // One command, one tab. Dia can hold two service-worker instances at once, each
   // with its own `attachedTabId` (measured 2026-11-27: one held a closed tab, the
@@ -672,14 +683,7 @@ async function run(cmd) {
       // That placeholder would keep the window alive after the real chat's tab closes, which
       // is the same empty-window problem one layer down. Drop it now that a real tab is here.
       if (cmd.windowId != null) {
-        const sibs = await chrome.tabs.query({ windowId: cmd.windowId }).catch(() => []);
-        for (const s of sibs) {
-          if (s.id !== tab.id && ownedTabs.has(s.id) && isEmptyShell(s.url, OUR_ORIGIN)) {
-            forgetTab(ownedTabs, owners, s.id);
-            try { await chrome.tabs.remove(s.id); } catch (e) {}
-          }
-        }
-        saveOwned();
+        await removeEmptyShellSiblings(cmd.windowId, tab.id);
       }
       const r = await attach(tab.id);
       // The tab this caller claimed is therefore its last named tab (4 Dec 2026): an unnamed
@@ -945,14 +949,7 @@ async function run(cmd) {
       recordOwner(owners, tab.id, cmd.agent);
       if (cmd.agent) lastTabFor.set(cmd.agent, tab.id);
       // Drop the about:blank a fresh window is born with, so it cannot keep the window alive.
-      const sibs = await chrome.tabs.query({ windowId }).catch(() => []);
-      for (const s of sibs) {
-        if (s.id !== tab.id && ownedTabs.has(s.id) && isEmptyShell(s.url, OUR_ORIGIN)) {
-          forgetTab(ownedTabs, owners, s.id);
-          try { await chrome.tabs.remove(s.id); } catch (e) {}
-        }
-      }
-      saveOwned();
+      await removeEmptyShellSiblings(windowId, tab.id);
       return { tabId: tab.id, url: tab.url || cmd.url, title: tab.title || '', ours: true,
                windowId };
     }
@@ -1694,6 +1691,7 @@ async function run(cmd) {
       if (tabId == null) throw new Error('dom_send needs tabId');
       await requireWhatsApp('dom_send', tabId);
       if (cmd.confirm !== true) return { tabId, sent: false, why: 'needs confirm:true — composing is not sending' };
+      await chrome.scripting.executeScript({ target: { tabId }, files: ['dom-page.js'] });
       const [res] = await chrome.scripting.executeScript({
         target: { tabId },
         func: () => {
@@ -1701,13 +1699,7 @@ async function run(cmd) {
             || document.querySelector('#main footer span[data-icon="send"]')?.closest('button')
             || document.querySelector('button[aria-label*="Send"]');
           if (!btn) return { sent: false, why: 'no send button on screen' };
-          const r = btn.getBoundingClientRect();
-          const o = { bubbles: true, cancelable: true, view: window,
-                      clientX: Math.round(r.left + r.width / 2), clientY: Math.round(r.top + r.height / 2) };
-          for (const t of ['pointerover', 'pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) {
-            const Ev = t.startsWith('pointer') ? PointerEvent : MouseEvent;
-            btn.dispatchEvent(new Ev(t, o));
-          }
+          globalThis.__diaDom.clickElement(btn);
           return { sent: true };
         },
       });
@@ -1720,6 +1712,7 @@ async function run(cmd) {
       const tabId = cmd.tabId != null ? cmd.tabId : attachedTabId;
       if (tabId == null || !cmd.title) throw new Error('dom_open_chat needs tabId and title');
       await requireWhatsApp('dom_open_chat', tabId);
+      await chrome.scripting.executeScript({ target: { tabId }, files: ['dom-page.js'] });
       const [res] = await chrome.scripting.executeScript({
         target: { tabId },
         args: [cmd.title],
@@ -1737,13 +1730,7 @@ async function run(cmd) {
             const r = el.getBoundingClientRect();
             if (r.height >= 30 && r.height <= 140 && r.width >= 200) { row = el; break; }
           }
-          const box = row.getBoundingClientRect();
-          const opts = { bubbles: true, cancelable: true, view: window,
-                         clientX: Math.round(box.left + box.width / 2), clientY: Math.round(box.top + box.height / 2) };
-          for (const t of ['pointerover', 'pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) {
-            const Ev = t.startsWith('pointer') ? PointerEvent : MouseEvent;
-            row.dispatchEvent(new Ev(t, opts));
-          }
+          const box = globalThis.__diaDom.clickElement(row);
           return { opened: true, tag: row.tagName, h: Math.round(box.height), w: Math.round(box.width) };
         },
       });

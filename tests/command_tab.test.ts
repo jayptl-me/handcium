@@ -196,5 +196,7 @@ test("background.js asks the resolver and no longer falls back to the worker's l
   expect(BACKGROUND).not.toContain("else if (lastTabId != null) attachedTabId = lastTabId;");
   // And a tab that is gone is nobody's last tab, on every removal path.
   const forgetCalls = BACKGROUND.split("forgetLastTab(").length - 1;
-  expect(forgetCalls).toBeGreaterThanOrEqual(4); // 1 definition + detachTab + onDetach + onRemoved
+  expect(forgetCalls).toBeGreaterThanOrEqual(3); // 1 definition + cleanupDetachedTab + onRemoved
+  const detachCleanupCalls = BACKGROUND.split("cleanupDetachedTab(").length - 1;
+  expect(detachCleanupCalls).toBeGreaterThanOrEqual(3); // 1 definition + detachTab + onDetach
 });
