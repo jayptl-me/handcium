@@ -11,6 +11,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/http"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -35,6 +37,40 @@ func NewAgentID() string {
 // not persisted: an id dies with its process, and a stored one would let a
 // new process release a tab it never opened.
 var AgentID = NewAgentID()
+
+// ScopedPath deliberately does not start with /request: older bridges match
+// that prefix, which would allow them to dispatch a command they cannot scope.
+const (
+	ScopedPath     = "/scoped-v1/request"
+	ScopedProtocol = "handcium.scoped.v1"
+)
+
+// ScopedURL accepts an origin, not an arbitrary URL prefix. Even a loopback
+// prefix like "/request?" could send a scoped call to an older dispatch route.
+func ScopedURL(rawURL string) (string, error) {
+	u, err := url.Parse(rawURL)
+	if err != nil || u.User != nil || u.RawPath != "" || (u.Path != "" && u.Path != "/") ||
+		strings.ContainsAny(rawURL, "?#") || u.Opaque != "" || u.Host == "" {
+		return "", fmt.Errorf("scoped commands require a plain loopback origin")
+	}
+	if bridgecommand.URLRefusal(rawURL) != "" || !bridgecommand.LoopbackHosts[strings.ToLower(u.Hostname())] {
+		return "", fmt.Errorf("refused non-loopback or non-HTTP bridge: %s", u.Hostname())
+	}
+	u.Path = ScopedPath
+	return u.String(), nil
+}
+
+// ScopedCommand keeps *all* targeting fields inside the versioned envelope.
+// Old workers auto-attach a top-level tabId before rejecting unknown types.
+func ScopedCommand(cmd map[string]any) map[string]any {
+	return map[string]any{"type": ScopedProtocol, "command": cmd}
+}
+
+// ValidOwner rejects anonymous and recovery-only identities. This is a
+// consistency check within the authenticated loopback bridge, not a login.
+func ValidOwner(agent string) bool {
+	return agent != "" && agent == strings.TrimSpace(agent) && agent != "recovered"
+}
 
 // Stamp returns a copy of cmd with agent set. It never mutates the caller's
 // map and never overwrites an agent already there.
@@ -78,7 +114,7 @@ const ExitTimeout = 1500 * time.Millisecond
 // agent is not optional: a release without an owner closes every session.
 func Payload(agent string, timeoutSeconds float64) map[string]any {
 	return map[string]any{
-		"cmd":     map[string]any{"type": "release", "agent": agent},
+		"cmd":     ScopedCommand(map[string]any{"type": "release", "agent": agent}),
 		"timeout": timeoutSeconds,
 	}
 }
@@ -88,39 +124,64 @@ func ExitPayload(agent string) map[string]any {
 	return Payload(agent, ExitTimeoutSeconds)
 }
 
-// SendExitTimeout POSTs the release for agent and never panics. It returns
-// (sent, why) exactly as Python's send does: "released", a refusal sentence,
-// "refused (HTTP n)", or "unreachable (<type>)".
+// SendExitTimeout posts once. A scoped receipt, not a successful HTTP status,
+// distinguishes confirmed cleanup from a partial or unconfirmed exit.
 func SendExitTimeout(rawURL, token, agent string, timeoutSeconds float64) (bool, string) {
+	if !ValidOwner(agent) {
+		return false, "release requires a live owner"
+	}
 	effective := timeoutSeconds
-	if effective > ExitTimeoutSeconds {
+	if !(effective >= 1e-9 && effective <= ExitTimeoutSeconds) {
 		effective = ExitTimeoutSeconds
 	}
-	if effective <= 0 {
-		effective = ExitTimeoutSeconds
-	}
-	if refused := bridgecommand.URLRefusal(rawURL); refused != "" {
-		return false, refused
+	endpoint, err := ScopedURL(rawURL)
+	if err != nil {
+		return false, err.Error()
 	}
 	body, err := json.Marshal(Payload(agent, effective))
 	if err != nil {
 		return false, fmt.Sprintf("unreachable (%s)", errTypeName(err))
 	}
-	req, err := bridgecommand.NewRequestWithToken("POST",
-		strings.TrimRight(rawURL, "/")+"/request", bytes.NewReader(body), token)
+	req, err := bridgecommand.NewRequestWithToken("POST", endpoint, bytes.NewReader(body), token)
 	if err != nil {
 		return false, fmt.Sprintf("unreachable (%s)", errTypeName(err))
 	}
 	client := bridgecommand.Client()
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	client.Timeout = time.Duration(effective * float64(time.Second))
 	resp, err := client.Do(req)
 	if err != nil {
 		return false, fmt.Sprintf("unreachable (%s)", errTypeName(err))
 	}
 	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, resp.Body)
-	if resp.StatusCode >= 400 {
+	if resp.StatusCode != http.StatusOK {
 		return false, fmt.Sprintf("refused (HTTP %d)", resp.StatusCode)
+	}
+	// HTTP 200 also carries worker errors and partial cleanup. Never turn
+	// these into a success or repeat a possibly started release.
+	var receipt struct {
+		OK             bool
+		ID             string
+		Lease          int64
+		Error          any
+		Code           any
+		ScopedProtocol string
+		Result         struct {
+			Closed         []int
+			Detached       []int
+			FailedToClose  []int
+			FailedToDetach []int
+		}
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, (1<<20)+1))
+	if err != nil || len(data) > 1<<20 || json.Unmarshal(data, &receipt) != nil ||
+		!receipt.OK || receipt.Error != nil || receipt.Code != nil || receipt.ID == "" || receipt.Lease <= 0 ||
+		receipt.ScopedProtocol != ScopedProtocol || receipt.Result.Closed == nil ||
+		receipt.Result.Detached == nil || receipt.Result.FailedToClose == nil || receipt.Result.FailedToDetach == nil {
+		return false, "scoped release unconfirmed"
+	}
+	if len(receipt.Result.FailedToClose)+len(receipt.Result.FailedToDetach) > 0 {
+		return false, "scoped release incomplete"
 	}
 	return true, "released"
 }
@@ -151,14 +212,15 @@ var (
 // RunExit is the only trigger; tests pass a recording register.
 func Arm(fn func(), register func(func())) bool {
 	armMu.Lock()
-	defer armMu.Unlock()
 	if armed {
+		armMu.Unlock()
 		return false
 	}
 	armed = true
 	exitFn = fn
+	armMu.Unlock()
 	if register != nil {
-		register(fn)
+		register(RunExit)
 	}
 	return true
 }
@@ -179,6 +241,7 @@ func Armed() bool {
 func RunExit() {
 	armMu.Lock()
 	fn := exitFn
+	exitFn = nil
 	armMu.Unlock()
 	if fn == nil {
 		return

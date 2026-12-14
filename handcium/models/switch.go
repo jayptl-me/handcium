@@ -172,14 +172,6 @@ func BridgeReady(timeout time.Duration) bool {
 	return ok && has && count > 0
 }
 
-// Attach returns a tab handle for a known tab id, or nil. Never opens a tab.
-func Attach(tabID int) Tab {
-	if tabID == 0 || !BridgeReady(500*time.Millisecond) {
-		return nil
-	}
-	return &tabdriver.Tab{ID: tabID}
-}
-
 func jsString(tab Tab, script string) (string, error) {
 	value, err := tab.JS(script)
 	if err != nil {

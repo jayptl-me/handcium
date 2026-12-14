@@ -3,6 +3,7 @@ package turn
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -29,6 +30,68 @@ type fakeTab struct {
 
 func (f *fakeTab) ID() int      { return 7 }
 func (f *fakeTab) Close() error { return nil }
+
+type claimProbe struct {
+	Driver
+	window, claimedWindow int
+	claims, activations   int
+	ensures               int
+	ensureErr, claimErr   error
+}
+
+func (d *claimProbe) EnsureWindow(context.Context) (int, error) {
+	d.ensures++
+	return d.window, d.ensureErr
+}
+
+func (d *claimProbe) Claim(_ context.Context, _ string, _ bool, window int) (Tab, int, error) {
+	d.claims++
+	if window != d.window || window <= 0 {
+		return nil, 0, errors.New("escaped managed window")
+	}
+	return &fakeTab{}, d.claimedWindow, d.claimErr
+}
+
+func (d *claimProbe) ActivateTab(context.Context, int) error {
+	d.activations++
+	return errors.New("activation unconfirmed")
+}
+
+func TestOpenNeverFallsBackToAnotherWindow(t *testing.T) {
+	for _, tc := range []struct {
+		name                string
+		driver              *claimProbe
+		claims, activations int
+	}{
+		{"old worker", &claimProbe{ensureErr: errors.New("no scoped capability")}, 0, 0},
+		{"unconfirmed window", &claimProbe{}, 0, 0},
+		{"ambiguous claim", &claimProbe{window: 9, claimedWindow: 9, claimErr: errors.New("answer lost")}, 1, 0},
+		{"wrong window", &claimProbe{window: 9, claimedWindow: 8}, 1, 0},
+		{"activation failed", &claimProbe{window: 9, claimedWindow: 9}, 1, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conv, err := Open(context.Background(), tc.driver, testSite("", false, 0), "fixture", false)
+			if conv != nil || err == nil || tc.driver.claims != tc.claims || tc.driver.activations != tc.activations {
+				t.Fatalf("conv=%v err=%v claims=%d activations=%d", conv, err, tc.driver.claims, tc.driver.activations)
+			}
+		})
+	}
+}
+
+// Per-agent lease (15 Dec 2026, P4): Open asks its (owner-scoped) driver for
+// exactly one leased window and claims into that window only - never a second
+// ensure, never the shared/first window. The activation-failure stop proves
+// the claim happened in the ensured window before any fallback could run.
+func TestOpenLeasesExactlyOneWindowForTheClaim(t *testing.T) {
+	d := &claimProbe{window: 9, claimedWindow: 9}
+	conv, err := Open(context.Background(), d, testSite("", false, 0), "fixture", false)
+	if conv != nil || err == nil {
+		t.Fatalf("conv=%v err=%v, want the activation stop", conv, err)
+	}
+	if d.ensures != 1 || d.claims != 1 || d.activations != 1 {
+		t.Fatalf("ensures=%d claims=%d activations=%d, want 1/1/1", d.ensures, d.claims, d.activations)
+	}
+}
 
 func pop(q []string, last string) (string, string) {
 	if len(q) == 0 {

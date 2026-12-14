@@ -14,8 +14,10 @@
 import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import {
+  AGENT_WINDOW_CAP,
   isClaimedWindow,
   loadClaimedWindows,
+  planAgentWindow,
   planWindowReuse,
   releaseDecision,
   releaseWindow,
@@ -499,4 +501,47 @@ test("a window that still holds a tab of ours is reused, in stored order", async
   expect(plan.reuse).toBe(win.id);
   expect(plan.kept).toEqual([win.id]);
   expect(plan.drop).toEqual([gone]);      // gone, so a dropped claim rather than a throw
+});
+
+// Per-agent window lease (15 Dec 2026, P2): one leased window per helper, cap 2.
+// `kept` is planWindowReuse's live set; `windowOwners` is the ephemeral
+// windowId -> agent map. A stale lease whose window is not kept neither
+// reuses nor counts toward the cap.
+test("planAgentWindow: the same agent reuses its own live leased window (duplicate ensure is idempotent)", () => {
+  const owners = new Map([[11, "agent-A"], [22, "agent-B"]]);
+  const first = planAgentWindow({ kept: [11, 22], windowOwners: owners, agent: "agent-A" });
+  const second = planAgentWindow({ kept: [11, 22], windowOwners: owners, agent: "agent-A" });
+  expect(first.reuse).toBe(11);
+  expect(first.create).toBe(false);
+  expect(second.reuse).toBe(11);
+});
+
+test("planAgentWindow: a second agent creates its own window while under the cap", () => {
+  const owners = new Map([[11, "agent-A"]]);
+  const got = planAgentWindow({ kept: [11], windowOwners: owners, agent: "agent-B" });
+  expect(got.reuse).toBeNull();
+  expect(got.create).toBe(true);
+  expect(got.refused).toBeFalsy();
+});
+
+test("planAgentWindow: a third helper is refused at cap 2, naming the wait", () => {
+  expect(AGENT_WINDOW_CAP).toBe(2);
+  const owners = new Map([[11, "agent-A"], [22, "agent-B"]]);
+  const got = planAgentWindow({ kept: [11, 22], windowOwners: owners, agent: "agent-C" });
+  expect(got.refused).toBe(true);
+  expect(got.create).toBe(false);
+  expect(got.reason).toContain("capacity (2)");
+  expect(got.fix).toContain("release");
+});
+
+test("planAgentWindow: a stale lease outside the kept set neither reuses nor counts toward the cap", () => {
+  // A's window is gone (not kept): A creates fresh, and the stale entry does
+  // not spend a slot that B is using.
+  const owners = new Map([[99, "agent-A"], [11, "agent-B"]]);
+  const got = planAgentWindow({ kept: [11], windowOwners: owners, agent: "agent-A" });
+  expect(got.reuse).toBeNull();
+  expect(got.create).toBe(true);
+  // C has a stale lease but the two live leases are full: still refused.
+  const full = new Map([[99, "agent-C"], [11, "agent-A"], [22, "agent-B"]]);
+  expect(planAgentWindow({ kept: [11, 22], windowOwners: full, agent: "agent-C" }).refused).toBe(true);
 });

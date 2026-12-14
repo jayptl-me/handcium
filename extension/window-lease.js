@@ -105,6 +105,41 @@ export async function planWindowReuse(chromeApi, storedIds, isOurs) {
   return { reuse: kept.length ? kept[0] : null, kept, drop };
 }
 
+/** Helper windows one worker may lease at once (15 Dec 2026, P2). */
+export const AGENT_WINDOW_CAP = 2;
+
+/**
+ * One live leased window per agent, bounded (15 Dec 2026, P2). Pure, so the
+ * allocation rule can be tested without a browser:
+ *
+ * - the agent already leases a window in `kept`: reuse it. A duplicate
+ *   ensure is therefore idempotent, never a second window;
+ * - the agent leases none and fewer than `cap` live leases exist: create;
+ * - the cap is full of other agents' live leases: refuse, naming the wait.
+ *
+ * `kept` is planWindowReuse's live set, so a lease whose window Dia has
+ * already taken back (not in `kept`) neither reuses nor spends a slot. Only
+ * leases counted here are live; windows kept alive by `recovered` tabs hold
+ * no lease until a live agent ensures one.
+ *
+ * `windowOwners` is a Map<windowId, agent>. Returns exactly one of
+ * `{reuse: windowId, create: false}`, `{reuse: null, create: true}` or
+ * `{reuse: null, create: false, refused: true, reason, fix}`.
+ */
+export function planAgentWindow({ kept = [], windowOwners = new Map(), agent, cap = AGENT_WINDOW_CAP }) {
+  const live = (windowOwners && typeof windowOwners.entries === 'function')
+    ? [...windowOwners.entries()].filter(([id]) => kept.includes(id))
+    : [];
+  if (agent) {
+    const own = live.find(([, owner]) => owner === agent);
+    if (own) return { reuse: own[0], create: false, refused: false };
+  }
+  if (live.length < cap) return { reuse: null, create: true, refused: false };
+  return { reuse: null, create: false, refused: true,
+           reason: 'window capacity (' + cap + ') reached',
+           fix: 'wait for a helper to release its window' };
+}
+
 // ~1.5 s in 250 ms steps. The live park took one second to report its start page, so 1.5 s
 // clears the observed race with half a second to spare, and stays well inside the 3 s `attach`
 // already waits for a fresh tab's URL and the 40 s poll timeout.
@@ -169,7 +204,12 @@ function allUnresolved(tabs, keptTabs) {
  * `owners` is the map `release` uses (pagehands P2): a tab this closes also loses its owner, so
  * a reused tab id cannot inherit an agent that already gave the window back.
  */
-export async function releaseWindow(chromeApi, windowId, { ownedTabs, ownedWindows, owners, ourOrigin, agent }) {
+export async function releaseWindow(chromeApi, windowId, { ownedTabs, ownedWindows, windowOwners, owners, ourOrigin, agent }) {
+  // The ephemeral per-agent lease (15 Dec 2026, P2) goes wherever the window
+  // claim goes: gone with the window, given up with a refused claim, or
+  // removed with a closed window. A window still in service for another
+  // agent keeps its claim, and its lease with it.
+  const dropLease = () => { if (windowOwners) windowOwners.delete(windowId); };
   // Whose tab is it? Since P5 (4 Dec 2026) every page hand shares ONE window, so the union is
   // no longer a safe answer to "is this window still only ours": an agent's tab sitting beside
   // another agent's would have let either one close the window and take the other's page with
@@ -192,7 +232,7 @@ export async function releaseWindow(chromeApi, windowId, { ownedTabs, ownedWindo
   try {
     win = await chromeApi.windows.get(windowId, { populate: true });
   } catch (e) {
-    ownedWindows.delete(windowId);          // the window is gone; the claim goes with it
+    ownedWindows.delete(windowId); dropLease();          // the window is gone; the claim goes with it
     return { windowRemoved: false, why: 'that window is already gone' };
   }
   let tabs = (win && win.tabs) || [];
@@ -205,7 +245,7 @@ export async function releaseWindow(chromeApi, windowId, { ownedTabs, ownedWindo
       try {
         win = await chromeApi.windows.get(windowId, { populate: true });
       } catch (e) {
-        ownedWindows.delete(windowId);
+        ownedWindows.delete(windowId); dropLease();
         return { windowRemoved: false, why: 'that window is already gone' };
       }
       tabs = (win && win.tabs) || [];
@@ -228,11 +268,11 @@ export async function releaseWindow(chromeApi, windowId, { ownedTabs, ownedWindo
       ? decision.keptTabs.filter((id) => owners.has(id)
         && owners.get(id) !== agent && owners.get(id) !== RECOVERED_OWNER)
       : [];
-    if (!sharedWith.length) ownedWindows.delete(windowId);
+    if (!sharedWith.length) { ownedWindows.delete(windowId); dropLease(); }
     return { windowRemoved: false, keptTabs: decision.keptTabs, why: decision.why,
              ...(sharedWith.length ? { sharedWith } : {}) };
   }
-  ownedWindows.delete(windowId);
+  ownedWindows.delete(windowId); dropLease();
   for (const t of tabs) forgetTab(ownedTabs, owners, t.id);
   try {
     await chromeApi.windows.remove(windowId);

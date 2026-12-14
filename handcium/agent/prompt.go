@@ -139,12 +139,22 @@ func (s *Server) conversationFor(ctx context.Context, sessionID, cwd string) (*t
 	return s.conversationForReal(ctx, sessionID, cwd)
 }
 
-func (s *Server) conversationForReal(ctx context.Context, sessionID, cwd string) (*turn.Conversation, bool, error) {
-	state := s.loadState()
+func (s *Server) touchSession(sessionID, cwd string) {
+	s.mutateState(func(state map[string]any) {
+		touchSessionState(state, sessionID, cwd)
+	})
+}
+
+func touchSessionState(state map[string]any, sessionID, cwd string) {
 	sessions := sessionsOf(state)
 	entry, _ := sessions[sessionID].(map[string]any)
 	if entry == nil {
 		entry = map[string]any{}
+	}
+	// Never adopt a pre-existing tab whose owner we cannot prove. Allocate
+	// once under the state lock before opening the first tab for a session.
+	if _, hasTab := entry["tabId"]; !hasTab && entry["tabNonce"] == nil {
+		entry["tabNonce"] = randHex(16)
 	}
 	if cwd != "" {
 		entry["cwd"] = cwd
@@ -177,45 +187,48 @@ func (s *Server) conversationForReal(ctx context.Context, sessionID, cwd string)
 	}
 	state["sessions"] = sessions
 	state["hands"] = map[string]any{"cwd": wd, "sessionId": sessionID, "updatedAt": nowUnix()}
-	s.saveState(state)
+}
 
+func (s *Server) conversationForReal(ctx context.Context, sessionID, cwd string) (*turn.Conversation, bool, error) {
+	if sessionID == "" {
+		return nil, false, errors.New("a browser conversation needs a session")
+	}
+	s.touchSession(sessionID, cwd)
+	entry := entryOf(s.loadState(), sessionID)
+	driver := s.driverFor(sessionID, entry)
+	if driver == nil {
+		return nil, false, errors.New("cannot verify the saved browser session owner; leaving the tab untouched")
+	}
 	siteID := s.SessionSite(sessionID, entry)
-	entry["site"] = siteID
 	site := s.siteFor(sessionID)
 	patience := PatienceFor(s.effortValue(sessionID, entry))
 
-	if tabID, ok := intField(entry, "tabId"); ok && s.Driver != nil {
-		conv, err := turn.Attach(ctx, s.Driver, tabID, 20.0, site, sessionID)
+	if tabID, ok := intField(entry, "tabId"); ok {
+		conv, err := turn.Attach(ctx, driver, tabID, 20.0, site, sessionID)
 		if err == nil {
 			conv.Patience = patience
-			s.saveState(state)
+			s.stateUpdate(sessionID, map[string]any{"site": siteID}, nil)
 			return conv, false, nil
 		}
 		if errors.Is(err, turn.ErrTabClosed) {
 			s.logf("tab %d is gone (%v); opening a new chat", tabID, err)
-			delete(entry, "tabId")
-			delete(entry, "spoke")
-			sessions[sessionID] = entry
-			state["sessions"] = sessions
-			conv2, oerr := turn.Open(ctx, s.Driver, site, sessionID, false)
+			conv2, oerr := turn.Open(ctx, driver, site, sessionID, false)
 			if oerr != nil {
 				return nil, true, oerr
 			}
 			conv2.Patience = patience
-			entry["tabId"] = conv2.TabID()
-			s.saveState(state)
+			s.stateUpdate(sessionID, map[string]any{"site": siteID, "tabId": conv2.TabID()}, []string{"spoke"})
 			return conv2, true, nil
 		}
 		return nil, false, err
 	}
 
-	conv2, err := turn.Open(ctx, s.Driver, site, sessionID, false)
+	conv2, err := turn.Open(ctx, driver, site, sessionID, false)
 	if err != nil {
 		return nil, false, err
 	}
 	conv2.Patience = patience
-	entry["tabId"] = conv2.TabID()
-	s.saveState(state)
+	s.stateUpdate(sessionID, map[string]any{"site": siteID, "tabId": conv2.TabID()}, nil)
 	return conv2, false, nil
 }
 
@@ -244,7 +257,7 @@ func (s *Server) compact(ctx context.Context, sessionID string, conv *turn.Conve
 		}
 		fresh = f
 	} else {
-		f, oerr := turn.Open(ctx, s.Driver, conv.Site, sessionID, false)
+		f, oerr := turn.Open(ctx, conv.Driver, conv.Site, sessionID, false)
 		if oerr != nil {
 			return false, "", fmt.Sprintf("the new chat did not accept the brief (%v)", oerr)
 		}

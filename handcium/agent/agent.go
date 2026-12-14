@@ -13,6 +13,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -56,6 +57,10 @@ type Server struct {
 	Out       io.Writer
 	StatePath string
 	Driver    turn.Driver
+
+	// T3 can multiplex sessions or resume one in a fresh process. Bind the
+	// browser driver to that session, not to the process or the current tab.
+	DriverForOwner func(owner string) turn.Driver
 
 	Catalog      func(site string) []Model
 	DefaultModel func(site string) string
@@ -210,6 +215,23 @@ func randHex(n int) string {
 }
 
 func randID(prefix string, n int) string { return prefix + randHex(n) }
+
+// driverFor scopes commands within one trusted browser, not an authentication
+// boundary. A legacy tab without a nonce must not acquire a guessed owner.
+func (s *Server) driverFor(sessionID string, entry map[string]any) turn.Driver {
+	if s.DriverForOwner == nil {
+		return s.Driver
+	}
+	nonce := strField(entry, "tabNonce")
+	if sessionID == "" || len(nonce) != 32 {
+		return nil
+	}
+	if _, err := hex.DecodeString(nonce); err != nil {
+		return nil
+	}
+	sum := sha256.Sum256([]byte(nonce + ":" + sessionID))
+	return s.DriverForOwner("acp-" + hex.EncodeToString(sum[:16]))
+}
 
 // ---- serve --------------------------------------------------------------------
 
@@ -533,8 +555,9 @@ func (s *Server) setModelOption(rid json.RawMessage, sess *Session, value string
 	}
 	s.mu.Unlock()
 	if tab == nil {
-		if tabID, ok := intField(entryOf(s.loadState(), sessionID), "tabId"); ok {
-			tab, _ = s.attachTab(ctx, tabID)
+		entry := entryOf(s.loadState(), sessionID)
+		if tabID, ok := intField(entry, "tabId"); ok {
+			tab, _ = s.attachTab(ctx, tabID, s.driverFor(sessionID, entry))
 		}
 	}
 	var got SwitchResult
@@ -563,12 +586,12 @@ func (s *Server) setModelOption(rid json.RawMessage, sess *Session, value string
 	s.update(sessionID, map[string]any{"sessionUpdate": "config_option_update", "configOptions": opts})
 }
 
-func (s *Server) attachTab(ctx context.Context, tabID int) (turn.Tab, bool) {
+func (s *Server) attachTab(ctx context.Context, tabID int, driver turn.Driver) (turn.Tab, bool) {
 	if s.AttachTab != nil {
 		return s.AttachTab(ctx, tabID)
 	}
-	if s.Driver != nil {
-		tab, err := s.Driver.Attach(ctx, tabID)
+	if driver != nil {
+		tab, err := driver.Attach(ctx, tabID)
 		if err == nil {
 			return tab, true
 		}
@@ -652,7 +675,7 @@ func (s *Server) forgetSession(sessionID string) map[string]any {
 	if chat != "" {
 		s.logf("session/close %s: chat %.8s left on the server", sessionID, chat)
 	}
-	if err := s.closeTabByID(s.baseCtx(), tabID); err != nil {
+	if err := s.closeTabByID(s.baseCtx(), tabID, s.driverFor(sessionID, entry)); err != nil {
 		s.logf("session/close %s: tab %d would not close (%v)", sessionID, tabID, err)
 		return map[string]any{"closed": false, "why": fmt.Sprintf("the tab would not close (%v)", err),
 			"tab": tabID, "chat": kept}
@@ -662,12 +685,12 @@ func (s *Server) forgetSession(sessionID string) map[string]any {
 	return map[string]any{"closed": true, "tab": tabID, "chat": kept}
 }
 
-func (s *Server) closeTabByID(ctx context.Context, tabID int) error {
+func (s *Server) closeTabByID(ctx context.Context, tabID int, driver turn.Driver) error {
 	if s.CloseTabByID != nil {
 		return s.CloseTabByID(ctx, tabID)
 	}
-	if s.Driver != nil {
-		return s.Driver.CloseTab(ctx, tabID)
+	if driver != nil {
+		return driver.CloseTab(ctx, tabID)
 	}
 	return fmt.Errorf("no tab driver wired")
 }

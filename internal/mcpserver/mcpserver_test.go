@@ -8,59 +8,71 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/jayptl-me/handcium/internal/lease"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-// fakeBridge answers /health and the list_tabs command the way the real
-// bridge does, so tool tests need no Dia.
-func fakeBridge(t *testing.T) *httptest.Server {
+// A legacy path or an outer targeting field is a test failure, even when
+// the tool itself reports an error.
+func newScopedFixture(t *testing.T, reply func(http.ResponseWriter, map[string]any)) *Server {
 	t.Helper()
-	mux := http.NewServeMux()
-	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{"pollers": 1})
-	})
-	mux.HandleFunc("/request", func(w http.ResponseWriter, r *http.Request) {
-		var payload struct {
-			Cmd map[string]any `json:"cmd"`
-		}
-		_ = json.NewDecoder(r.Body).Decode(&payload)
-		if payload.Cmd["type"] == "snapshot" {
-			// The real extension returns ref ("e<backendNodeId>") rows with
-			// no backendNodeId field; the parser must read the ref.
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"ok": true,
-				"result": map[string]any{
-					"count": 2,
-					"elements": []any{
-						map[string]any{"ref": "e22", "role": "link", "name": "Learn more"},
-						map[string]any{"ref": "e5", "role": "button", "name": "Continue"},
-					},
-				},
-			})
-			return
-		}
-		if payload.Cmd["type"] == "list_tabs" {
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"ok": true,
-				"result": []any{
-					map[string]any{"tabId": 101, "title": "Example", "url": "https://example.com"},
-				},
-			})
-			return
-		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": nil})
-	})
-	srv := httptest.NewServer(mux)
-	t.Cleanup(srv.Close)
-	return srv
+	s := New()
+	serveScoped(t, reply, s)
+	return s
 }
 
-func TestToolsListAndListPages(t *testing.T) {
-	bridge := fakeBridge(t)
-	s := New()
-	s.bridgeURL = bridge.URL
-	s.spawnBridge = func() {}
+func serveScoped(t *testing.T, reply func(http.ResponseWriter, map[string]any), clients ...*Server) {
+	t.Helper()
+	t.Setenv("DIA_BRIDGE_TOKEN", "mcp-fixture")
+	t.Setenv("DIA_WAKE", "0")
+	owners := map[string]bool{}
+	for _, s := range clients {
+		if !lease.ValidOwner(s.owner) || owners[s.owner] {
+			t.Fatal("each client needs a distinct live owner")
+		}
+		owners[s.owner] = true
+	}
+	bridge := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/health" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"last_poll_seconds_ago": 0})
+			return
+		}
+		if r.Method != http.MethodPost || r.URL.RequestURI() != lease.ScopedPath || r.Header.Get("x-bridge-token") != "mcp-fixture" {
+			t.Errorf("unexpected bridge request: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		var payload map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			t.Error(err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		cmd, _ := payload["cmd"].(map[string]any)
+		op, _ := cmd["command"].(map[string]any)
+		if len(payload) != 2 || payload["timeout"] == nil || len(cmd) != 2 || cmd["type"] != lease.ScopedProtocol ||
+			!owners[strAny(op["agent"])] {
+			t.Errorf("unexpected wire envelope: %v", payload)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		reply(w, op)
+	}))
+	t.Cleanup(bridge.Close)
+	for _, s := range clients {
+		s.bridgeURL = bridge.URL
+		s.spawnBridge = func() { t.Error("unexpected bridge spawn") }
+	}
+}
 
+func scopedSuccess(w http.ResponseWriter, result any) {
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"id": "012345abcdef", "lease": 1, "scopedProtocol": lease.ScopedProtocol, "ok": true, "result": result,
+	})
+}
+
+func connectTestClient(t *testing.T, s *Server) *mcp.ClientSession {
+	t.Helper()
 	if serverName != "handcium" {
 		t.Fatalf("serverName = %q, want %q (rename regression guard)", serverName, "handcium")
 	}
@@ -78,7 +90,39 @@ func TestToolsListAndListPages(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer cs.Close()
+	t.Cleanup(func() { _ = cs.Close() })
+	return cs
+}
+
+func TestToolsListAndListPages(t *testing.T) {
+	s := newScopedFixture(t, func(w http.ResponseWriter, op map[string]any) {
+		if op["type"] != "list_tabs" && (op["tabId"] != float64(101) || op["requireOwner"] != true) {
+			t.Errorf("missing exact owner check: %v", op)
+		}
+		switch op["type"] {
+		case "list_tabs":
+			scopedSuccess(w, []any{map[string]any{
+				"tabId": 101, "windowId": 17, "ours": true, "ownerVerified": true,
+				"title": "Example", "url": "https://example.com",
+			}})
+		case "attach", "activate_tab":
+			scopedSuccess(w, map[string]any{"tabId": 101, "ownerVerified": true})
+		case "snapshot":
+			// The extension's ref is the backend id; no backendNodeId field.
+			scopedSuccess(w, map[string]any{
+				"tabId": 101, "ownerVerified": true, "snapshotId": "012345abcdef", "count": 2,
+				"elements": []any{
+					map[string]any{"ref": "e22", "role": "link", "name": "Learn more"},
+					map[string]any{"ref": "e5", "role": "button", "name": "Continue"},
+				},
+			})
+		default:
+			t.Errorf("unexpected command: %v", op)
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	})
+	ctx := context.Background()
+	cs := connectTestClient(t, s)
 
 	listed, err := cs.ListTools(ctx, &mcp.ListToolsParams{})
 	if err != nil {
