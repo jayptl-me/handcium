@@ -41,7 +41,7 @@ func TokenState(c Config) string {
 }
 
 func binaryStep(c Config, dry bool) bool {
-	if fileExists(c.Binary) {
+	if regularFileExists(c.Binary) {
 		say(c, 1, fmt.Sprintf("binary          already there: %s", c.Binary))
 		return true
 	}
@@ -131,9 +131,23 @@ func unmergeableWhy(path, format string, parent []string) string {
 	if !isMap {
 		return fmt.Sprintf("its top level is a %s, not an object", pythonTypeName(obj))
 	}
-	for _, key := range parent {
+	for i, key := range parent {
 		next, present := node[key]
 		if !present {
+			return ""
+		}
+		if format == "toml-array" && i == len(parent)-1 {
+			arr, isArr := next.([]any)
+			if !isArr || len(arr) == 0 {
+				return fmt.Sprintf("%q holds a %s, not an array of tables, so there is nothing "+
+					"safe to merge into", key, pythonTypeName(next))
+			}
+			for _, elem := range arr {
+				if _, ok := elem.(map[string]any); !ok {
+					return fmt.Sprintf("%q holds a %s element, not a table, so there is nothing "+
+						"safe to merge into", key, pythonTypeName(elem))
+				}
+			}
 			return ""
 		}
 		nextMap, isMap := next.(map[string]any)
@@ -210,6 +224,25 @@ func entryAt(path, format string, parent []string) map[string]any {
 			return nil
 		}
 		node = m[key]
+	}
+	if format == "toml-array" {
+		arr, ok := node.([]any)
+		if !ok {
+			return nil
+		}
+		for _, elem := range arr {
+			m, ok := elem.(map[string]any)
+			if !ok || m["name"] != "dia" {
+				continue
+			}
+			if _, has := m["command"]; has {
+				return m
+			}
+			if _, has := m["type"]; has {
+				return m
+			}
+		}
+		return nil
 	}
 	m, ok := node.(map[string]any)
 	if !ok {
@@ -664,7 +697,7 @@ func repointInSpan(c Config, span string, entry map[string]any) (string, bool) {
 	for _, old := range pathsIn(entry) {
 		var repl string
 		switch baseName(old) {
-		case "python", "python.exe", "python3":
+		case "python", "python.exe", "python3", "handcium", "handcium.exe":
 			repl = c.Binary
 		case "mcp_server.py":
 			repl = "serve"
@@ -678,6 +711,17 @@ func repointInSpan(c Config, span string, entry map[string]any) (string, bool) {
 		if strings.Contains(span, quotedOld) {
 			span = strings.ReplaceAll(span, quotedOld, marshalNoEscape(repl))
 			changed = true
+		}
+		if !strings.ContainsAny(old, "'\r\n") {
+			litOld := "'" + old + "'"
+			if strings.Contains(span, litOld) {
+				litRepl := "'" + repl + "'"
+				if strings.ContainsAny(repl, "'\r\n") {
+					litRepl = marshalNoEscape(repl)
+				}
+				span = strings.ReplaceAll(span, litOld, litRepl)
+				changed = true
+			}
 		}
 	}
 	return span, changed

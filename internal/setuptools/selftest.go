@@ -113,7 +113,6 @@ func HTTPCall(c Config, cmd map[string]any, timeout time.Duration) (map[string]a
 		return nil, &CannotRun{Line: unreachableLine(c), Reason: "without the bridge"}
 	}
 	defer resp.Body.Close()
-	data, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode == 403 {
 		return nil, &CannotRun{Line: refusedTokenLine(c), Reason: "with a token the bridge refuses"}
 	}
@@ -121,9 +120,21 @@ func HTTPCall(c Config, cmd map[string]any, timeout time.Duration) (map[string]a
 		return nil, &CannotRun{Line: httpStatusLine(resp.StatusCode),
 			Reason: fmt.Sprintf("while the bridge answers HTTP %d", resp.StatusCode)}
 	}
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, &CannotRun{
+			Line:   fmt.Sprintf("could not read the bridge response (%v)", err),
+			Reason: "while reading the bridge response",
+		}
+	}
 	var m map[string]any
 	if len(bytes.TrimSpace(data)) > 0 {
-		_ = json.Unmarshal(data, &m)
+		if err := json.Unmarshal(data, &m); err != nil {
+			return nil, &CannotRun{
+				Line:   fmt.Sprintf("the bridge returned invalid JSON (%v)", err),
+				Reason: "while the bridge returns invalid JSON",
+			}
+		}
 	}
 	if m == nil {
 		m = map[string]any{}
@@ -505,15 +516,22 @@ func runChecks(c Config, results *[]bool) (stop *CannotRun) {
 	}
 	if data != "" {
 		raw, err := base64.StdEncoding.DecodeString(data)
-		if err == nil {
+		if err != nil {
+			appendOK("screenshot",
+				map[string]any{"ok": false, "error": fmt.Sprintf("invalid screenshot base64: %v", err)},
+				"")
+		} else {
 			path := c.ScreenshotPath
 			if path == "" {
 				path = "/tmp/dia-live-selftest.png"
 			}
-			_ = os.WriteFile(path, raw, 0o644)
-			appendOK("screenshot", res, fmt.Sprintf("%d bytes -> %s", len(raw), path))
-		} else {
-			appendOK("screenshot", res, "")
+			if err := os.WriteFile(path, raw, 0o644); err != nil {
+				appendOK("screenshot",
+					map[string]any{"ok": false, "error": fmt.Sprintf("could not write screenshot %s: %v", path, err)},
+					"")
+			} else {
+				appendOK("screenshot", res, fmt.Sprintf("%d bytes -> %s", len(raw), path))
+			}
 		}
 	} else {
 		appendOK("screenshot", res, "")
