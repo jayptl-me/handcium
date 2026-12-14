@@ -6,7 +6,7 @@
 // "which build is running" on 3 Dec 2026 and a live sweep contradicted the
 // code on disk. The `status` reply's `browser` field is the second,
 // shape-level way to tell them apart; this string is the first.
-const BUILD = '2026-12-11-per-tab-cdp-state';
+const BUILD = '2026-12-14-validate-web-url-schemes';
 
 // Dia Live Bridge — command channel.
 // The extension long-polls the local bridge for commands and executes them against a
@@ -34,6 +34,7 @@ import { isEmptyShell, isWebPage, pageKind, isClosableOrphan, sweepableEmpty, ti
 import { loadClaimedWindows, planWindowReuse, releaseWindow } from './window-lease.js';
 import { adoptUnattributed, forgetTab, recordOwner, tabsForRelease, unattributedFor } from './owners.js';
 import { resolveCommandTab } from './command-tab.js';
+import { isAttachableTabUrl, isListableTabUrl, validateWebUrl } from './url-guard.js';
 import {
   buildInterceptCommand,
   clearTabCapture,
@@ -164,7 +165,7 @@ async function send(method, params = {}) {
   return sendTo(attachedTabId, method, params);
 }
 
-async function attach(tabId) {
+async function attach(tabId, opts = {}) {
   if (attached.has(tabId)) { lastTabId = tabId; attachedTabId = tabId; return { tabId, already: true }; }
   // A tab created a moment ago has no URL yet: chrome.tabs.create resolves
   // before the navigation commits, so asking too early reads url '' and looks
@@ -177,7 +178,7 @@ async function attach(tabId) {
     tab = await chrome.tabs.get(tabId).catch(() => null);
     if (!tab) throw new Error('no such tab: ' + tabId);
   }
-  if (!/^(https?|file|about):/i.test(tab.url || '')) throw new Error('cannot attach to ' + (tab.url || 'unknown').slice(0, 40));
+  if (!isAttachableTabUrl(tab.url, OUR_ORIGIN, opts)) throw new Error('cannot attach to ' + (tab.url || 'unknown').slice(0, 40));
   try {
     await chrome.debugger.attach({ tabId }, '1.3');
   } catch (e) {
@@ -615,7 +616,7 @@ async function run(cmd) {
   // "No tab with given id 489952354". A caller that names a tabId is now attached
   // to that tab here, on whichever instance answered, and the command just works.
   if (cmd.tabId != null && !TAB_AGNOSTIC.has(cmd.type) && !attached.has(cmd.tabId)) {
-    await attach(cmd.tabId);
+    await attach(cmd.tabId, { allowFile: cmd.allowFile === true });
   }
   // A command that names a tab is that tab's command; one that does not is the caller's own last
   // tab, never another agent's - or a refusal when it has none (extension/command-tab.js).
@@ -654,16 +655,18 @@ async function run(cmd) {
 
     case 'list_tabs': {
       const tabs = await chrome.tabs.query({});
+      const allowFile = cmd.allowFile === true;
       return tabs
-        .filter((t) => /^(https?|file):/i.test(t.url || ''))
+        .filter((t) => isListableTabUrl(t.url, { allowFile }))
         .map((t) => ({ tabId: t.id, title: t.title, url: t.url, active: t.active, windowId: t.windowId, ours: ownedTabs.has(t.id) }));
     }
 
     // Open a tab of our own and attach to it in one step.
     case 'claim': {
+      const targetUrl = cmd.url ? validateWebUrl(cmd.url, 'claim') : SHELL_URL;
       // Background by default: an agent never takes the owner's screen unless asked.
       const tab = await chrome.tabs.create({
-        url: cmd.url || SHELL_URL,
+        url: targetUrl,
         active: cmd.active === true,
         ...(cmd.windowId != null ? { windowId: cmd.windowId } : {}),
       });
@@ -697,10 +700,11 @@ async function run(cmd) {
     // measurement that made a window look necessary only needs the tab to be front *once*
     // (`probe_parallel_tabs.py`: a tab shown once keeps running in the background).
     case 'ensure_window': {
+      const targetUrl = cmd.url ? validateWebUrl(cmd.url, 'ensure_window') : SHELL_URL;
       const plan = await pruneStaleWindows();
       if (plan.reuse != null) return { windowId: plan.reuse, reused: true };
       const win = await chrome.windows.create({
-        url: cmd.url || SHELL_URL,
+        url: targetUrl,
         focused: false,
         width: 1100,
         height: 800,
@@ -723,6 +727,7 @@ async function run(cmd) {
     // the tool refusing does. force:true is for `probe_window_cap.py`'s control and for a
     // measurement Jay has asked for — never for a normal session.
     case 'new_window': {
+      const targetUrl = cmd.url ? validateWebUrl(cmd.url, 'new_window') : SHELL_URL;
       const plan = await pruneStaleWindows();
       if (plan.kept.length >= 1 && cmd.force !== true) {
         return {
@@ -734,7 +739,7 @@ async function run(cmd) {
         };
       }
       const win = await chrome.windows.create({
-        url: cmd.url || SHELL_URL,
+        url: targetUrl,
         focused: cmd.focus === true,
         width: cmd.width || 900,
         height: cmd.height || 600,
@@ -743,7 +748,7 @@ async function run(cmd) {
       ownedWindows.add(win.id);
       if (tab) ownedTabs.add(tab.id);
       saveOwned();
-      return { windowId: win.id, tabId: tab ? tab.id : null, url: (tab && tab.url) || cmd.url };
+      return { windowId: win.id, tabId: tab ? tab.id : null, url: (tab && tab.url) || targetUrl };
     }
 
     // Close the windows we made that hold nothing but an empty page. Called when a session
@@ -896,10 +901,11 @@ async function run(cmd) {
     }
 
     case 'attach': {
+      const allowFile = cmd.allowFile === true;
       let tabId = cmd.tabId;
       if (!tabId) {
         const tabs = (await chrome.tabs.query({}))
-          .filter((t) => /^(https?|file):/i.test(t.url || '') && ownedTabs.has(t.id));
+          .filter((t) => isListableTabUrl(t.url, { allowFile }) && ownedTabs.has(t.id));
         if (!tabs.length) throw new Error('no tab of our own is open — use claim, or attach with a tabId and force:true');
         tabId = tabs[tabs.length - 1].id;
       }
@@ -908,12 +914,13 @@ async function run(cmd) {
         throw new Error('refusing to drive a tab we did not open: ' + JSON.stringify((t && (t.title || t.url)) || tabId) + ' — pass force:true only once Jay has named this tab');
       }
       clearTabCapture(tabStates, tabId);
-      const attachedNow = await attach(tabId);
+      const attachedNow = await attach(tabId, { allowFile });
       if (cmd.agent) lastTabFor.set(cmd.agent, tabId);
       return attachedNow;
     }
 
     case 'create_tab': {
+      const targetUrl = validateWebUrl(cmd.url, 'create_tab');
       await ownedReady;
       // A private tab belongs in our window, not Jay's: `chrome.tabs.create` with no windowId
       // lands in whatever window he is looking at, and `active:true` moves his selection even
@@ -937,7 +944,7 @@ async function run(cmd) {
         saveOwned();
       }
       const tab = await chrome.tabs.create({
-        url: cmd.url, active: cmd.active === true, windowId,
+        url: targetUrl, active: cmd.active === true, windowId,
       });
       ownedTabs.add(tab.id); saveOwned();
       // The tab is the caller's own (6 Dec 2026): owned, so its release can close it, and its
@@ -955,7 +962,7 @@ async function run(cmd) {
         }
       }
       saveOwned();
-      return { tabId: tab.id, url: tab.url || cmd.url, title: tab.title || '', ours: true,
+      return { tabId: tab.id, url: tab.url || targetUrl, title: tab.title || '', ours: true,
                windowId };
     }
 
@@ -1001,10 +1008,8 @@ async function run(cmd) {
       }
       const before = await chrome.tabs.get(tabId);
       if (cmd.url) {
-        let u;
-        try { u = new URL(cmd.url); } catch (e) { throw new Error('tab_go url is not a valid URL'); }
-        if (u.protocol !== 'https:' && u.protocol !== 'http:') throw new Error('tab_go opens only http and https pages');
-        await chrome.tabs.update(tabId, { url: u.href });
+        const targetUrl = validateWebUrl(cmd.url, 'tab_go');
+        await chrome.tabs.update(tabId, { url: targetUrl });
       }
       else if (cmd.action === 'reload') await chrome.tabs.reload(tabId, { bypassCache: !!cmd.hard });
       else if (cmd.action === 'back') await chrome.tabs.goBack(tabId);
@@ -1067,7 +1072,8 @@ async function run(cmd) {
       return { result: await send(cmd.method, cmd.params || {}) };
 
     case 'navigate': {
-      const r = await send('Page.navigate', { url: cmd.url });
+      const targetUrl = validateWebUrl(cmd.url, 'navigate');
+      const r = await send('Page.navigate', { url: targetUrl });
       return { frameId: r.frameId, errorText: r.errorText || null };
     }
 

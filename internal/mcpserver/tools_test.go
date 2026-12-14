@@ -515,3 +515,77 @@ func TestTakeScreenshotTool(t *testing.T) {
 		t.Fatalf("empty image data err = %q", errText)
 	}
 }
+
+func TestValidateWebURLAndNavigationSchemeGuards(t *testing.T) {
+	disallowed := []string{
+		"file:///etc/passwd",
+		"javascript:alert(1)",
+		"data:text/html,<h1>hi</h1>",
+		"chrome://settings/",
+		"chrome-extension://abcdefghijklmnop/shell.html",
+		"about:blank",
+		"about:srcdoc",
+		"ftp://example.com/file.txt",
+		"http://",
+		"https:///no-host",
+		"http://:8080/path",
+		"not a url",
+		"",
+		"   ",
+	}
+
+	t.Run("validateWebURL accepts http and https with host", func(t *testing.T) {
+		for _, raw := range []string{
+			"http://127.0.0.1:9777/health",
+			"https://example.com/path?q=1#top",
+			"  HTTPS://EXAMPLE.COM/  ",
+		} {
+			got, err := validateWebURL(raw)
+			if err != nil {
+				t.Fatalf("validateWebURL(%q) unexpected error: %v", raw, err)
+			}
+			if got == "" {
+				t.Fatalf("validateWebURL(%q) returned empty string", raw)
+			}
+		}
+	})
+
+	t.Run("new_page rejects disallowed schemes before calling bridge", func(t *testing.T) {
+		mb := newMockBridge(t)
+		s := newTestServer(t, mb)
+		cs := newTestMCPClient(t, s)
+
+		for _, bad := range disallowed {
+			mb.resetRequests()
+			errText := callToolError(t, cs, "new_page", map[string]any{"url": bad})
+			if errText == "" {
+				t.Fatalf("new_page(%q) expected error, got none", bad)
+			}
+			if reqs := mb.requests(); len(reqs) != 0 {
+				t.Fatalf("new_page(%q) sent %d bridge requests, want 0: %+v", bad, len(reqs), reqs)
+			}
+		}
+	})
+
+	t.Run("navigate_page rejects disallowed schemes before calling bridge", func(t *testing.T) {
+		mb := newMockBridge(t)
+		s := newTestServer(t, mb)
+		cs := newTestMCPClient(t, s)
+
+		for _, bad := range disallowed {
+			mb.resetRequests()
+			errText := callToolError(t, cs, "navigate_page", map[string]any{
+				"pageId": 1,
+				"type":   "url",
+				"url":    bad,
+			})
+			if errText == "" {
+				t.Fatalf("navigate_page(%q) expected error, got none", bad)
+			}
+			if reqs := mb.requests(); len(reqs) != 0 {
+				t.Fatalf("navigate_page(%q) sent %d bridge requests, want 0: %+v", bad, len(reqs), reqs)
+			}
+		}
+	})
+}
+

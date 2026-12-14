@@ -460,6 +460,14 @@ func (s *Server) claim(in claimIn) (map[string]any, error) {
 			}
 		}
 	} else {
+		var cleanURL string
+		if ptrStr(in.URL) != "" {
+			var err error
+			cleanURL, err = validateWebURL(*in.URL)
+			if err != nil {
+				return nil, err
+			}
+		}
 		sharedAny, err := s.call(map[string]any{"type": "ensure_window"}, 30)
 		if err != nil {
 			return nil, err
@@ -468,8 +476,8 @@ func (s *Server) claim(in claimIn) (map[string]any, error) {
 		if shared, ok := sharedAny.(map[string]any); ok && shared["windowId"] != nil {
 			cmd["windowId"] = intVal(shared["windowId"])
 		}
-		if ptrStr(in.URL) != "" {
-			cmd["url"] = *in.URL
+		if cleanURL != "" {
+			cmd["url"] = cleanURL
 		}
 		openedAny, err := s.call(cmd, 30)
 		if err != nil {

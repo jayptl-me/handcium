@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -357,12 +358,35 @@ type screenshotIn struct {
 	FilePath *string `json:"filePath,omitempty" jsonschema:"Save the image here instead of returning it inline"`
 }
 
+func validateWebURL(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", errors.New("url is not a valid URL")
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return "", fmt.Errorf("url is not a valid URL: %w", err)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", fmt.Errorf("only http and https URLs are allowed (got %q)", u.Scheme)
+	}
+	if u.Host == "" || u.Hostname() == "" {
+		return "", errors.New("url must include a host")
+	}
+	return u.String(), nil
+}
+
 func (s *Server) newPage(in newPageIn) (string, error) {
+	cleanURL, err := validateWebURL(in.URL)
+	if err != nil {
+		return "", err
+	}
 	timeout := in.Timeout
 	if timeout == 0 {
 		timeout = 15
 	}
-	createdAny, err := s.call(map[string]any{"type": "create_tab", "url": in.URL, "active": false}, timeout)
+	createdAny, err := s.call(map[string]any{"type": "create_tab", "url": cleanURL, "active": false}, timeout)
 	if err != nil {
 		return "", err
 	}
@@ -415,6 +439,21 @@ func (s *Server) closePage(pageID int64) (string, error) {
 }
 
 func (s *Server) navigate(in navigateIn) (string, error) {
+	typ := in.Type
+	if typ == "" {
+		typ = "url"
+	}
+	var cleanURL string
+	if typ == "url" {
+		if ptrStr(in.URL) == "" {
+			return "", errors.New("url is required when type is url")
+		}
+		var err error
+		cleanURL, err = validateWebURL(*in.URL)
+		if err != nil {
+			return "", err
+		}
+	}
 	pid, err := s.usePage(in.PageID)
 	if err != nil {
 		return "", err
@@ -424,16 +463,9 @@ func (s *Server) navigate(in navigateIn) (string, error) {
 			delete(s.uids, k)
 		}
 	}
-	typ := in.Type
-	if typ == "" {
-		typ = "url"
-	}
 	switch typ {
 	case "url":
-		if ptrStr(in.URL) == "" {
-			return "", errors.New("url is required when type is url")
-		}
-		resAny, err := s.call(map[string]any{"type": "navigate", "url": *in.URL}, 90)
+		resAny, err := s.call(map[string]any{"type": "navigate", "url": cleanURL}, 90)
 		if err != nil {
 			return "", err
 		}
