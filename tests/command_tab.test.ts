@@ -36,7 +36,6 @@ function pick(overrides = {}) {
     tabAgnostic: false,
     lastForAgent: new Map(),
     isAttached: () => true,
-    legacyLast: null,
     ...overrides,
   });
 }
@@ -61,10 +60,9 @@ test("an unnamed command resolves to the tab that caller last named", () => {
 });
 
 test("and never to another agent's tab - it is refused, not guessed", () => {
-  // This is the measured defect: A's unnamed read used to get B's tab. B is the worker's last
-  // attachment, so `legacyLast` is B's tab too - the old fallback had exactly this to offer.
+  // This is the measured defect: A's unnamed read used to get B's tab.
   const last = new Map([[AGENT_B, 20]]);
-  const got = pick({ agent: AGENT_A, lastForAgent: last, legacyLast: 20 });
+  const got = pick({ agent: AGENT_A, lastForAgent: last });
   expect(got.tabId).toBeNull();
   expect(got.refusal).toContain("names no tab");
   expect(got.refusal).toContain("claim");
@@ -95,18 +93,18 @@ test("a tab-agnostic command with no tab is not refused", () => {
 });
 
 test("a caller with no identity fails closed for non-agnostic commands", () => {
-  const got = pick({ legacyLast: 77, tabAgnostic: false });
+  const got = pick({ tabAgnostic: false });
   expect(got.tabId).toBeNull();
   expect(got.record).toBeNull();
   expect(got.refusal).not.toBeNull();
   expect(got.refusal).toContain("no agent");
 
-  const emptyAgent = pick({ agent: "", legacyLast: 77, tabAgnostic: false });
+  const emptyAgent = pick({ agent: "", tabAgnostic: false });
   expect(emptyAgent.tabId).toBeNull();
   expect(emptyAgent.refusal).not.toBeNull();
 
   // Tab-agnostic commands without an agent (e.g. status, list_tabs) still proceed without a tab.
-  const agnostic = pick({ legacyLast: 77, tabAgnostic: true });
+  const agnostic = pick({ tabAgnostic: true });
   expect(agnostic.tabId).toBeNull();
   expect(agnostic.refusal).toBeNull();
 });

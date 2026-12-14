@@ -27,7 +27,7 @@ const BUILD = '2026-12-11-per-tab-cdp-state';
 // straight into Monaco/CodeMirror), `type` (one instant Input.insertText instead
 // of per-key events) and `press` (a shortcut instead of hunting a button).
 
-import { batchRefusal, isWhatsAppUrl, needsWhatsAppPage } from './whatsapp-guard.js';
+import { batchRefusal, isWhatsAppUrl } from './whatsapp-guard.js';
 import { domActRefusal, domActBatchRefusal, isActablePage, SEND_LABEL, SEND_ICON } from './dom-act-guard.js';
 import { collectBudgetMs, commandLimitMs, frozenTabRefusal, runWithLimit, scrollSteps, scrollWaitMs } from './run-limits.js';
 import { isEmptyShell, isWebPage, pageKind, isClosableOrphan, sweepableEmpty, tidyDecision } from './page-kind.js';
@@ -625,7 +625,6 @@ async function run(cmd) {
     tabAgnostic: TAB_AGNOSTIC.has(cmd.type),
     lastForAgent: lastTabFor,
     isAttached: (id) => attached.has(id),
-    legacyLast: lastTabId,
   });
   if (pick.record) lastTabFor.set(pick.record, pick.tabId);
   attachedTabId = pick.tabId;
@@ -781,9 +780,8 @@ async function run(cmd) {
       // serves (`shell.html`), or a `chrome://start-page/<guid>` shell, which is a Chromium
       // fork's own URL and one plain Chrome cannot display. about:blank and a New Tab are
       // reported and left alone: in any browser those can be a window a person just opened.
-      // The URL is the evidence; `browser` below is reported for diagnostics only, because Dia
-      // reports a stock Chrome UA (page-kind.js; measured 3 Dec 2026).
-      const browser = /\bDia\//i.test(navigator.userAgent || '') ? 'dia' : 'chromium';
+      // The URL is the evidence, because Dia reports a stock Chrome UA (page-kind.js;
+      // measured 3 Dec 2026).
       const orphans = [];
       for (const w of await chrome.windows.getAll({ populate: true })) {
         if (ownedWindows.has(w.id)) continue;
@@ -792,7 +790,7 @@ async function run(cmd) {
         const u = tabs[0].url || '';
         if (isWebPage(u)) continue;
         orphans.push({ windowId: w.id, tabId: tabs[0].id, url: u, focused: !!w.focused,
-                       kind: pageKind(u, OUR_ORIGIN), closable: isClosableOrphan(u, OUR_ORIGIN, browser) });
+                       kind: pageKind(u, OUR_ORIGIN), closable: isClosableOrphan(u, OUR_ORIGIN) });
       }
       if (cmd.orphans === true) {
         for (const o of orphans) {
@@ -803,7 +801,7 @@ async function run(cmd) {
             const again = await chrome.windows.get(o.windowId, { populate: true });
             const now = again.tabs || [];
             if ((now[0] && (now[0].url || '')) !== o.url) continue;
-            if (!tidyDecision({ focused: !!again.focused, tabCount: now.length, url: o.url }, OUR_ORIGIN, browser)) continue;
+            if (!tidyDecision({ focused: !!again.focused, tabCount: now.length, url: o.url }, OUR_ORIGIN)) continue;
             forgetTab(ownedTabs, owners, o.tabId);
             saveOwned();
             await chrome.windows.remove(o.windowId);
@@ -1721,8 +1719,7 @@ async function run(cmd) {
     case 'dom_open_chat': {
       const tabId = cmd.tabId != null ? cmd.tabId : attachedTabId;
       if (tabId == null || !cmd.title) throw new Error('dom_open_chat needs tabId and title');
-      const tab = await chrome.tabs.get(tabId);
-      if (!/^https:\/\/web\.whatsapp\.com\//.test(tab.url || '')) throw new Error('dom_open_chat is for web.whatsapp.com only');
+      await requireWhatsApp('dom_open_chat', tabId);
       const [res] = await chrome.scripting.executeScript({
         target: { tabId },
         args: [cmd.title],

@@ -27,11 +27,10 @@
  * @param {boolean} input.tabAgnostic     true for commands that never need a tab (status, claim…)
  * @param {Map}     input.lastForAgent    agent id -> the tab that agent last named on this worker
  * @param {function} input.isAttached     tab id -> is a debugger attached to it right now
- * @param {number|null} input.legacyLast  the worker's last attached tab, for callers with no identity
  * @returns {{tabId: number|null, record: string|null, refusal: string|null}}
  *   `record` is the agent whose last tab must now be this one; `refusal` is a sentence, never a guess.
  */
-export function resolveCommandTab({ tabId, agent, tabAgnostic, lastForAgent, isAttached, legacyLast }) {
+export function resolveCommandTab({ tabId, agent, tabAgnostic, lastForAgent, isAttached }) {
   const who = typeof agent === 'string' && agent ? agent : '';
 
   // A named tab is that tab's command, whoever sent it. The name is the caller's own claim; the
@@ -53,7 +52,7 @@ export function resolveCommandTab({ tabId, agent, tabAgnostic, lastForAgent, isA
     };
   }
 
-  // No identity: fail closed for non-agnostic commands instead of falling back to legacyLast.
+  // No identity: fail closed for non-agnostic commands instead of guessing another tab.
   if (tabAgnostic) return { tabId: null, record: null, refusal: null };
   return {
     tabId: null,
