@@ -406,8 +406,18 @@ func (s *Server) closePage(pageID int64) (string, error) {
 	}
 	if s.attachedTab != nil && *s.attachedTab == tabID {
 		s.attachedTab = nil
+	}
+	if s.current != nil && *s.current == pageID {
 		s.current = nil
 	}
+	prefix := fmt.Sprintf("%d_", pageID)
+	for k := range s.uids {
+		if strings.HasPrefix(k, prefix) {
+			delete(s.uids, k)
+		}
+	}
+	delete(s.netIDs, pageID)
+	delete(s.consoleIDs, pageID)
 	delete(s.tabToPage, tabID)
 	delete(s.pages, pageID)
 	delete(s.activated, tabID)
@@ -597,6 +607,15 @@ func (s *Server) drag(in dragIn) (string, error) {
 	return out + nl2(suf), nil
 }
 
+func unwrapEvalArg(a any) any {
+	if m, ok := a.(map[string]any); ok && len(m) == 1 {
+		if v, has := m["value"]; has {
+			return v
+		}
+	}
+	return a
+}
+
 func (s *Server) evaluate(in evaluateIn) (string, error) {
 	pid, err := s.usePage(in.PageID)
 	if err != nil {
@@ -608,10 +627,12 @@ func (s *Server) evaluate(in evaluateIn) (string, error) {
 	args := in.Args
 	var value any
 	var uidArg map[string]any
-	for _, a := range args {
+	uidIdx := -1
+	for i, a := range args {
 		if m, ok := a.(map[string]any); ok {
 			if _, has := m["uid"]; has {
 				uidArg = m
+				uidIdx = i
 				break
 			}
 		}
@@ -621,18 +642,26 @@ func (s *Server) evaluate(in evaluateIn) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		value, err = s.callOnElement(backend, fmt.Sprintf("function(){ return (%s)(this); }", in.Function), nil)
+		if len(args) == 1 {
+			value, err = s.callOnElement(backend, fmt.Sprintf("function(){ return (%s)(this); }", in.Function), nil)
+		} else {
+			otherArgs := make([]any, 0, len(args)-1)
+			for i, a := range args {
+				if i == uidIdx {
+					continue
+				}
+				otherArgs = append(otherArgs, unwrapEvalArg(a))
+			}
+			wrapper := fmt.Sprintf("function(...a){ a.splice(%d, 0, this); return (%s)(...a); }", uidIdx, in.Function)
+			value, err = s.callOnElement(backend, wrapper, otherArgs)
+		}
 		if err != nil {
 			return "", err
 		}
 	} else {
 		plain := make([]any, len(args))
 		for i, a := range args {
-			if m, ok := a.(map[string]any); ok {
-				plain[i] = m["value"]
-			} else {
-				plain[i] = a
-			}
+			plain[i] = unwrapEvalArg(a)
 		}
 		plainJSON, _ := json.Marshal(plain)
 		expr := fmt.Sprintf("(%s)(...%s)", in.Function, plainJSON)
@@ -701,7 +730,7 @@ func (s *Server) screenshot(in screenshotIn) (*mcp.CallToolResult, any, error) {
 	}
 	raw, err := base64.StdEncoding.DecodeString(data)
 	if err != nil {
-		raw = []byte(data)
+		return nil, nil, fmt.Errorf("invalid screenshot base64 data: %w", err)
 	}
 	if ptrStr(in.FilePath) != "" {
 		if err := os.WriteFile(*in.FilePath, raw, 0o644); err != nil {

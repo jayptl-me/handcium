@@ -80,6 +80,65 @@ func TestPageLifecycleTools(t *testing.T) {
 			t.Fatalf("close_page(99) err = %q, want unknown pageId 99", errText)
 		}
 	})
+
+	t.Run("close_page cleans per-page uids, netIDs, consoleIDs, and current", func(t *testing.T) {
+		mb := newMockBridge(t)
+		mb.setTabs(
+			map[string]any{"tabId": 101, "title": "First", "url": "https://first.test"},
+			map[string]any{"tabId": 202, "title": "Second", "url": "https://second.test"},
+		)
+		mb.onCmd("close_tab", func(cmd map[string]any) map[string]any {
+			mb.setTabs(map[string]any{"tabId": 101, "title": "First", "url": "https://first.test"})
+			return map[string]any{"ok": true, "result": nil}
+		})
+
+		s := newTestServer(t, mb)
+		cs := newTestMCPClient(t, s)
+		_ = callToolText(t, cs, "list_pages", nil)
+
+		// Select page 2 while attachedTab points to tab 101 (different tab).
+		cur := int64(2)
+		att := int64(101)
+		s.current = &cur
+		s.attachedTab = &att
+		s.uids["1_1"] = 11
+		s.uids["2_1"] = 21
+		s.uids["2_2"] = 22
+		s.netIDs[1] = []string{"req-1"}
+		s.netIDs[2] = []string{"req-2"}
+		s.consoleIDs[1] = []map[string]any{{"text": "c1"}}
+		s.consoleIDs[2] = []map[string]any{{"text": "c2"}}
+
+		_ = callToolText(t, cs, "close_page", map[string]any{"pageId": 2})
+
+		if s.current != nil {
+			t.Fatalf("s.current = %v, want nil after closing current page", *s.current)
+		}
+		if s.attachedTab == nil || *s.attachedTab != 101 {
+			t.Fatalf("s.attachedTab = %v, want 101 preserved", s.attachedTab)
+		}
+		if _, has := s.uids["2_1"]; has {
+			t.Fatalf("s.uids[2_1] was not deleted")
+		}
+		if _, has := s.uids["2_2"]; has {
+			t.Fatalf("s.uids[2_2] was not deleted")
+		}
+		if s.uids["1_1"] != 11 {
+			t.Fatalf("s.uids[1_1] = %v, want 11 preserved", s.uids["1_1"])
+		}
+		if _, has := s.netIDs[2]; has {
+			t.Fatalf("s.netIDs[2] was not deleted")
+		}
+		if len(s.netIDs[1]) != 1 {
+			t.Fatalf("s.netIDs[1] was unexpectedly modified: %v", s.netIDs[1])
+		}
+		if _, has := s.consoleIDs[2]; has {
+			t.Fatalf("s.consoleIDs[2] was not deleted")
+		}
+		if len(s.consoleIDs[1]) != 1 {
+			t.Fatalf("s.consoleIDs[1] was unexpectedly modified: %v", s.consoleIDs[1])
+		}
+	})
 }
 
 func TestNavigatePageTool(t *testing.T) {
@@ -385,6 +444,55 @@ func TestEvaluateScriptTool(t *testing.T) {
 		t.Fatalf("eval expression = %v", evalCmds)
 	}
 
+	// Plain JSON objects are preserved intact (only single-key {"value": ...} is unwrapped)
+	mb.resetRequests()
+	_ = callToolText(t, cs, "evaluate_script", map[string]any{
+		"pageId":   1,
+		"function": "(a, b, c) => [a, b, c]",
+		"args": []any{
+			map[string]any{"foo": "bar"},
+			map[string]any{"value": 1, "extra": 2},
+			map[string]any{"value": 3},
+		},
+	})
+	evalCmds = mb.cmdsOfType("eval")
+	if len(evalCmds) != 1 || strAny(evalCmds[0]["expression"]) != `((a, b, c) => [a, b, c])(...[{"foo":"bar"},{"extra":2,"value":1},3])` {
+		t.Fatalf("plain object eval expression = %v", evalCmds)
+	}
+
+	// uid arg with extra args forwards all arguments in order
+	mb.resetRequests()
+	out = callToolText(t, cs, "evaluate_script", map[string]any{
+		"pageId":   1,
+		"function": "(prefix, el, opts) => prefix + el.textContent + opts.suffix",
+		"args": []any{
+			"pre:",
+			map[string]any{"uid": "1_1"},
+			map[string]any{"suffix": "!"},
+		},
+	})
+	if !strings.Contains(out, `"result":"Learn more"`) {
+		t.Fatalf("multi-arg uid evaluate_script = %q", out)
+	}
+	fnCalls := mb.cdpCalls("Runtime.callFunctionOn")
+	if len(fnCalls) != 1 {
+		t.Fatalf("Runtime.callFunctionOn calls = %d, want 1", len(fnCalls))
+	}
+	decl := strAny(fnCalls[0]["functionDeclaration"])
+	if !strings.Contains(decl, "splice(1, 0, this)") {
+		t.Fatalf("functionDeclaration = %q, want splice(1, 0, this)", decl)
+	}
+	callArgs, _ := fnCalls[0]["arguments"].([]any)
+	if len(callArgs) != 2 {
+		t.Fatalf("Runtime.callFunctionOn arguments = %v, want 2 extra args", callArgs)
+	}
+	arg0, _ := callArgs[0].(map[string]any)
+	arg1, _ := callArgs[1].(map[string]any)
+	arg1Val, _ := arg1["value"].(map[string]any)
+	if strAny(arg0["value"]) != "pre:" || strAny(arg1Val["suffix"]) != "!" {
+		t.Fatalf("Runtime.callFunctionOn arguments = %v, want [pre:, {suffix:!}]", callArgs)
+	}
+
 	// uid arg
 	out = callToolText(t, cs, "evaluate_script", map[string]any{
 		"pageId":   1,
@@ -513,5 +621,13 @@ func TestTakeScreenshotTool(t *testing.T) {
 	})
 	if errText := callToolError(t, cs, "take_screenshot", map[string]any{"pageId": 1}); !strings.Contains(errText, "no image data") {
 		t.Fatalf("empty image data err = %q", errText)
+	}
+
+	// 5. invalid base64 image data error
+	mb.onCDP("Page.captureScreenshot", func(params map[string]any) map[string]any {
+		return cdpOK(map[string]any{"data": "!!!not-valid-base64!!!"})
+	})
+	if errText := callToolError(t, cs, "take_screenshot", map[string]any{"pageId": 1}); !strings.Contains(errText, "base64") {
+		t.Fatalf("invalid base64 err = %q, want base64 decode error", errText)
 	}
 }

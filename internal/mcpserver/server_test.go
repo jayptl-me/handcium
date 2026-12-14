@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"math"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -547,24 +549,93 @@ func TestMouseAndPressKey(t *testing.T) {
 	if err := s.pressKey("Control+Shift+a"); err != nil {
 		t.Fatalf("pressKey(Control+Shift+a) failed: %v", err)
 	}
+	// Literal "+" key -> modifiers = 0, base = "+", text = "+"
+	if err := s.pressKey("+"); err != nil {
+		t.Fatalf("pressKey(+) failed: %v", err)
+	}
+	// Shift++" -> modifiers = 8, base = "+", text = "+"
+	if err := s.pressKey("Shift++"); err != nil {
+		t.Fatalf("pressKey(Shift++) failed: %v", err)
+	}
+	// Shift+A -> modifiers = 8, base = "A", code = 'A', text = "A"
+	if err := s.pressKey("Shift+A"); err != nil {
+		t.Fatalf("pressKey(Shift+A) failed: %v", err)
+	}
 
 	keyCalls := mb.cdpCalls("Input.dispatchKeyEvent")
-	if len(keyCalls) != 6 {
-		t.Fatalf("key calls = %d, want 6", len(keyCalls))
+	if len(keyCalls) != 12 {
+		t.Fatalf("key calls = %d, want 12", len(keyCalls))
 	}
 	if strAny(keyCalls[0]["type"]) != "keyDown" || strAny(keyCalls[1]["type"]) != "keyUp" ||
 		intVal(keyCalls[0]["windowsVirtualKeyCode"]) != 13 || strAny(keyCalls[0]["text"]) != "\r" {
 		t.Fatalf("Enter events = %v, %v", keyCalls[0], keyCalls[1])
 	}
-	if intVal(keyCalls[2]["windowsVirtualKeyCode"]) != int64('a') || strAny(keyCalls[2]["text"]) != "a" {
+	if intVal(keyCalls[2]["windowsVirtualKeyCode"]) != int64('A') || strAny(keyCalls[2]["text"]) != "a" {
 		t.Fatalf("single rune event = %v", keyCalls[2])
 	}
-	if intVal(keyCalls[4]["modifiers"]) != 10 {
-		t.Fatalf("Control+Shift+a modifiers = %v, want 10", keyCalls[4]["modifiers"])
+	if intVal(keyCalls[4]["modifiers"]) != 10 || intVal(keyCalls[4]["windowsVirtualKeyCode"]) != int64('A') {
+		t.Fatalf("Control+Shift+a event = %v, want modifiers=10 vk='A'", keyCalls[4])
 	}
 	if _, hasText := keyCalls[4]["text"]; hasText {
 		t.Fatalf("Control+Shift+a unexpectedly set text = %v", keyCalls[4]["text"])
 	}
+	if strAny(keyCalls[6]["key"]) != "+" || intVal(keyCalls[6]["modifiers"]) != 0 ||
+		intVal(keyCalls[6]["windowsVirtualKeyCode"]) != int64('+') || strAny(keyCalls[6]["text"]) != "+" {
+		t.Fatalf("+ event = %v", keyCalls[6])
+	}
+	if strAny(keyCalls[8]["key"]) != "+" || intVal(keyCalls[8]["modifiers"]) != 8 ||
+		intVal(keyCalls[8]["windowsVirtualKeyCode"]) != int64('+') || strAny(keyCalls[8]["text"]) != "+" {
+		t.Fatalf("Shift++ event = %v", keyCalls[8])
+	}
+	if strAny(keyCalls[10]["key"]) != "A" || intVal(keyCalls[10]["modifiers"]) != 8 ||
+		intVal(keyCalls[10]["windowsVirtualKeyCode"]) != int64('A') || strAny(keyCalls[10]["text"]) != "A" {
+		t.Fatalf("Shift+A event = %v", keyCalls[10])
+	}
+}
+
+func TestBridgeToken(t *testing.T) {
+	t.Run("trims whitespace from DIA_BRIDGE_TOKEN", func(t *testing.T) {
+		t.Setenv("DIA_BRIDGE_TOKEN", "  secret-token \n\t")
+		t.Setenv("DIA_BRIDGE_TOKEN_PATH", "")
+		t.Setenv("DIA_BRIDGE_TOKEN_FILE", "")
+		if got := bridgeToken(); got != "secret-token" {
+			t.Fatalf("bridgeToken() = %q, want %q", got, "secret-token")
+		}
+	})
+
+	t.Run("whitespace-only DIA_BRIDGE_TOKEN falls back to DIA_BRIDGE_TOKEN_PATH before DIA_BRIDGE_TOKEN_FILE", func(t *testing.T) {
+		dir := t.TempDir()
+		pathFile := filepath.Join(dir, "path.token")
+		fileFile := filepath.Join(dir, "file.token")
+		if err := os.WriteFile(pathFile, []byte("  from-path \n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(fileFile, []byte("from-file\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("DIA_BRIDGE_TOKEN", "   \n\t ")
+		t.Setenv("DIA_BRIDGE_TOKEN_PATH", pathFile)
+		t.Setenv("DIA_BRIDGE_TOKEN_FILE", fileFile)
+
+		if got := bridgeToken(); got != "from-path" {
+			t.Fatalf("bridgeToken() = %q, want %q", got, "from-path")
+		}
+	})
+
+	t.Run("falls back to DIA_BRIDGE_TOKEN_FILE when DIA_BRIDGE_TOKEN_PATH is unset", func(t *testing.T) {
+		dir := t.TempDir()
+		fileFile := filepath.Join(dir, "file.token")
+		if err := os.WriteFile(fileFile, []byte("  from-file \n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("DIA_BRIDGE_TOKEN", "")
+		t.Setenv("DIA_BRIDGE_TOKEN_PATH", "")
+		t.Setenv("DIA_BRIDGE_TOKEN_FILE", fileFile)
+
+		if got := bridgeToken(); got != "from-file" {
+			t.Fatalf("bridgeToken() = %q, want %q", got, "from-file")
+		}
+	})
 }
 
 func TestPureHelpers(t *testing.T) {

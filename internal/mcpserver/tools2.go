@@ -224,16 +224,7 @@ func (s *Server) registerRest(srv *mcp.Server) {
 		})
 
 	mcp.AddTool(srv, &mcp.Tool{Name: "dia_detach", Description: "Detach from the page and clear the debug banner.\n\nNot part of chrome-devtools-mcp. Call it when you are done so the user can open DevTools on that tab again."},
-		s.textTool(func() (string, error) {
-			s.attachedTab = nil
-			s.current = nil
-			s.uids = map[string]int64{}
-			_, err := s.call(map[string]any{"type": "detach"}, 20)
-			if err != nil {
-				return "", err
-			}
-			return "detached", nil
-		}))
+		s.textTool(s.callDetachLocked))
 
 	mcp.AddTool(srv, &mcp.Tool{Name: "dia_dom", Description: "Drive a tab WITHOUT the debugger, for tabs where attach fails (WhatsApp Web, or any tab another extension's frame is in). Runs the extension's dom_<action> command."},
 		func(_ context.Context, _ *mcp.CallToolRequest, in domIn) (*mcp.CallToolResult, any, error) {
@@ -491,9 +482,6 @@ func (s *Server) claim(in claimIn) (map[string]any, error) {
 }
 
 func (s *Server) release(includeRecovered bool) (map[string]any, error) {
-	s.attachedTab = nil
-	s.current = nil
-	s.uids = map[string]int64{}
 	borrowed := s.window
 	cmd := map[string]any{"type": "release"}
 	if includeRecovered {
@@ -506,6 +494,9 @@ func (s *Server) release(includeRecovered bool) (map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
+	s.attachedTab = nil
+	s.current = nil
+	s.uids = map[string]int64{}
 	res, _ := resAny.(map[string]any)
 	out := map[string]any{"closed": intList(res["closed"])}
 	if unattributed := intList(res["unattributed"]); len(unattributed) > 0 {
@@ -530,12 +521,12 @@ func (s *Server) release(includeRecovered bool) (map[string]any, error) {
 }
 
 func (s *Server) callDetachLocked() (string, error) {
-	s.attachedTab = nil
-	s.current = nil
-	s.uids = map[string]int64{}
 	if _, err := s.call(map[string]any{"type": "detach"}, 20); err != nil {
 		return "", err
 	}
+	s.attachedTab = nil
+	s.current = nil
+	s.uids = map[string]int64{}
 	return "detached", nil
 }
 
