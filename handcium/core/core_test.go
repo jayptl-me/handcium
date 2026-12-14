@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -275,6 +276,292 @@ func TestNativeRoutingAndFallback(t *testing.T) {
 	if v := broken.ReadFile("a.txt", 1, 10); v != nil || broken.FellBack != 1 {
 		t.Fatalf("broken read = %v fell=%d", v, broken.FellBack)
 	}
+}
+
+func decodeJSONPayload(t *testing.T, raw string) any {
+	t.Helper()
+	var v any
+	if err := json.Unmarshal([]byte(raw), &v); err != nil {
+		t.Fatalf("json.Unmarshal(%q): %v", raw, err)
+	}
+	return v
+}
+
+func TestNativeJSONHandlingBugs(t *testing.T) {
+	caps := map[string]any{
+		"fs":       map[string]any{"readTextFile": true, "writeTextFile": true},
+		"terminal": true,
+	}
+	workdir := t.TempDir()
+
+	t.Run("readFile out-of-range startLine does not panic", func(t *testing.T) {
+		n := NewNative(func(method string, params map[string]any, limit time.Duration) (any, error) {
+			return decodeJSONPayload(t, `{"content": "one\ntwo\nthree\n"}`), nil
+		}, caps, "s1", workdir, nil)
+
+		got := n.ReadFile("a.txt", 10, 5)
+		if got == nil {
+			t.Fatalf("expected routed result, got nil")
+		}
+		if got["ok"] != true || got["content"] != "" || got["lines"] != 0 || got["total_lines"] != 3 {
+			t.Fatalf("out-of-range read = %v, want ok=true content=\"\" lines=0 total_lines=3", got)
+		}
+	})
+
+	t.Run("readFile null content falls back instead of returning <nil>", func(t *testing.T) {
+		n := NewNative(func(method string, params map[string]any, limit time.Duration) (any, error) {
+			return decodeJSONPayload(t, `{"content": null}`), nil
+		}, caps, "s1", workdir, nil)
+
+		got := n.ReadFile("a.txt", 1, 10)
+		if got != nil {
+			t.Fatalf("expected nil fallback for null content, got %v", got)
+		}
+		if n.FellBack != 1 || n.Routed != 0 {
+			t.Fatalf("routed=%d fell=%d, want 0/1", n.Routed, n.FellBack)
+		}
+	})
+
+	t.Run("writeFile null result succeeds without fallback", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			raw  string
+		}{
+			{name: "envelope result null", raw: `{"result": null}`},
+			{name: "unwrapped null", raw: `null`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				n := NewNative(func(method string, params map[string]any, limit time.Duration) (any, error) {
+					return decodeJSONPayload(t, tc.raw), nil
+				}, caps, "s1", workdir, nil)
+
+				got := n.WriteFile("b.txt", "hello")
+				if got == nil || got["ok"] != true || got["bytes"] != 5 {
+					t.Fatalf("writeFile(%s) = %v, want ok=true bytes=5", tc.name, got)
+				}
+				if n.Routed != 1 || n.FellBack != 0 {
+					t.Fatalf("routed=%d fell=%d, want 1/0", n.Routed, n.FellBack)
+				}
+			})
+		}
+	})
+
+	t.Run("runCommand float64(0) exitCode reports ok=true", func(t *testing.T) {
+		n := NewNative(func(method string, params map[string]any, limit time.Duration) (any, error) {
+			switch method {
+			case TermCreate:
+				return decodeJSONPayload(t, `{"terminalId": "t1"}`), nil
+			case TermWait:
+				return decodeJSONPayload(t, `{"exitCode": 0}`), nil
+			case TermOutput:
+				return decodeJSONPayload(t, `{"output": "ok\n", "truncated": false}`), nil
+			case TermRelease:
+				return decodeJSONPayload(t, `null`), nil
+			}
+			return nil, nil
+		}, caps, "s1", workdir, nil)
+
+		got := n.RunCommand("echo ok", 5)
+		if got == nil || got["ok"] != true {
+			t.Fatalf("runCommand float64(0) = %v, want ok=true", got)
+		}
+	})
+
+	t.Run("intArg invalid string returns fallback and trims valid numeric strings", func(t *testing.T) {
+		if got := intArg(map[string]any{"start_line": "abc"}, "start_line", 42); got != 42 {
+			t.Fatalf("intArg invalid string = %d, want fallback 42", got)
+		}
+		if got := intArg(map[string]any{"start_line": ""}, "start_line", 42); got != 42 {
+			t.Fatalf("intArg empty string = %d, want fallback 42", got)
+		}
+		if got := intArg(map[string]any{"start_line": " 12 "}, "start_line", 42); got != 12 {
+			t.Fatalf("intArg padded string = %d, want 12", got)
+		}
+		if got := intArg(map[string]any{"start_line": int64(7)}, "start_line", 42); got != 7 {
+			t.Fatalf("intArg int64 = %d, want 7", got)
+		}
+	})
+}
+
+func TestNativeCapabilitiesSummaryAndEdgeCases(t *testing.T) {
+	// Capabilities extraction
+	if got := Capabilities(nil); len(got) != 0 {
+		t.Fatalf("Capabilities(nil) = %v, want empty map", got)
+	}
+	if got := Capabilities(map[string]any{"other": true}); len(got) != 0 {
+		t.Fatalf("Capabilities(missing) = %v, want empty map", got)
+	}
+	if got := Capabilities(map[string]any{"clientCapabilities": "not-a-map"}); len(got) != 0 {
+		t.Fatalf("Capabilities(non-map) = %v, want empty map", got)
+	}
+	wantCaps := map[string]any{"terminal": true, "fs": map[string]any{"readTextFile": true}}
+	if got := Capabilities(map[string]any{"clientCapabilities": wantCaps}); got["terminal"] != true {
+		t.Fatalf("Capabilities(valid) = %v, want terminal=true", got)
+	}
+
+	caps := map[string]any{
+		"fs":       map[string]any{"readTextFile": true, "writeTextFile": true},
+		"terminal": true,
+	}
+	workdir := t.TempDir()
+
+	// Empty Summary and unknown Can family
+	fresh := NewNative(nil, nil, "s1", workdir, nil)
+	if fresh.Summary() != "" {
+		t.Fatalf("fresh Summary() = %q, want empty", fresh.Summary())
+	}
+	if fresh.Can("unknown") {
+		t.Fatal("Can(unknown) must be false")
+	}
+
+	// ask with nil Request logs and falls back for read, write, and runCommand
+	var logs []string
+	nilReq := NewNative(nil, caps, "s1", workdir, func(msg string) { logs = append(logs, msg) })
+	if got := nilReq.ReadFile("a.txt", 1, 10); got != nil {
+		t.Fatalf("nil Request ReadFile = %v, want nil", got)
+	}
+	if got := nilReq.WriteFile("a.txt", "hi"); got != nil {
+		t.Fatalf("nil Request WriteFile = %v, want nil", got)
+	}
+	if got := nilReq.RunCommand("echo hi", 5); got != nil {
+		t.Fatalf("nil Request RunCommand = %v, want nil", got)
+	}
+	if nilReq.FellBack != 3 || len(logs) != 3 {
+		t.Fatalf("nil Request fell=%d logs=%v, want 3/3", nilReq.FellBack, logs)
+	}
+	if !strings.Contains(nilReq.Summary(), "0 call(s) through the client, 3 fell back") {
+		t.Fatalf("nilReq Summary = %q", nilReq.Summary())
+	}
+
+	// ask with JSON-RPC error object falls back
+	rpcErr := NewNative(func(method string, params map[string]any, limit time.Duration) (any, error) {
+		return decodeJSONPayload(t, `{"error": {"code": -32000, "message": "denied"}}`), nil
+	}, caps, "s1", workdir, nil)
+	if got := rpcErr.WriteFile("a.txt", "hi"); got != nil || rpcErr.FellBack != 1 {
+		t.Fatalf("rpc error WriteFile = %v fell=%d, want nil/1", got, rpcErr.FellBack)
+	}
+	if got := rpcErr.ReadFile("a.txt", 1, 5); got != nil || rpcErr.FellBack != 2 {
+		t.Fatalf("rpc error ReadFile = %v fell=%d, want nil/2", got, rpcErr.FellBack)
+	}
+
+	// readFile edge cases: empty file, negative startLine, non-string content, non-map payload
+	t.Run("readFile empty file and negative startLine", func(t *testing.T) {
+		n := NewNative(func(method string, params map[string]any, limit time.Duration) (any, error) {
+			return decodeJSONPayload(t, `{"content": ""}`), nil
+		}, caps, "s1", workdir, nil)
+		got := n.ReadFile("empty.txt", -5, 10)
+		if got == nil || got["ok"] != true || got["content"] != "" || got["lines"] != 0 || got["total_lines"] != 0 || got["start_line"] != 1 {
+			t.Fatalf("empty file read = %v", got)
+		}
+	})
+
+	t.Run("readFile non-string content and non-map payload fall back", func(t *testing.T) {
+		for _, raw := range []string{`{"content": 123}`, `"plain-string"`} {
+			n := NewNative(func(method string, params map[string]any, limit time.Duration) (any, error) {
+				return decodeJSONPayload(t, raw), nil
+			}, caps, "s1", workdir, nil)
+			if got := n.ReadFile("a.txt", 1, 10); got != nil || n.FellBack != 1 {
+				t.Fatalf("readFile(%s) = %v fell=%d, want nil/1", raw, got, n.FellBack)
+			}
+		}
+	})
+
+	// runCommand edge cases: non-zero exitCode, nil exitCode, int64(0), non-map TermOutput
+	t.Run("runCommand exit codes and non-map output", func(t *testing.T) {
+		cases := []struct {
+			name     string
+			waitResp any
+			wantOK   bool
+		}{
+			{name: "float64 non-zero", waitResp: decodeJSONPayload(t, `{"exitCode": 2}`), wantOK: false},
+			{name: "nil exitCode", waitResp: decodeJSONPayload(t, `{"exitCode": null}`), wantOK: false},
+			{name: "int64 zero", waitResp: map[string]any{"exitCode": int64(0)}, wantOK: true},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				n := NewNative(func(method string, params map[string]any, limit time.Duration) (any, error) {
+					switch method {
+					case TermCreate:
+						return decodeJSONPayload(t, `{"terminalId": "t1"}`), nil
+					case TermWait:
+						return tc.waitResp, nil
+					case TermOutput:
+						return decodeJSONPayload(t, `{"output": "out", "truncated": true}`), nil
+					case TermRelease:
+						return decodeJSONPayload(t, `null`), nil
+					}
+					return nil, nil
+				}, caps, "s1", workdir, nil)
+				got := n.RunCommand("echo hi", 5)
+				if got == nil || got["ok"] != tc.wantOK || got["truncated"] != true {
+					t.Fatalf("runCommand(%s) = %v, want ok=%v", tc.name, got, tc.wantOK)
+				}
+			})
+		}
+
+		// Non-map TermOutput falls back
+		n := NewNative(func(method string, params map[string]any, limit time.Duration) (any, error) {
+			switch method {
+			case TermCreate:
+				return decodeJSONPayload(t, `{"terminalId": "t1"}`), nil
+			case TermWait:
+				return decodeJSONPayload(t, `{"exitCode": 0}`), nil
+			case TermOutput:
+				return decodeJSONPayload(t, `"not-a-map"`), nil
+			case TermRelease:
+				return decodeJSONPayload(t, `null`), nil
+			}
+			return nil, nil
+		}, caps, "s1", workdir, nil)
+		if got := n.RunCommand("echo hi", 5); got != nil || n.FellBack != 1 {
+			t.Fatalf("non-map TermOutput = %v fell=%d, want nil/1", got, n.FellBack)
+		}
+	})
+
+	// CallContext routing for read_file, write_file, run_command, nil args, unknown tool
+	t.Run("CallContext routes all tools and handles nil args", func(t *testing.T) {
+		n := NewNative(func(method string, params map[string]any, limit time.Duration) (any, error) {
+			switch method {
+			case FSRead:
+				return decodeJSONPayload(t, `{"content": "l1\nl2\nl3\n"}`), nil
+			case FSWrite:
+				return decodeJSONPayload(t, `{"result": null}`), nil
+			case TermCreate:
+				return decodeJSONPayload(t, `{"terminalId": "t1"}`), nil
+			case TermWait:
+				return decodeJSONPayload(t, `{"exitCode": 0}`), nil
+			case TermOutput:
+				return decodeJSONPayload(t, `{"output": "ok\n", "truncated": false}`), nil
+			case TermRelease:
+				return decodeJSONPayload(t, `null`), nil
+			}
+			return nil, nil
+		}, caps, "s1", workdir, nil)
+		hctx := hands.WithContext(context.Background(), workdir, "s1")
+
+		gotRead := n.CallContext(hctx, "read_file", map[string]any{
+			"path": "a.txt", "start_line": " 2 ", "max_lines": "bad",
+		})
+		if gotRead == nil || gotRead["ok"] != true || gotRead["content"] != "l2\nl3" || gotRead["start_line"] != 2 {
+			t.Fatalf("CallContext read_file = %v", gotRead)
+		}
+		gotWrite := n.CallContext(hctx, "write_file", map[string]any{"path": "b.txt", "content": "abc"})
+		if gotWrite == nil || gotWrite["ok"] != true || gotWrite["bytes"] != 3 {
+			t.Fatalf("CallContext write_file = %v", gotWrite)
+		}
+		gotRun := n.CallContext(hctx, "run_command", map[string]any{"command": "echo ok", "timeout_s": float64(15)})
+		if gotRun == nil || gotRun["ok"] != true || gotRun["stdout"] != "ok\n" {
+			t.Fatalf("CallContext run_command = %v", gotRun)
+		}
+		if got := n.CallContext(hctx, "unknown_tool", nil); got != nil {
+			t.Fatalf("CallContext unknown = %v, want nil", got)
+		}
+		// Nil arguments map does not panic and applies defaults
+		gotNilArgs := n.CallContext(hctx, "read_file", nil)
+		if gotNilArgs == nil || gotNilArgs["ok"] != true || gotNilArgs["start_line"] != 1 {
+			t.Fatalf("CallContext nil args read_file = %v, want ok=true start_line=1", gotNilArgs)
+		}
+	})
 }
 
 func TestNativeConfinementGates(t *testing.T) {
