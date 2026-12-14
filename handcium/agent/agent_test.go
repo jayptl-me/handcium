@@ -579,6 +579,9 @@ func TestConversationForRealConcurrentStateUpdatePreservesEntries(t *testing.T) 
 	if entryB == nil || entryB["site"] != "claude" || entryB["model"] != "sonnet-5-5" {
 		t.Fatalf("sess_b entry lost or overwritten: %v", entryB)
 	}
+	if _, hasHands := state["hands"]; hasHands {
+		t.Fatalf("state[\"hands\"] must not be written: %v", state["hands"])
+	}
 }
 
 func TestCurrentModelReadsStoredEntry(t *testing.T) {

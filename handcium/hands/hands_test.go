@@ -2,11 +2,15 @@ package hands
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 func testCtx(t *testing.T) (context.Context, string) {
@@ -263,4 +267,270 @@ func TestStepDoneRejectsTraversalAndSymlinks(t *testing.T) {
 			t.Fatalf("%s was modified: %q", p, string(data))
 		}
 	}
+}
+
+func TestWorkingDirFailsClosedWithoutBinding(t *testing.T) {
+	dir := t.TempDir()
+	statePath := filepath.Join(dir, "state.json")
+	if err := os.WriteFile(statePath, []byte(`{"hands":{"cwd":"`+dir+`","sessionId":"legacy"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HANDCIUM_STATE_PATH", statePath)
+	SetWorkingDir("")
+	SetSession("")
+
+	if wd, err := WorkingDir(context.Background()); err == nil {
+		t.Fatalf("WorkingDir(unbound) = %q, want error (must not read state.json)", wd)
+	}
+}
+
+func TestRelatedFoldersRejectEmptySession(t *testing.T) {
+	dir := t.TempDir()
+	sibling := t.TempDir()
+	relPath := filepath.Join(dir, "related.json")
+	t.Setenv("HANDCIUM_RELATED_PATH", relPath)
+	SetWorkingDir("")
+	SetSession("")
+
+	// Context has a directory but empty session ID.
+	ctxNoSess := WithContext(context.Background(), dir, "")
+	res := AddRelatedFolder(ctxNoSess, sibling, "spec")
+	if res["ok"] != false {
+		t.Fatalf("AddRelatedFolder with empty session = %v, want ok=false", res)
+	}
+	if _, err := os.Stat(relPath); !os.IsNotExist(err) {
+		t.Fatalf("related.json must not be created on empty session")
+	}
+
+	res = DropRelatedFolder(ctxNoSess, sibling)
+	if res["ok"] != false {
+		t.Fatalf("DropRelatedFolder with empty session = %v, want ok=false", res)
+	}
+	if _, err := os.Stat(relPath); !os.IsNotExist(err) {
+		t.Fatalf("related.json must remain absent after DropRelatedFolder with empty session")
+	}
+
+	// Bound session A can add sibling; session B cannot read inside sibling.
+	ctxA := WithContext(context.Background(), dir, "sess-A")
+	ctxB := WithContext(context.Background(), dir, "sess-B")
+	if err := os.WriteFile(filepath.Join(sibling, "spec.txt"), []byte("hello"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if addRes := AddRelatedFolder(ctxA, sibling, "spec"); addRes["ok"] != true {
+		t.Fatalf("AddRelatedFolder(sess-A) = %v, want ok=true", addRes)
+	}
+	if _, err := ResolveRead(ctxA, filepath.Join(sibling, "spec.txt")); err != nil {
+		t.Fatalf("ResolveRead(sess-A, sibling) err = %v, want nil", err)
+	}
+	if _, err := ResolveRead(ctxB, filepath.Join(sibling, "spec.txt")); err == nil {
+		t.Fatal("ResolveRead(sess-B, sibling) must be refused")
+	}
+}
+
+func TestAllowMainAndGrantsSessionAndDirScoped(t *testing.T) {
+	repoA := t.TempDir()
+	repoB := t.TempDir()
+	allowPath := filepath.Join(t.TempDir(), "state", "allow.json")
+	t.Setenv("HANDCIUM_ALLOW_PATH", allowPath)
+	t.Setenv("HANDCIUM_SESSION_ID", "")
+	t.Setenv("HANDCIUM_CWD", "")
+
+	// Missing session/cwd fails with exit code 2.
+	if code := AllowMain(context.Background(), []string{"--write"}); code != 2 {
+		t.Fatalf("AllowMain(missing session/cwd) = %d, want 2", code)
+	}
+
+	// Seed an expired grant and a valid grant for another session.
+	if err := os.MkdirAll(filepath.Dir(allowPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	seed := map[string]allowGrant{
+		"expired-sess": {CWD: repoA, Expires: float64(time.Now().Add(-10 * time.Minute).Unix()), Allow: []string{"write"}},
+		"other-sess":   {CWD: repoB, Expires: float64(time.Now().Add(10 * time.Minute).Unix()), Allow: []string{"run"}},
+	}
+	seedBytes, _ := json.Marshal(seed)
+	if err := os.WriteFile(allowPath, seedBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Grant write to sess-A in repoA.
+	if code := AllowMain(context.Background(), []string{"--session", "sess-A", "--cwd", repoA, "--minutes", "15", "--write"}); code != 0 {
+		t.Fatalf("AllowMain(sess-A) = %d, want 0", code)
+	}
+
+	// Check file mode is 0o600 and expired entry was pruned while other-sess was preserved.
+	st, err := os.Stat(allowPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Mode().Perm() != 0o600 {
+		t.Fatalf("allow.json perm = %o, want 0600", st.Mode().Perm())
+	}
+	table := readAllowTable(allowPath)
+	if _, ok := table["expired-sess"]; ok {
+		t.Fatal("expired-sess should have been pruned")
+	}
+	if _, ok := table["other-sess"]; !ok {
+		t.Fatal("other-sess valid grant should have been preserved")
+	}
+
+	ctxAInA := WithContext(context.Background(), repoA, "sess-A")
+	ctxBInA := WithContext(context.Background(), repoA, "sess-B")
+	ctxAInB := WithContext(context.Background(), repoB, "sess-A")
+	ctxEmptySess := WithContext(context.Background(), repoA, "")
+
+	// Session A in repoA can write_file via tunnel.
+	res, err := CallTool(ctxAInA, "write_file", map[string]any{"path": "ok.txt", "content": "from-A"}, true)
+	if err != nil || res["ok"] != true {
+		t.Fatalf("sess-A write_file in repoA = %v err %v, want ok=true", res, err)
+	}
+
+	// Session B in repoA is denied even for the same directory, and refusal message has exact command.
+	res, err = CallTool(ctxBInA, "write_file", map[string]any{"path": "nope.txt", "content": "from-B"}, true)
+	if err != nil || res["ok"] != false || res["needs_human"] != true {
+		t.Fatalf("sess-B write_file in repoA = %v err %v, want refused", res, err)
+	}
+	errMsg, _ := res["error"].(string)
+	wantCmd := "handcium hands allow --session sess-B --cwd "
+	if !strings.Contains(errMsg, wantCmd) || !strings.Contains(errMsg, "--minutes 15 --write") {
+		t.Fatalf("refusal message = %q, want %q and --minutes 15 --write", errMsg, wantCmd)
+	}
+
+	// Session A in repoB is denied (cwd mismatch).
+	if grants := AllowGrants(ctxAInB); grants != nil {
+		t.Fatalf("AllowGrants(sess-A in repoB) = %v, want nil", grants)
+	}
+
+	// Empty session fails closed.
+	if grants := AllowGrants(ctxEmptySess); grants != nil {
+		t.Fatalf("AllowGrants(empty session) = %v, want nil", grants)
+	}
+}
+
+func TestConcurrentBoundMCPServersIsolateDirectories(t *testing.T) {
+	withMode(t, "safe")
+	dirA := t.TempDir()
+	dirB := t.TempDir()
+	allowPath := filepath.Join(t.TempDir(), "allow.json")
+	t.Setenv("HANDCIUM_ALLOW_PATH", allowPath)
+	t.Setenv("HANDCIUM_STATE_PATH", filepath.Join(t.TempDir(), "state.json"))
+
+	if err := os.WriteFile(filepath.Join(dirA, "id.txt"), []byte("project-A"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dirB, "id.txt"), []byte("project-B"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Grant run to both sessions for their respective dirs so we can also test run_command/Gate.
+	if code := AllowMain(context.Background(), []string{"--session", "sess-A", "--cwd", dirA, "--run"}); code != 0 {
+		t.Fatalf("AllowMain(sess-A) = %d", code)
+	}
+	if code := AllowMain(context.Background(), []string{"--session", "sess-B", "--cwd", dirB, "--run"}); code != 0 {
+		t.Fatalf("AllowMain(sess-B) = %d", code)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	startClient := func(sessionID, cwd string) *mcp.ClientSession {
+		t.Helper()
+		srv, err := NewServer(ServerConfig{SessionID: sessionID, CWD: cwd})
+		if err != nil {
+			t.Fatalf("NewServer(%s): %v", sessionID, err)
+		}
+		t1, t2 := mcp.NewInMemoryTransports()
+		if _, err := srv.Connect(ctx, t1, nil); err != nil {
+			t.Fatalf("srv.Connect(%s): %v", sessionID, err)
+		}
+		client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "0.1.0"}, nil)
+		cs, err := client.Connect(ctx, t2, nil)
+		if err != nil {
+			t.Fatalf("client.Connect(%s): %v", sessionID, err)
+		}
+		t.Cleanup(func() { _ = cs.Close() })
+		return cs
+	}
+
+	clientA := startClient("sess-A", dirA)
+	clientB := startClient("sess-B", dirB)
+
+	realA, _ := realPath(dirA)
+	realB, _ := realPath(dirB)
+
+	var wg sync.WaitGroup
+	for i := 0; i < 6; i++ {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			res, err := clientA.CallTool(ctx, &mcp.CallToolParams{
+				Name:      "read_file",
+				Arguments: map[string]any{"path": "id.txt"},
+			})
+			if err != nil || res.IsError {
+				t.Errorf("clientA read_file err=%v isError=%v", err, res != nil && res.IsError)
+				return
+			}
+			txt := res.Content[0].(*mcp.TextContent).Text
+			if !strings.Contains(txt, "project-A") || strings.Contains(txt, "project-B") {
+				t.Errorf("clientA read_file got %q, want project-A", txt)
+			}
+			// Cross-directory read must be refused.
+			cross, err := clientA.CallTool(ctx, &mcp.CallToolParams{
+				Name:      "read_file",
+				Arguments: map[string]any{"path": filepath.Join(dirB, "id.txt")},
+			})
+			if err != nil || !cross.IsError {
+				t.Errorf("clientA cross-dir read must fail: err=%v res=%+v", err, cross)
+			}
+			// run_command must execute in dirA.
+			runRes, err := clientA.CallTool(ctx, &mcp.CallToolParams{
+				Name:      "run_command",
+				Arguments: map[string]any{"command": "pwd"},
+			})
+			if err != nil || runRes.IsError {
+				t.Errorf("clientA pwd err=%v isError=%v", err, runRes != nil && runRes.IsError)
+				return
+			}
+			if !strings.Contains(runRes.Content[0].(*mcp.TextContent).Text, realA) {
+				t.Errorf("clientA pwd = %q, want %s", runRes.Content[0].(*mcp.TextContent).Text, realA)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			res, err := clientB.CallTool(ctx, &mcp.CallToolParams{
+				Name:      "read_file",
+				Arguments: map[string]any{"path": "id.txt"},
+			})
+			if err != nil || res.IsError {
+				t.Errorf("clientB read_file err=%v isError=%v", err, res != nil && res.IsError)
+				return
+			}
+			txt := res.Content[0].(*mcp.TextContent).Text
+			if !strings.Contains(txt, "project-B") || strings.Contains(txt, "project-A") {
+				t.Errorf("clientB read_file got %q, want project-B", txt)
+			}
+			// Gate must reject command referencing dirA from session B.
+			runRes, err := clientB.CallTool(ctx, &mcp.CallToolParams{
+				Name:      "run_command",
+				Arguments: map[string]any{"command": "cat " + filepath.Join(realA, "id.txt")},
+			})
+			if err != nil || !runRes.IsError {
+				t.Errorf("clientB cross-dir cat must be refused by Gate: err=%v res=%+v", err, runRes)
+			}
+			// run_command must execute in dirB.
+			pwdRes, err := clientB.CallTool(ctx, &mcp.CallToolParams{
+				Name:      "run_command",
+				Arguments: map[string]any{"command": "pwd"},
+			})
+			if err != nil || pwdRes.IsError {
+				t.Errorf("clientB pwd err=%v isError=%v", err, pwdRes != nil && pwdRes.IsError)
+				return
+			}
+			if !strings.Contains(pwdRes.Content[0].(*mcp.TextContent).Text, realB) {
+				t.Errorf("clientB pwd = %q, want %s", pwdRes.Content[0].(*mcp.TextContent).Text, realB)
+			}
+		}()
+	}
+	wg.Wait()
 }

@@ -167,8 +167,8 @@ func ctxSession(ctx context.Context) string {
 	return ""
 }
 
-// WorkingDir is this thread's folder when one was set, else the value the
-// agent records in state.json.
+// WorkingDir is this thread's bound folder, or an explicit error if no
+// directory is bound to the context or process.
 func WorkingDir(ctx context.Context) (string, error) {
 	if cwd := sessionFrom(ctx).CWD; cwd != "" {
 		return cwd, nil
@@ -176,31 +176,7 @@ func WorkingDir(ctx context.Context) (string, error) {
 	if v := fallbackCWD.Load(); v != nil && v.(string) != "" {
 		return v.(string), nil
 	}
-	data, err := os.ReadFile(StatePath())
-	if err != nil {
-		if os.IsNotExist(err) {
-			return "", fmt.Errorf("no state.json yet: send one message in the T3 thread first, so the agent can record which project this is")
-		}
-		return "", err
-	}
-	var st struct {
-		Hands struct {
-			CWD string `json:"cwd"`
-		} `json:"hands"`
-	}
-	if err := json.Unmarshal(data, &st); err != nil {
-		return "", fmt.Errorf("state.json could not be read (%v)", err)
-	}
-	cwd := st.Hands.CWD
-	if cwd == "" {
-		return "", fmt.Errorf("state.json has no usable cwd (%q)", cwd)
-	}
-	if r, err := realPath(cwd); err == nil {
-		if s, err := os.Stat(r); err == nil && s.IsDir() {
-			return r, nil
-		}
-	}
-	return "", fmt.Errorf("state.json has no usable cwd (%q)", cwd)
+	return "", fmt.Errorf("no working directory bound for this session: pass --session and --cwd (or set HANDCIUM_SESSION_ID and HANDCIUM_CWD)")
 }
 
 // realPath is os.path.realpath: symlinks resolved for the existing prefix,
@@ -308,6 +284,9 @@ func relatedRowFor(ctx context.Context) *relatedRow {
 }
 
 func saveRelated(session, cwd string, folders []string) {
+	if session == "" {
+		return
+	}
 	t := relatedTable()
 	t[session] = relatedRow{CWD: cwd, Folders: folders, At: float64(time.Now().UnixMicro()) / 1e6}
 	data, err := json.MarshalIndent(t, "", " ")
@@ -368,6 +347,10 @@ func ResolveRead(ctx context.Context, path string) (string, error) {
 func AddRelatedFolder(ctx context.Context, path, why string) map[string]any {
 	raw := strings.TrimSpace(path)
 	fail := func(msg string) map[string]any { return map[string]any{"ok": false, "error": msg} }
+	session := ctxSession(ctx)
+	if session == "" {
+		return fail("no session bound for this context")
+	}
 	if raw == "" {
 		return fail("name the folder to add in `path`")
 	}
@@ -409,6 +392,10 @@ func AddRelatedFolder(ctx context.Context, path, why string) map[string]any {
 
 // DropRelatedFolder removes one related folder from this thread.
 func DropRelatedFolder(ctx context.Context, path string) map[string]any {
+	session := ctxSession(ctx)
+	if session == "" {
+		return map[string]any{"ok": false, "error": "no session bound for this context"}
+	}
 	raw := strings.TrimSpace(path)
 	if raw == "" {
 		return map[string]any{"ok": false, "error": "name the folder to drop in `path`"}
@@ -450,25 +437,52 @@ func Related(ctx context.Context) map[string]any {
 	return map[string]any{"ok": true, "project": root, "folders": RelatedFolders(ctx), "read_only": true, "max": RelatedMax}
 }
 
-// AllowGrants is what a fresh tunnel grant unlocks, or nothing. Fails
-// closed: missing, unreadable, expired or other-folder grants grant nil.
-func AllowGrants(ctx context.Context) map[string]bool {
-	data, err := os.ReadFile(AllowPath())
+type allowGrant struct {
+	CWD     string   `json:"cwd"`
+	Expires float64  `json:"expires"`
+	Allow   []string `json:"allow"`
+}
+
+func readAllowTable(path string) map[string]allowGrant {
+	root, err := os.OpenRoot(filepath.Dir(path))
 	if err != nil {
+		return map[string]allowGrant{}
+	}
+	defer root.Close()
+	data, err := root.ReadFile(filepath.Base(path))
+	if err != nil {
+		return map[string]allowGrant{}
+	}
+	var table map[string]allowGrant
+	if json.Unmarshal(data, &table) != nil || table == nil {
+		return map[string]allowGrant{}
+	}
+	return table
+}
+
+// AllowGrants is what a fresh tunnel grant unlocks for the bound session and
+// working directory, or nothing. Fails closed: empty session, missing,
+// unreadable, expired, or other-folder grants grant nil.
+func AllowGrants(ctx context.Context) map[string]bool {
+	session := ctxSession(ctx)
+	if session == "" {
 		return nil
 	}
-	var g struct {
-		CWD     string   `json:"cwd"`
-		Expires float64  `json:"expires"`
-		Allow   []string `json:"allow"`
-	}
-	if json.Unmarshal(data, &g) != nil {
+	table := readAllowTable(AllowPath())
+	g, ok := table[session]
+	if !ok {
 		return nil
 	}
 	if g.Expires < float64(time.Now().UnixMicro())/1e6 {
 		return nil
 	}
-	named, _ := realPath(g.CWD)
+	if strings.TrimSpace(g.CWD) == "" {
+		return nil
+	}
+	named, err := realPath(g.CWD)
+	if err != nil {
+		return nil
+	}
 	root, err := WorkingDir(ctx)
 	if err != nil {
 		return nil

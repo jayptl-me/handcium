@@ -172,14 +172,7 @@ func (s *Server) conversationForReal(ctx context.Context, sessionID, cwd string)
 				}
 			}
 		}
-		// hands.py has no idea which thread it serves: the last turn's
-		// directory wins in the shared state file.
-		wd := strField(entry, "cwd")
-		if wd == "" {
-			wd, _ = os.Getwd()
-		}
 		state["sessions"] = sessions
-		state["hands"] = map[string]any{"cwd": wd, "sessionId": sessionID, "updatedAt": nowUnix()}
 	})
 
 	site := s.siteByID(siteID)
