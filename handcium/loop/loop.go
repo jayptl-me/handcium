@@ -69,7 +69,7 @@ var Tools = map[string]ToolInfo{
 	"notify_phone":        {"other", "Phone: {text}", "Send one line to Jay's phone"},
 	"add_related_folder":  {"other", "Add a folder to read: {path}", "Read a folder outside the project"},
 	"related":             {"read", "List related folders", "See the folders you may read outside the project"},
-	"drop_related_folder": {"read", "Drop a related folder: {path}", "Stop reading a folder"},
+	"drop_related_folder": {"other", "Drop a related folder: {path}", "Stop reading a folder"},
 	"step_for_you":        {"other", "Step for you: {command}", "Hand a human-only step to Jay"},
 	"step_done":           {"other", "Step {step_id} is done", "Mark a step for you as done"},
 	"waiting_steps":       {"read", "Waiting steps", "List the steps still waiting on Jay"},
@@ -712,6 +712,15 @@ func stopped(ctx context.Context, shouldStop func() bool) bool {
 	return shouldStop != nil && shouldStop()
 }
 
+func isExtraTool(name string, extra []ExtraTool) bool {
+	for _, t := range extra {
+		if t.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
 // Run is one user turn, start to finish.
 func Run(ctx context.Context, conv Conv, task string, opts Options) (Result, error) {
 	emit := opts.Emit
@@ -781,8 +790,10 @@ func Run(ctx context.Context, conv Conv, task string, opts Options) (Result, err
 			if args == nil {
 				args = map[string]any{}
 			}
+			info, isBuiltin := Tools[name]
+			isExtra := isExtraTool(name, opts.Extra)
 			kind := "other"
-			if info, ok := Tools[name]; ok {
+			if isBuiltin && !isExtra {
 				kind = info.Kind
 			}
 			callID := randID("call_", 5)
@@ -817,7 +828,7 @@ func Run(ctx context.Context, conv Conv, task string, opts Options) (Result, err
 			}
 
 			allowed := Permission{Allowed: true}
-			if kind == "edit" || kind == "execute" || name == "add_related_folder" {
+			if !(isBuiltin && !isExtra && info.Kind == "read") {
 				if opts.RequestPermission == nil {
 					allowed = Permission{Allowed: false}
 				} else {

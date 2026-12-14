@@ -264,3 +264,115 @@ func TestStepDoneRejectsTraversalAndSymlinks(t *testing.T) {
 		}
 	}
 }
+
+type fakeLanes struct {
+	spawned []string
+}
+
+func (f *fakeLanes) Spawn(_ context.Context, task, _ string) map[string]any {
+	f.spawned = append(f.spawned, task)
+	return map[string]any{"ok": true, "lane": "lane-1"}
+}
+func (f *fakeLanes) Lanes(context.Context) map[string]any                    { return map[string]any{"ok": true} }
+func (f *fakeLanes) LaneRead(context.Context, string) map[string]any         { return map[string]any{"ok": true} }
+func (f *fakeLanes) LaneWait(context.Context, string, float64) map[string]any { return map[string]any{"ok": true} }
+
+func TestTunnelGrantParityForAllGatedTools(t *testing.T) {
+	wantGrants := map[string]string{
+		"write_file":          "write",
+		"edit_file":           "write",
+		"run_command":         "run",
+		"box":                 "run",
+		"ask_t3":              "write",
+		"notify_phone":        "run",
+		"add_related_folder":  "write",
+		"drop_related_folder": "write",
+		"step_for_you":        "write",
+		"step_done":           "write",
+		"spawn_lane":          "run",
+	}
+	if len(TunnelAsks) != len(wantGrants) {
+		t.Fatalf("len(TunnelAsks) = %d, want %d", len(TunnelAsks), len(wantGrants))
+	}
+	for tool, want := range wantGrants {
+		if got := TunnelAsks[tool]; got != want {
+			t.Fatalf("TunnelAsks[%q] = %q, want %q", tool, got, want)
+		}
+	}
+
+	ctx, _ := testCtx(t)
+	sibling := t.TempDir()
+	if res := AddRelatedFolder(ctx, sibling, "compare"); res["ok"] != true {
+		t.Fatalf("seed related folder failed: %v", res)
+	}
+
+	origNotify := NotifySend
+	origLanes := LanesImpl
+	origSent := phoneSent.Load()
+	phoneSent.Store(0)
+	t.Cleanup(func() {
+		NotifySend = origNotify
+		LanesImpl = origLanes
+		phoneSent.Store(origSent)
+	})
+	notifyCalls := 0
+	NotifySend = func(text string) map[string]any {
+		notifyCalls++
+		return map[string]any{"ok": true, "sent": true}
+	}
+	lanes := &fakeLanes{}
+	LanesImpl = lanes
+
+	cases := []struct {
+		name      string
+		need      string
+		wrongFlag string
+		rightFlag string
+		args      map[string]any
+	}{
+		{"ask_t3", "write", "--run", "--write", map[string]any{"what": "sync box", "detail": "run import"}},
+		{"step_for_you", "write", "--run", "--write", map[string]any{"command": "echo hi", "expect": "hi"}},
+		{"drop_related_folder", "write", "--run", "--write", map[string]any{"path": sibling}},
+		{"notify_phone", "run", "--write", "--run", map[string]any{"text": "hello"}},
+		{"spawn_lane", "run", "--write", "--run", map[string]any{"task": "check build"}},
+	}
+
+	// 1. Without any grant: every one of the 5 tools must be refused.
+	for _, tc := range cases {
+		res, err := CallTool(ctx, tc.name, tc.args, true)
+		if err != nil || res["ok"] != false || res["needs_human"] != true {
+			t.Fatalf("tunnel %s without grant = %v err %v", tc.name, res, err)
+		}
+	}
+	if notifyCalls != 0 || len(lanes.spawned) != 0 {
+		t.Fatalf("refused tunnel calls had side effects: notify=%d lanes=%v", notifyCalls, lanes.spawned)
+	}
+
+	// 2. With only the wrong grant: still refused.
+	for _, tc := range cases {
+		if code := AllowMain(ctx, []string{"--minutes", "15", tc.wrongFlag}); code != 0 {
+			t.Fatalf("AllowMain(%s) = %d", tc.wrongFlag, code)
+		}
+		res, err := CallTool(ctx, tc.name, tc.args, true)
+		if err != nil || res["ok"] != false || res["needs_human"] != true {
+			t.Fatalf("tunnel %s with wrong grant (%s) = %v err %v", tc.name, tc.wrongFlag, res, err)
+		}
+	}
+
+	// 3. With the required grant: each tool succeeds.
+	for _, tc := range cases {
+		if code := AllowMain(ctx, []string{"--minutes", "15", tc.rightFlag}); code != 0 {
+			t.Fatalf("AllowMain(%s) = %d", tc.rightFlag, code)
+		}
+		res, err := CallTool(ctx, tc.name, tc.args, true)
+		if err != nil || res["ok"] != true {
+			t.Fatalf("tunnel %s with %s grant = %v err %v", tc.name, tc.need, res, err)
+		}
+	}
+	if notifyCalls == 0 {
+		t.Fatal("notify_phone did not invoke NotifySend when granted")
+	}
+	if len(lanes.spawned) != 1 || lanes.spawned[0] != "check build" {
+		t.Fatalf("spawn_lane calls = %v, want [check build]", lanes.spawned)
+	}
+}

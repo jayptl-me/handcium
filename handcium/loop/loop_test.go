@@ -175,9 +175,23 @@ func TestRunAskT3EndsTurn(t *testing.T) {
 	conv := &fakeConv{replies: []string{
 		`TOOL {"name": "ask_t3", "arguments": {"what": "sync to mini-arm"}}`,
 	}}
-	res, err := Run(ctx, conv, "needs the box", Options{Protocol: true, Emit: func(map[string]any) {}})
+	asked := 0
+	res, err := Run(ctx, conv, "needs the box", Options{
+		Protocol: true,
+		RequestPermission: func(callID, title, kind string, args map[string]any, name string) Permission {
+			asked++
+			if name != "ask_t3" || kind != "other" {
+				t.Fatalf("permission name/kind = %s/%s", name, kind)
+			}
+			return Permission{Allowed: true}
+		},
+		Emit: func(map[string]any) {},
+	})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if asked != 1 {
+		t.Fatalf("asked = %d, want 1", asked)
 	}
 	if res.Outcome != "asking" || !strings.HasPrefix(res.Text, "ASKING T3: sync to mini-arm") {
 		t.Fatalf("res = %+v", res)
@@ -350,5 +364,157 @@ func TestDoToolRouterConfinementGates(t *testing.T) {
 	}
 	if got := router.calls[1].args["path"]; got != filepath.Join(realDir, "b.txt") {
 		t.Fatalf("routed write path = %v, want %q", got, filepath.Join(realDir, "b.txt"))
+	}
+}
+
+func TestRunGatedToolsRequirePermission(t *testing.T) {
+	if got := Tools["drop_related_folder"].Kind; got != "other" {
+		t.Fatalf("drop_related_folder kind = %q, want other", got)
+	}
+
+	ctx, dir := testCtx(t)
+	if err := os.WriteFile(filepath.Join(dir, "note.txt"), []byte("ok\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sibling := t.TempDir()
+
+	gatedCalls := []struct {
+		name string
+		line string
+	}{
+		{"ask_t3", `TOOL {"name": "ask_t3", "arguments": {"what": "sync"}}`},
+		{"notify_phone", `TOOL {"name": "notify_phone", "arguments": {"text": "ping"}}`},
+		{"step_for_you", `TOOL {"name": "step_for_you", "arguments": {"command": "echo hi", "expect": "hi"}}`},
+		{"step_done", `TOOL {"name": "step_done", "arguments": {"step_id": "20261211-060000-abcdef", "result": "ok"}}`},
+		{"spawn_lane", `TOOL {"name": "spawn_lane", "arguments": {"task": "check logs"}}`},
+		{"add_related_folder", `TOOL {"name": "add_related_folder", "arguments": {"path": "` + sibling + `", "why": "read"}}`},
+		{"drop_related_folder", `TOOL {"name": "drop_related_folder", "arguments": {"path": "` + sibling + `"}}`},
+		{"ext_mcp_tool", `TOOL {"name": "ext_mcp_tool", "arguments": {"action": "run"}}`},
+	}
+
+	extra := []ExtraTool{{Name: "ext_mcp_tool", Params: []string{"action"}}}
+	for _, tc := range gatedCalls {
+		t.Run(tc.name, func(t *testing.T) {
+			extraCalled := false
+			asked := 0
+			conv := &fakeConv{replies: []string{tc.line, "Done."}}
+			res, err := Run(ctx, conv, "run "+tc.name, Options{
+				Protocol: true,
+				Extra:    extra,
+				ExtraCall: func(name string, args map[string]any) (string, error) {
+					extraCalled = true
+					return "ran", nil
+				},
+				RequestPermission: func(callID, title, kind string, args map[string]any, name string) Permission {
+					asked++
+					if name != tc.name {
+						t.Fatalf("permission name = %q, want %q", name, tc.name)
+					}
+					return Permission{Allowed: false}
+				},
+				Emit: func(map[string]any) {},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if asked != 1 {
+				t.Fatalf("%s: asked = %d, want 1", tc.name, asked)
+			}
+			if extraCalled {
+				t.Fatalf("%s: denied external tool must not execute", tc.name)
+			}
+			if res.Outcome != "completed" || res.Text != "Done." {
+				t.Fatalf("%s: res = %+v", tc.name, res)
+			}
+			if len(conv.bodies) < 2 || !strings.Contains(conv.bodies[1], "the user said no") {
+				t.Fatalf("%s: refusal not fed back: %v", tc.name, conv.bodies)
+			}
+		})
+	}
+
+	// Pure read tools and update_plan must bypass RequestPermission.
+	t.Run("read_and_update_plan_bypass_permission", func(t *testing.T) {
+		asked := 0
+		conv := &fakeConv{replies: []string{
+			`TOOL {"name": "read_file", "arguments": {"path": "note.txt"}}`,
+			`TOOL {"name": "update_plan", "arguments": {"steps": [{"step": "check", "status": "completed"}]}}`,
+			"All good.",
+		}}
+		res, err := Run(ctx, conv, "read and plan", Options{
+			Protocol: true,
+			RequestPermission: func(callID, title, kind string, args map[string]any, name string) Permission {
+				asked++
+				return Permission{Allowed: false}
+			},
+			Emit: func(map[string]any) {},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if asked != 0 {
+			t.Fatalf("read_file/update_plan triggered RequestPermission %d times, want 0", asked)
+		}
+		if res.Text != "All good." {
+			t.Fatalf("res = %+v", res)
+		}
+	})
+}
+
+func TestRunNilRequestPermissionDeniesGatedTools(t *testing.T) {
+	ctx, dir := testCtx(t)
+	sibling := t.TempDir()
+
+	gatedCalls := []struct {
+		name string
+		line string
+	}{
+		{"write_file", `TOOL {"name": "write_file", "arguments": {"path": "blocked.txt", "content": "nope"}}`},
+		{"edit_file", `TOOL {"name": "edit_file", "arguments": {"path": "blocked.txt", "old": "a", "new": "b"}}`},
+		{"run_command", `TOOL {"name": "run_command", "arguments": {"command": "echo hi"}}`},
+		{"box", `TOOL {"name": "box", "arguments": {"name": "b", "command": "ls"}}`},
+		{"ask_t3", `TOOL {"name": "ask_t3", "arguments": {"what": "sync"}}`},
+		{"notify_phone", `TOOL {"name": "notify_phone", "arguments": {"text": "ping"}}`},
+		{"step_for_you", `TOOL {"name": "step_for_you", "arguments": {"command": "echo hi", "expect": "hi"}}`},
+		{"step_done", `TOOL {"name": "step_done", "arguments": {"step_id": "20261211-060000-abcdef", "result": "ok"}}`},
+		{"spawn_lane", `TOOL {"name": "spawn_lane", "arguments": {"task": "side"}}`},
+		{"add_related_folder", `TOOL {"name": "add_related_folder", "arguments": {"path": "` + sibling + `", "why": "read"}}`},
+		{"drop_related_folder", `TOOL {"name": "drop_related_folder", "arguments": {"path": "` + sibling + `"}}`},
+		{"ext_mcp_tool", `TOOL {"name": "ext_mcp_tool", "arguments": {"action": "run"}}`},
+	}
+
+	extra := []ExtraTool{{Name: "ext_mcp_tool", Params: []string{"action"}}}
+	for _, tc := range gatedCalls {
+		t.Run(tc.name, func(t *testing.T) {
+			extraCalled := false
+			conv := &fakeConv{replies: []string{tc.line, "Blocked."}}
+			res, err := Run(ctx, conv, "try "+tc.name, Options{
+				Protocol: true,
+				Extra:    extra,
+				ExtraCall: func(name string, args map[string]any) (string, error) {
+					extraCalled = true
+					return "should not run", nil
+				},
+				// RequestPermission intentionally nil: must fail closed.
+				Emit: func(map[string]any) {},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if extraCalled {
+				t.Fatalf("%s: nil RequestPermission must not invoke external tool", tc.name)
+			}
+			if res.Outcome != "completed" || res.Text != "Blocked." {
+				t.Fatalf("%s: res = %+v", tc.name, res)
+			}
+			if len(conv.bodies) < 2 || !strings.Contains(conv.bodies[1], "the user said no") {
+				t.Fatalf("%s: nil RequestPermission refusal not fed back: %v", tc.name, conv.bodies)
+			}
+		})
+	}
+	if _, err := os.Stat(filepath.Join(dir, "blocked.txt")); !os.IsNotExist(err) {
+		t.Fatal("blocked.txt must not be created when RequestPermission is nil")
+	}
+	if entries, _ := os.ReadDir(filepath.Join(dir, "requests")); len(entries) != 0 {
+		t.Fatalf("ask_t3 must not write requests when RequestPermission is nil: %v", entries)
 	}
 }
