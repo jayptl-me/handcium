@@ -2,8 +2,6 @@ package hands
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -40,14 +38,6 @@ type LanesIface interface {
 
 // LanesImpl is nil until core wires its lanes.
 var LanesImpl LanesIface
-
-func randHex(n int) string {
-	b := make([]byte, n)
-	if _, err := rand.Read(b); err != nil {
-		return fmt.Sprintf("%d", time.Now().UnixNano())
-	}
-	return hex.EncodeToString(b)
-}
 
 func argStr(args map[string]any, key string) string {
 	if s, ok := args[key].(string); ok {
@@ -254,7 +244,7 @@ func RunOnce(ctx context.Context, argvOrShell string, timeoutS float64, shell bo
 	cmd.Env = ChildEnv()
 	cmd.Stdin = nil
 	sysutil.DetachProcess(cmd)
-	outPath := filepath.Join(os.TempDir(), fmt.Sprintf("dia-hands-%s.log", randHex(4)))
+	outPath := filepath.Join(os.TempDir(), fmt.Sprintf("dia-hands-%s.log", sysutil.RandHex(4)))
 	out, err := os.Create(outPath)
 	if err != nil {
 		return map[string]any{"ok": false, "error": err.Error()}
@@ -283,7 +273,7 @@ func RunOnce(ctx context.Context, argvOrShell string, timeoutS float64, shell bo
 			code := cmd.ProcessState.ExitCode()
 			return map[string]any{"ok": code == 0, "exit_code": code, "output": Clip(string(data))}
 		case <-deadline.C:
-			jobID := "job_" + randHex(5)
+			jobID := sysutil.RandID("job_", 5)
 			j := &job{cmd: cmd, path: outPath, started: time.Now(), doneCh: doneCh}
 			jobs.Lock()
 			jobs.m[jobID] = j
@@ -313,7 +303,7 @@ func RunOnce(ctx context.Context, argvOrShell string, timeoutS float64, shell bo
 		case <-ctx.Done():
 			// The caller gave up; the job keeps running detached, as in
 			// Python where the process owns it. Report it as a job.
-			jobID := "job_" + randHex(5)
+			jobID := sysutil.RandID("job_", 5)
 			j := &job{cmd: cmd, path: outPath, started: time.Now(), doneCh: doneCh}
 			jobs.Lock()
 			jobs.m[jobID] = j
@@ -721,7 +711,7 @@ func StepForYou(ctx context.Context, command, folder, expect, why string) (map[s
 	if err != nil {
 		return nil, err
 	}
-	ident := time.Now().Format("20060102-150405") + "-" + randHex(3)
+	ident := time.Now().Format("20060102-150405") + "-" + sysutil.RandHex(3)
 	record := map[string]any{
 		"id": ident, "at": time.Now().Format("2006-01-02T15:04:05"), "cwd": wd,
 		"command": command, "folder": folder, "expect": expect,

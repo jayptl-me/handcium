@@ -12,8 +12,6 @@ package agent
 import (
 	"bufio"
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -26,6 +24,7 @@ import (
 	"github.com/jayptl-me/handcium/handcium/loop"
 	"github.com/jayptl-me/handcium/handcium/sites"
 	"github.com/jayptl-me/handcium/handcium/turn"
+	"github.com/jayptl-me/handcium/internal/sysutil"
 )
 
 // Session is one T3 thread's in-process state.
@@ -174,7 +173,7 @@ func (s *Server) say(sessionID, text, messageID string) {
 // Request asks the client something and waits (goroutine-safe via the main
 // read loop's pending delivery). No answer in limitS is a no.
 func (s *Server) Request(method string, params map[string]any, limitS float64) (any, bool) {
-	rid := "req_" + randHex(5)
+	rid := sysutil.RandID("req_", 5)
 	box := &pendingBox{ch: make(chan pendingAnswer, 1)}
 	s.mu.Lock()
 	s.pending[rid] = box
@@ -200,16 +199,6 @@ func (s *Server) Request(method string, params map[string]any, limitS float64) (
 		return nil, false
 	}
 }
-
-func randHex(n int) string {
-	b := make([]byte, n)
-	if _, err := rand.Read(b); err != nil {
-		return fmt.Sprintf("%d", time.Now().UnixNano())
-	}
-	return hex.EncodeToString(b)
-}
-
-func randID(prefix string, n int) string { return prefix + randHex(n) }
 
 // ---- serve --------------------------------------------------------------------
 
@@ -397,7 +386,7 @@ func (s *Server) commands() CmdsIface {
 }
 
 func (s *Server) newSession(rid json.RawMessage, params map[string]any) {
-	sessionID := randID("sess_", 8)
+	sessionID := sysutil.RandID("sess_", 8)
 	sess := &Session{
 		ID: sessionID, CWD: strField(params, "cwd"),
 		Mode: defaultMode, Effort: defaultEffort,

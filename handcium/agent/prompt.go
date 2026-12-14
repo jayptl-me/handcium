@@ -325,7 +325,7 @@ func (s *Server) prompt(rid json.RawMessage, params map[string]any) {
 	compaction := false
 	if taken != nil {
 		if taken.Reply != "" {
-			s.say(sessionID, taken.Reply, randID("msg_", 6))
+			s.say(sessionID, taken.Reply, sysutil.RandID("msg_", 6))
 			finish("end_turn")
 			return
 		}
@@ -340,7 +340,7 @@ func (s *Server) prompt(rid json.RawMessage, params map[string]any) {
 		userText = goalNote(goalText) + userText
 	}
 
-	messageID := randID("msg_", 6)
+	messageID := sysutil.RandID("msg_", 6)
 	sentText := ""
 	stream := func(answerSoFar string) {
 		delta := ""

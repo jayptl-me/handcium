@@ -11,7 +11,6 @@ package loop
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -23,6 +22,7 @@ import (
 
 	"github.com/jayptl-me/handcium/handcium/hands"
 	"github.com/jayptl-me/handcium/handcium/turn"
+	"github.com/jayptl-me/handcium/internal/sysutil"
 )
 
 // One round is one chat reply costing one request against the account
@@ -152,14 +152,6 @@ var ProtocolHash = func() string {
 	sum := sha256.Sum256([]byte(protocolTemplate + Correction))
 	return hex.EncodeToString(sum[:])[:12]
 }()
-
-func randID(prefix string, nBytes int) string {
-	b := make([]byte, nBytes)
-	if _, err := rand.Read(b); err != nil {
-		return fmt.Sprintf("%s%x", prefix, os.Getpid())
-	}
-	return prefix + hex.EncodeToString(b)
-}
 
 // ---- reply reading ----------------------------------------------------------
 
@@ -785,7 +777,7 @@ func Run(ctx context.Context, conv Conv, task string, opts Options) (Result, err
 			if info, ok := Tools[name]; ok {
 				kind = info.Kind
 			}
-			callID := randID("call_", 5)
+			callID := sysutil.RandID("call_", 5)
 			title := TitleFor(name, args)
 			emit(map[string]any{
 				"sessionUpdate": "tool_call", "toolCallId": callID, "title": title,
