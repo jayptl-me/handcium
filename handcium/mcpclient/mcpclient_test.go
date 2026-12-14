@@ -58,6 +58,13 @@ func runFakeServer() {
 			name, _ := params["name"].(string)
 			args, _ := params["arguments"].(map[string]any)
 			text, _ := args["text"].(string)
+			if name == "env" {
+				raw, _ := json.Marshal(os.Environ())
+				enc(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{
+					"content": []any{map[string]any{"type": "text", "text": string(raw)}},
+				}})
+				continue
+			}
 			if name == "boom" {
 				enc(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{
 					"content": []any{map[string]any{"type": "text", "text": "it broke"}},
@@ -169,5 +176,63 @@ func TestServersFromEnvShapes(t *testing.T) {
 	}
 	if len(servers[0].Args) != 1 || servers[0].Args[0] != "--flag" {
 		t.Fatalf("args = %v", servers[0].Args)
+	}
+}
+
+func TestStartFiltersHostEnvAndAppliesExplicitOverrides(t *testing.T) {
+	t.Setenv("DIA_BRIDGE_SECRET", "strip-dia")
+	t.Setenv("OPENAI_API_KEY", "strip-key")
+	t.Setenv("MY_AUTH_TOKEN", "strip-token")
+	t.Setenv("HANDCIUM_SAFE_HOST_VAR", "keep-me")
+	t.Setenv("HANDCIUM_OVERRIDE_VAR", "host-value")
+
+	s := NewServer("fake", os.Args[0],
+		[]string{"-test.run=TestHelperProcess"},
+		map[string]string{
+			"GO_WANT_HELPER_PROCESS": "1",
+			"CONNECTOR_API_KEY":      "explicit-connector-secret",
+			"DIA_CONNECTOR_FLAG":     "explicit-dia",
+			"HANDCIUM_OVERRIDE_VAR":  "override-value",
+		},
+		10*time.Second)
+	if err := s.Start(); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	t.Cleanup(s.Close)
+
+	raw, err := s.Call("env", nil)
+	if err != nil {
+		t.Fatalf("env call: %v", err)
+	}
+	var pairs []string
+	if err := json.Unmarshal([]byte(raw), &pairs); err != nil {
+		t.Fatalf("unmarshal env: %v", err)
+	}
+
+	seen := map[string][]string{}
+	for _, kv := range pairs {
+		k, v, ok := strings.Cut(kv, "=")
+		if !ok {
+			continue
+		}
+		seen[k] = append(seen[k], v)
+	}
+
+	for _, stripped := range []string{"DIA_BRIDGE_SECRET", "OPENAI_API_KEY", "MY_AUTH_TOKEN"} {
+		if vals, ok := seen[stripped]; ok {
+			t.Fatalf("host var %s leaked to child env: %v", stripped, vals)
+		}
+	}
+	if vals := seen["HANDCIUM_SAFE_HOST_VAR"]; len(vals) != 1 || vals[0] != "keep-me" {
+		t.Fatalf("HANDCIUM_SAFE_HOST_VAR = %v, want [keep-me]", vals)
+	}
+	if vals := seen["CONNECTOR_API_KEY"]; len(vals) != 1 || vals[0] != "explicit-connector-secret" {
+		t.Fatalf("CONNECTOR_API_KEY = %v, want [explicit-connector-secret]", vals)
+	}
+	if vals := seen["DIA_CONNECTOR_FLAG"]; len(vals) != 1 || vals[0] != "explicit-dia" {
+		t.Fatalf("DIA_CONNECTOR_FLAG = %v, want [explicit-dia]", vals)
+	}
+	if vals := seen["HANDCIUM_OVERRIDE_VAR"]; len(vals) != 1 || vals[0] != "override-value" {
+		t.Fatalf("HANDCIUM_OVERRIDE_VAR = %v, want single deduplicated [override-value]", vals)
 	}
 }

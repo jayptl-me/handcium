@@ -1,8 +1,9 @@
 // Package mcpclient is an MCP-over-stdio client: start a server, handshake,
 // list its tools, call one. Port of dia-agent/mcp.py.
 //
-// Client half only, deliberately not wired into any turn loop: the
-// permission story comes first. Calls are serialised, one in flight.
+// Wired into the agent turn loop through cmd/handcium/wire.go (NewPool),
+// where external connector tools run behind the loop permission gate.
+// Calls are serialised, one in flight.
 package mcpclient
 
 import (
@@ -10,12 +11,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"os"
 	"os/exec"
 	"sort"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/jayptl-me/handcium/handcium/hands"
 )
 
 // Protocol is the MCP revision this client speaks.
@@ -59,22 +61,40 @@ func NewServer(name, command string, args []string, env map[string]string, timeo
 
 func (s *Server) running() bool { return s.cmd != nil }
 
+func mergeEnv(base []string, overrides map[string]string) []string {
+	merged := make(map[string]string, len(base)+len(overrides))
+	for _, kv := range base {
+		k, v, ok := strings.Cut(kv, "=")
+		if !ok || k == "" {
+			continue
+		}
+		merged[k] = v
+	}
+	for k, v := range overrides {
+		if k == "" {
+			continue
+		}
+		merged[k] = v
+	}
+	keys := make([]string, 0, len(merged))
+	for k := range merged {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	env := make([]string, 0, len(keys))
+	for _, k := range keys {
+		env = append(env, k+"="+merged[k])
+	}
+	return env
+}
+
 // Start launches the server and handshakes. Idempotent.
 func (s *Server) Start() error {
 	if s.running() {
 		return nil
 	}
 	cmd := exec.Command(s.Command, s.Args...)
-	env := os.Environ()
-	keys := make([]string, 0, len(s.Env))
-	for k := range s.Env {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	for _, k := range keys {
-		env = append(env, k+"="+s.Env[k])
-	}
-	cmd.Env = env
+	cmd.Env = mergeEnv(hands.ChildEnv(), s.Env)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return &Error{Msg: fmt.Sprintf("%s: cannot start %q: %v", s.Name, s.Command, err)}
