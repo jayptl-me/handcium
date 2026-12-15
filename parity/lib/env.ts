@@ -99,16 +99,19 @@ export class Rig {
 
 /** A plausible Dia: two tabs, attach ok, CDP methods answered from a small table. */
 export const TABS = [
-  { tabId: 101, title: "One", url: "https://one.test/", active: true },
-  { tabId: 202, title: "Two", url: "https://two.test/", active: false },
+  { tabId: 101, windowId: 17, ours: true, ownerVerified: true, title: "One", url: "https://one.test/", active: true },
+  { tabId: 202, windowId: 17, ours: true, ownerVerified: true, title: "Two", url: "https://two.test/", active: false },
 ];
 export function dia(overrides: Record<string, (c: Cmd) => Reply | Promise<Reply>> = {}) {
   return (c: Cmd): Reply | Promise<Reply> => {
     if (overrides[c.type]) return overrides[c.type](c);
     switch (c.type) {
       case "list_tabs": return { ok: true, result: TABS };
-      case "attach": return { ok: true, result: { tabId: c.tabId } };
-      case "status": return { ok: true, result: { attached: c.tabId ?? null } };
+      case "attach": return { ok: true, result: { tabId: c.tabId, ownerVerified: true } };
+      case "activate_tab": return { ok: true, result: { tabId: c.tabId } };
+      case "ensure_window": return { ok: true, result: { windowId: 17 } };
+      case "status": return { ok: true, result: { build: "parity", scopedBrowserCommands: true,
+        scopedProtocol: "handcium.scoped.v1", attached: c.tabId ?? null } };
       default: return { ok: true, result: {} };
     }
   };
