@@ -465,8 +465,11 @@ func TestEmulateRejectsNonFiniteGeolocation(t *testing.T) {
 			mb := newHandlerBridge(t, nil)
 			s := newHandlerTestServer(t, mb)
 			_, err := s.emulate(emulateIn{Geolocation: strPtrVal(geo)})
-			if err == nil {
-				t.Fatalf("emulate(%q) succeeded, want error", geo)
+			// The NaN/Inf validation itself must reject it; the scoped
+			// CDP refusal alone would also error, but would let a
+			// deleted validation pass.
+			if err == nil || !strings.Contains(err.Error(), "geolocation must be") {
+				t.Fatalf("emulate(%q) err = %v, want geolocation validation error", geo, err)
 			}
 			for _, c := range mb.recordedCalls() {
 				if c.Cmd["type"] == "cdp" && c.Cmd["method"] == "Emulation.setGeolocationOverride" {

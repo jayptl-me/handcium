@@ -348,7 +348,7 @@ test("old dispatch sees no auto-attach target; the new poller refuses downgraded
   const wire = poll({ type: "attach", ...tabA });
   expect(Object.keys(wire).sort()).toEqual(["command", "id", "lease", "type"]);
   // run() is the unwrapping-free path used by the old poller.
-  await expect(f.run(wire)).rejects.toThrow("unknown command");
+  await expect(f.run(wire)).rejects.toThrow("command has no agent and names no tab");
   for (const op of [{ type: "attach", ...tabA }, { type: "release", agent: "A" },
     { type: "batch", cmds: [{ type: "detach", agent: "A" }] }, { ...wire, type: "handcium.scoped.v2", tabId: 1 }]) {
     const res = await f.dispatchPolled({ ...op, id: lease.id }, async () => ({ status: 404 }));
