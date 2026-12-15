@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/jayptl-me/handcium/internal/bridgecommand"
+	"github.com/jayptl-me/handcium/internal/lease"
 )
 
 // CallWait and TabWait mirror CALL_WAIT_S and TAB_WAIT_S.
@@ -73,10 +74,11 @@ func BridgeURL() (string, error) {
 	if raw == "" {
 		raw = "http://127.0.0.1:9777"
 	}
-	if !bridgecommand.IsLoopbackHTTP(raw) {
-		return "", fmt.Errorf("DIA_BRIDGE must be a loopback http URL (127.0.0.1, ::1 or localhost): this process sends the bridge token to it, so %q is refused. Leave DIA_BRIDGE unset when the bridge is on this machine", raw)
+	scoped, err := lease.ScopedURL(raw)
+	if err != nil {
+		return "", fmt.Errorf("DIA_BRIDGE must be a loopback http origin: %w", err)
 	}
-	return strings.TrimRight(raw, "/"), nil
+	return strings.TrimSuffix(scoped, lease.ScopedPath), nil
 }
 
 // BridgeUnavailable: the extension or bridge did not confirm delivery.
@@ -100,10 +102,15 @@ func Token() (string, error) {
 
 // No proxies, ever: a request to 127.0.0.1 carrying the token must not go to
 // a proxy named by the environment.
-var httpClient = bridgecommand.Client()
+var httpClient = func() *http.Client {
+	c := bridgecommand.Client()
+	// Do not replay an authenticated command at a different path or host.
+	c.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return c
+}()
 
-// sendFunc is the one POST to /request, with the token. Tests swap it.
-var sendFunc = func(body []byte, timeout time.Duration) (map[string]any, error) {
+// sendFunc is one authenticated POST. Tests swap it.
+var sendFunc = func(path string, body []byte, timeout time.Duration) (map[string]any, error) {
 	base, err := BridgeURL()
 	if err != nil {
 		return nil, err
@@ -114,7 +121,7 @@ var sendFunc = func(body []byte, timeout time.Duration) (map[string]any, error) 
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout+3*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/request", bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+path, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
@@ -125,6 +132,9 @@ var sendFunc = func(body []byte, timeout time.Duration) (map[string]any, error) 
 		return nil, &BridgeUnavailable{Msg: fmt.Sprintf("browser bridge connection failed: %v", err)}
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, &BridgeUnavailable{Msg: fmt.Sprintf("browser bridge refused %s (HTTP %d)", path, resp.StatusCode)}
+	}
 	data, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return nil, err
@@ -148,22 +158,83 @@ func NeverStarted(response map[string]any) bool {
 	return bridgecommand.NeverStarted(response)
 }
 
-// Post wraps every command as {"cmd": {...}, "timeout": N} and re-sends once
-// when the first answer proves the command never started.
+// Only a bare diagnostic status can use the legacy route. Browser operations
+// must be understood by both the bridge and the worker in the same request.
+func validateCommand(cmd map[string]any) error {
+	owner, _ := cmd["agent"].(string)
+	if !lease.ValidOwner(owner) {
+		return fmt.Errorf("scoped browser command requires a live owner")
+	}
+	for _, key := range []string{"id", "lease", "force", "includeRecovered"} {
+		if _, found := cmd[key]; found {
+			return fmt.Errorf("unexpected scoped command field %s", key)
+		}
+	}
+	if flag, present := cmd["requireOwner"]; present && flag != true {
+		return fmt.Errorf("cannot disable owner verification")
+	}
+	_, hasTab := cmd["tabId"]
+	switch cmd["type"] {
+	case "claim", "ensure_window", "release":
+		if hasTab {
+			return fmt.Errorf("unexpected tab target")
+		}
+		if cmd["type"] == "claim" {
+			if win, ok := Count(cmd["windowId"]); !ok || win <= 0 {
+				return fmt.Errorf("claim requires a managed window")
+			}
+		}
+		return nil
+	case "detach":
+		if !hasTab {
+			return nil
+		}
+	case "cdp":
+		switch cmd["method"] {
+		case "Input.insertText", "Input.dispatchKeyEvent", "Input.dispatchMouseEvent", "Page.reload":
+		default:
+			return fmt.Errorf("unsupported scoped CDP command")
+		}
+	case "attach", "activate_tab", "close_tab", "eval", "tab_go":
+	default:
+		return fmt.Errorf("unsupported scoped browser command")
+	}
+	if tab, ok := Count(cmd["tabId"]); !ok || tab <= 0 || cmd["requireOwner"] != true {
+		return fmt.Errorf("scoped browser command requires an owned tab")
+	}
+	return nil
+}
+
+// Post never replays a scoped command, including a capability failure. A
+// worker can change between calls, so a separate status check proves nothing.
 func Post(cmd map[string]any, timeout time.Duration) (map[string]any, error) {
+	path := "/request"
+	if cmd["type"] != "status" || len(cmd) != 1 {
+		if err := validateCommand(cmd); err != nil {
+			return nil, err
+		}
+		path = lease.ScopedPath
+		cmd = lease.ScopedCommand(cmd)
+	}
 	body, err := json.Marshal(map[string]any{"cmd": cmd, "timeout": timeout.Seconds()})
 	if err != nil {
 		return nil, err
 	}
-	response, err := sendFunc(body, timeout)
+	response, err := sendFunc(path, body, timeout)
 	if err != nil {
 		return nil, err
 	}
-	if NeverStarted(response) {
-		response, err = sendFunc(body, timeout)
-		if err != nil {
-			return nil, err
+	if path == lease.ScopedPath {
+		if response["scopedProtocol"] != lease.ScopedProtocol {
+			return nil, &BridgeUnavailable{Msg: "scoped command unconfirmed: missing or incompatible worker receipt"}
 		}
+		if response["ok"] == true {
+			if _, ok := response["result"].(map[string]any); !ok || response["error"] != nil || response["code"] != nil {
+				return nil, &BridgeUnavailable{Msg: "scoped command unconfirmed: ambiguous result"}
+			}
+		}
+	} else if NeverStarted(response) {
+		return sendFunc(path, body, timeout)
 	}
 	return response, nil
 }
@@ -189,6 +260,9 @@ func resultOf(response map[string]any, kind string, tabID *int) (any, error) {
 func Call(kind string, args map[string]any) (any, error) {
 	cmd := map[string]any{"type": kind}
 	for k, v := range args {
+		if k == "type" && v != kind {
+			return nil, fmt.Errorf("command type cannot be overridden")
+		}
 		cmd[k] = v
 	}
 	response, err := Post(cmd, CallWait)
@@ -196,6 +270,19 @@ func Call(kind string, args map[string]any) (any, error) {
 		return nil, err
 	}
 	return resultOf(response, kind, nil)
+}
+
+// RequireScopedCommands is a diagnostic only, not a grant for later calls.
+func RequireScopedCommands() error {
+	v, err := Call("status", nil)
+	if err != nil {
+		return err
+	}
+	status, _ := v.(map[string]any)
+	if status["scopedBrowserCommands"] != true || status["scopedProtocol"] != lease.ScopedProtocol {
+		return fmt.Errorf("the browser extension does not confirm scoped commands")
+	}
+	return nil
 }
 
 // ---- health --------------------------------------------------------------
@@ -333,11 +420,15 @@ func AsleepNote() string {
 type Tab struct {
 	ID       int
 	WindowID *int
+	Owner    string
 }
 
 func (t *Tab) act(kind string, timeout time.Duration, args map[string]any) (any, error) {
-	cmd := map[string]any{"type": kind, "tabId": t.ID}
+	cmd := map[string]any{"type": kind, "tabId": t.ID, "agent": t.Owner, "requireOwner": true}
 	for k, v := range args {
+		if _, reserved := cmd[k]; reserved {
+			return nil, fmt.Errorf("command identity cannot be overridden")
+		}
 		cmd[k] = v
 	}
 	if timeout == 0 {
@@ -365,8 +456,16 @@ func (t *Tab) JS(expression string) (any, error) {
 // Reload reloads this tab without the debugger and waits for the load. The
 // client wait covers the extension's own limit for tab_go.
 func (t *Tab) Reload(waitS int) (any, error) {
-	return t.act("tab_go", TabWait+time.Duration(waitS)*time.Second+10*time.Second,
+	result, err := t.act("tab_go", TabWait+time.Duration(waitS)*time.Second+10*time.Second,
 		map[string]any{"action": "reload", "wait": waitS})
+	if err != nil {
+		return nil, err
+	}
+	m, _ := result.(map[string]any)
+	if id, ok := Count(m["tabId"]); !ok || id != t.ID {
+		return nil, fmt.Errorf("reload did not confirm the requested tab")
+	}
+	return result, nil
 }
 
 // CDP dispatches a debugger command and returns its result.
@@ -384,70 +483,93 @@ func (t *Tab) CDP(method string, params map[string]any) (any, error) {
 	return nil, nil
 }
 
-// Network lists captured requests matching a filter.
+// Network cannot safely expose the worker's pooled network log to one tab.
 func (t *Tab) Network(contains string, limit int) ([]map[string]any, error) {
-	result, err := t.act("network", 0, map[string]any{"filter": contains, "limit": limit})
-	if err != nil {
-		return nil, err
-	}
-	out := []map[string]any{}
-	if m, isMap := result.(map[string]any); isMap {
-		if reqs, isList := m["requests"].([]any); isList {
-			for _, r := range reqs {
-				if rm, isRM := r.(map[string]any); isRM {
-					out = append(out, rm)
-				}
-			}
-		}
-	}
-	return out, nil
+	return nil, fmt.Errorf("pooled network diagnostics are unavailable for scoped tabs")
 }
 
-// Release closes every tab this bridge instance opened, then gives its
-// window back when it was told which one. Best effort.
+// Release is scoped to this owner. A legacy tab cannot authorize a sweep.
 func (t *Tab) Release() {
-	cmd := map[string]any{"type": "release"}
+	if !lease.ValidOwner(t.Owner) {
+		return
+	}
+	cmd := map[string]any{"type": "release", "agent": t.Owner}
 	if t.WindowID != nil {
 		cmd["windowId"] = *t.WindowID
 	}
 	_, _ = Post(cmd, CallWait)
 }
 
-// Close closes this tab, and only this one. Best effort; the Post error
-// is returned so callers that close a probe tab can report a failed close.
+// Close closes this tab, and only this one, through the owner-scoped
+// path. The error is returned so callers that close a probe tab can
+// report a failed close (dj/features signature, owner-scoped body).
 func (t *Tab) Close() error {
-	_, err := Post(map[string]any{"type": "close_tab", "tabId": t.ID}, CallWait)
-	return err
+	return t.CloseOwned()
+}
+
+// CloseOwned keeps state intact when the extension cannot verify the close.
+func (t *Tab) CloseOwned() error {
+	if t.Owner == "" || t.ID <= 0 {
+		return fmt.Errorf("cannot close without an owned tab")
+	}
+	v, err := t.act("close_tab", CallWait, nil)
+	if err != nil {
+		return err
+	}
+	m, _ := v.(map[string]any)
+	if closed, ok := Count(m["closed"]); !ok || closed != t.ID {
+		return fmt.Errorf("tab closure was not confirmed")
+	}
+	return nil
+}
+
+// EnsureWindow asks for a managed window, never the browser's current window.
+func EnsureWindow(owner string) (int, error) {
+	v, err := Call("ensure_window", map[string]any{"agent": owner, "requireOwner": true})
+	if err != nil {
+		return 0, err
+	}
+	m, _ := v.(map[string]any)
+	if m["refused"] == true {
+		reason, _ := m["reason"].(string)
+		fix, _ := m["fix"].(string)
+		if reason != "" && fix != "" {
+			return 0, fmt.Errorf("%s; %s", reason, fix)
+		}
+		if reason != "" {
+			return 0, fmt.Errorf("%s", reason)
+		}
+	}
+	win, ok := Count(m["windowId"])
+	if !ok || win <= 0 {
+		return 0, fmt.Errorf("managed window was not confirmed")
+	}
+	return win, nil
 }
 
 // Claim opens a tab we own and attaches to it. Never his tab.
 func Claim(url string, active bool) (*Tab, error) {
-	result, err := func() (any, error) {
-		response, err := Post(map[string]any{"type": "claim", "url": url, "active": active}, TabWait)
-		if err != nil {
-			return nil, err
-		}
-		return resultOf(response, "claim", nil)
-	}()
+	owner := lease.NewAgentID()
+	win, err := EnsureWindow(owner)
 	if err != nil {
 		return nil, err
 	}
-	m, isMap := result.(map[string]any)
-	if !isMap {
-		return nil, fmt.Errorf("claim failed")
+	return ClaimFor(owner, url, active, win)
+}
+
+// ClaimFor performs exactly one claim in the requested managed window.
+func ClaimFor(owner, url string, active bool, windowID int) (*Tab, error) {
+	result, err := Call("claim", map[string]any{
+		"url": url, "active": active, "agent": owner, "windowId": windowID, "requireOwner": true,
+	})
+	if err != nil {
+		return nil, err
 	}
-	tabID, ok := Count(m["tabId"])
-	if !ok {
-		if f, isFloat := m["tabId"].(float64); isFloat {
-			tabID, ok = int(f), true
-		}
+	m, _ := result.(map[string]any)
+	tabID, tabOK := Count(m["tabId"])
+	win, winOK := Count(m["windowId"])
+	if !tabOK || tabID <= 0 || !winOK || win != windowID || m["ours"] != true || m["ownerVerified"] != true {
+		return nil, fmt.Errorf("claim unconfirmed: managed window, tab or ownership proof missing")
 	}
-	if !ok {
-		return nil, fmt.Errorf("claim failed: no tabId in %v", m["tabId"])
-	}
-	tab := &Tab{ID: tabID}
-	if win, ok := Count(m["windowId"]); ok {
-		tab.WindowID = &win
-	}
-	return tab, nil
+	return &Tab{ID: tabID, Owner: owner, WindowID: &win}, nil
 }
