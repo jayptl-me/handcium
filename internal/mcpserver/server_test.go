@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"github.com/jayptl-me/handcium/internal/lease"
 )
 
 func TestEnsureBridge(t *testing.T) {
@@ -70,15 +72,15 @@ func TestBridgeTransportErrorsAndTokenRefusal(t *testing.T) {
 		}
 	})
 
-	t.Run("unreachable bridge returns diagnostic error", func(t *testing.T) {
+	t.Run("unreachable bridge is unconfirmed and never replayed", func(t *testing.T) {
 		mb := newMockBridge(t)
 		s := newTestServer(t, mb)
 		s.bridgeTried = true
 		mb.Close()
 
 		_, err := s.bridge(map[string]any{"type": "list_tabs"}, 1)
-		if err == nil || !strings.Contains(err.Error(), "bridge unreachable") {
-			t.Fatalf("err = %v, want bridge unreachable", err)
+		if err == nil || !strings.Contains(err.Error(), "ERR_SCOPED_UNCONFIRMED") {
+			t.Fatalf("err = %v, want ERR_SCOPED_UNCONFIRMED", err)
 		}
 	})
 
@@ -114,11 +116,14 @@ func TestBridgeTransportErrorsAndTokenRefusal(t *testing.T) {
 		}
 	})
 
-	t.Run("HTTP 500 with and without error field", func(t *testing.T) {
+	t.Run("HTTP 500 scoped error surfaces, empty 502 is missing receipt", func(t *testing.T) {
 		mb := newMockBridge(t)
 		mb.onRequest(func(w http.ResponseWriter, r *http.Request, rec recordedRequest) {
 			w.WriteHeader(http.StatusInternalServerError)
-			_ = json.NewEncoder(w).Encode(map[string]any{"error": "bridge exploded"})
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id": "012345abcdef", "lease": 1, "scopedProtocol": lease.ScopedProtocol,
+				"ok": false, "error": "bridge exploded",
+			})
 		})
 		s := newTestServer(t, mb)
 
@@ -131,52 +136,46 @@ func TestBridgeTransportErrorsAndTokenRefusal(t *testing.T) {
 			w.WriteHeader(http.StatusBadGateway)
 		})
 		_, err = s.bridge(map[string]any{"type": "list_tabs"}, 5)
-		if err == nil || !strings.Contains(err.Error(), "HTTP 502") {
-			t.Fatalf("err = %v, want HTTP 502 refusal", err)
+		if err == nil || !strings.Contains(err.Error(), "missing versioned bridge receipt") {
+			t.Fatalf("err = %v, want missing receipt refusal", err)
 		}
 	})
 }
 
-func TestCallRetryAndStalePollerDiagnosis(t *testing.T) {
-	t.Run("retries once on withdrawn timeout and succeeds", func(t *testing.T) {
+func TestCallNeverRetriesScopedCommands(t *testing.T) {
+	t.Run("withdrawn timeout is not retried", func(t *testing.T) {
 		mb := newMockBridge(t)
 		var attempts atomic.Int32
 		mb.onCmd("eval", func(cmd map[string]any) map[string]any {
-			if attempts.Add(1) == 1 {
-				return map[string]any{
-					"ok":        false,
-					"error":     "timeout waiting for extension",
-					"started":   false,
-					"withdrawn": true,
-				}
+			attempts.Add(1)
+			return map[string]any{
+				"ok":        false,
+				"error":     "timeout waiting for extension",
+				"started":   false,
+				"withdrawn": true,
 			}
-			return map[string]any{"ok": true, "result": map[string]any{"value": "ok"}}
 		})
 		s := newTestServer(t, mb)
 		tab := int64(101)
 		s.attachedTab = &tab
 
-		res, err := s.call(map[string]any{"type": "eval", "expression": "1+1"}, 10)
-		if err != nil {
-			t.Fatalf("call failed after retry: %v", err)
-		}
-		m, _ := res.(map[string]any)
-		if strAny(m["value"]) != "ok" {
-			t.Fatalf("result = %v, want value=ok", res)
+		if _, err := s.call(map[string]any{"type": "eval", "expression": "1+1"}, 10); err == nil ||
+			!strings.Contains(err.Error(), "timeout waiting for extension") {
+			t.Fatalf("call err = %v, want scoped timeout surfaced once", err)
 		}
 		reqs := mb.requests()
-		if len(reqs) != 2 {
-			t.Fatalf("request count = %d, want 2", len(reqs))
+		if len(reqs) != 1 || attempts.Load() != 1 {
+			t.Fatalf("request count = %d (attempts %d), want 1 with no replay", len(reqs), attempts.Load())
 		}
-		if reqs[0].Timeout != 10 || reqs[1].Timeout < 45 {
-			t.Fatalf("timeouts = (%v, %v), want (10, >=45)", reqs[0].Timeout, reqs[1].Timeout)
+		if reqs[0].Timeout != 10 {
+			t.Fatalf("timeout = %v, want 10", reqs[0].Timeout)
 		}
 		if intVal(reqs[0].Cmd["tabId"]) != 101 {
 			t.Fatalf("stamped tabId = %v, want 101", reqs[0].Cmd["tabId"])
 		}
 	})
 
-	t.Run("does not retry when command already started", func(t *testing.T) {
+	t.Run("started timeout is not retried either", func(t *testing.T) {
 		mb := newMockBridge(t)
 		mb.onCmd("eval", func(cmd map[string]any) map[string]any {
 			return map[string]any{
@@ -187,17 +186,19 @@ func TestCallRetryAndStalePollerDiagnosis(t *testing.T) {
 			}
 		})
 		s := newTestServer(t, mb)
+		tab := int64(101)
+		s.attachedTab = &tab
 
 		_, err := s.call(map[string]any{"type": "eval", "expression": "1"}, 5)
-		if err == nil || !strings.Contains(err.Error(), "It started, so it may still finish") {
-			t.Fatalf("err = %v, want started timeout diagnostic", err)
+		if err == nil || !strings.Contains(err.Error(), "timeout waiting for extension") {
+			t.Fatalf("err = %v, want scoped timeout surfaced once", err)
 		}
 		if got := len(mb.requests()); got != 1 {
 			t.Fatalf("request count = %d, want 1 (must not retry started command)", got)
 		}
 	})
 
-	t.Run("timeout surfaces stale-poller diagnosis from /health", func(t *testing.T) {
+	t.Run("timeout gets no stale-poller diagnosis or replay", func(t *testing.T) {
 		mb := newMockBridge(t)
 		mb.setHealth(http.StatusOK, map[string]any{
 			"pollers":                  0,
@@ -215,10 +216,15 @@ func TestCallRetryAndStalePollerDiagnosis(t *testing.T) {
 			}
 		})
 		s := newTestServer(t, mb)
+		tab := int64(101)
+		s.attachedTab = &tab
 
 		_, err := s.call(map[string]any{"type": "eval", "expression": "1"}, 5)
-		if err == nil || !strings.Contains(err.Error(), "polling with a token the bridge refuses") {
-			t.Fatalf("err = %v, want stale-poller diagnosis", err)
+		if err == nil || !strings.Contains(err.Error(), "timeout waiting for extension") {
+			t.Fatalf("err = %v, want scoped timeout surfaced once", err)
+		}
+		if got := len(mb.requests()); got != 1 {
+			t.Fatalf("request count = %d, want 1 (no health-based replay)", got)
 		}
 	})
 
@@ -228,6 +234,8 @@ func TestCallRetryAndStalePollerDiagnosis(t *testing.T) {
 			return map[string]any{"ok": false, "error": "custom failure"}
 		})
 		s := newTestServer(t, mb)
+		tab := int64(101)
+		s.attachedTab = &tab
 
 		if _, err := s.call(map[string]any{"type": "eval"}, 5); err == nil || err.Error() != "custom failure" {
 			t.Fatalf("err = %v, want custom failure", err)
@@ -236,8 +244,9 @@ func TestCallRetryAndStalePollerDiagnosis(t *testing.T) {
 		mb.onCmd("eval", func(cmd map[string]any) map[string]any {
 			return map[string]any{"ok": false}
 		})
-		if _, err := s.call(map[string]any{"type": "eval"}, 5); err == nil || err.Error() != "unknown bridge error" {
-			t.Fatalf("err = %v, want unknown bridge error", err)
+		if _, err := s.call(map[string]any{"type": "eval"}, 5); err == nil ||
+			!strings.Contains(err.Error(), "scoped browser command was not confirmed; do not replay") {
+			t.Fatalf("err = %v, want scoped unconfirmed refusal", err)
 		}
 	})
 }
@@ -306,75 +315,86 @@ func TestUsePage(t *testing.T) {
 	})
 }
 
-func TestCDPAndEnsureDOM(t *testing.T) {
+func TestCDPScopedAllowlist(t *testing.T) {
 	mb := newMockBridge(t)
 	s := newTestServer(t, mb)
+	tab := int64(101)
+	s.attachedTab = &tab
 
-	mb.onCDP("Page.getFrameTree", func(params map[string]any) map[string]any {
-		return map[string]any{
-			"ok":     true,
-			"result": map[string]any{"result": map[string]any{"frame": "root"}},
-		}
+	mb.onCDP("Page.reload", func(params map[string]any) map[string]any {
+		return cdpOK(map[string]any{"frame": "root"})
 	})
-	res, err := s.cdp("Page.getFrameTree", nil, 0)
+	res, err := s.cdp("Page.reload", nil, 0)
 	if err != nil || strAny(res["frame"]) != "root" {
 		t.Fatalf("cdp unwrapped = (%v, %v), want frame=root", res, err)
 	}
 
-	mb.onCDP("Custom.flat", func(params map[string]any) map[string]any {
+	mb.onCDP("Input.insertText", func(params map[string]any) map[string]any {
 		return map[string]any{
 			"ok":     true,
 			"result": map[string]any{"direct": true},
 		}
 	})
-	res, err = s.cdp("Custom.flat", map[string]any{"a": 1}, 5)
+	res, err = s.cdp("Input.insertText", map[string]any{"text": "hi"}, 5)
 	if err != nil || !truthy(res["direct"]) {
 		t.Fatalf("cdp flat = (%v, %v), want direct=true", res, err)
 	}
 
-	mb.onCDP("Custom.nonMapInner", func(params map[string]any) map[string]any {
+	mb.onCDP("Input.dispatchMouseEvent", func(params map[string]any) map[string]any {
 		return map[string]any{
 			"ok":     true,
 			"result": map[string]any{"result": "not-a-map"},
 		}
 	})
-	res, err = s.cdp("Custom.nonMapInner", nil, 0)
+	res, err = s.cdp("Input.dispatchMouseEvent", nil, 0)
 	if err != nil || len(res) != 0 {
 		t.Fatalf("cdp non-map inner = (%v, %v), want empty map", res, err)
 	}
 
-	mb.onCDP("Custom.errObj", func(params map[string]any) map[string]any {
+	mb.onCDP("Page.reload", func(params map[string]any) map[string]any {
 		return map[string]any{
 			"ok":     true,
 			"result": map[string]any{"error": map[string]any{"message": "no such node"}},
 		}
 	})
-	if _, err := s.cdp("Custom.errObj", nil, 0); err == nil || !strings.Contains(err.Error(), "Custom.errObj failed: no such node") {
+	if _, err := s.cdp("Page.reload", nil, 0); err == nil || !strings.Contains(err.Error(), "Page.reload failed: no such node") {
 		t.Fatalf("cdp error object = %v, want message", err)
 	}
 
-	mb.onCDP("Custom.errStr", func(params map[string]any) map[string]any {
+	mb.onCDP("Page.reload", func(params map[string]any) map[string]any {
 		return map[string]any{
 			"ok":     true,
 			"result": map[string]any{"error": "plain cdp err"},
 		}
 	})
-	if _, err := s.cdp("Custom.errStr", nil, 0); err == nil || !strings.Contains(err.Error(), "Custom.errStr failed: plain cdp err") {
+	if _, err := s.cdp("Page.reload", nil, 0); err == nil || !strings.Contains(err.Error(), "Page.reload failed: plain cdp err") {
 		t.Fatalf("cdp error string = %v, want plain cdp err", err)
 	}
 
-	if err := s.ensureDOM(); err != nil {
-		t.Fatalf("ensureDOM failed: %v", err)
+	// Methods outside the scoped allowlist are refused before dispatch,
+	// including the DOM probe behind ensureDOM.
+	before := len(mb.requests())
+	for _, method := range []string{"Page.getFrameTree", "DOM.getDocument", "Runtime.callFunctionOn"} {
+		if _, err := s.cdp(method, nil, 0); err == nil || !strings.Contains(err.Error(), "ERR_SCOPED_CAPABILITY") {
+			t.Fatalf("cdp(%s) err = %v, want ERR_SCOPED_CAPABILITY", method, err)
+		}
 	}
-	domCalls := mb.cdpCalls("DOM.getDocument")
-	if len(domCalls) != 1 || intVal(domCalls[0]["depth"]) != 1 {
-		t.Fatalf("DOM.getDocument calls = %v, want depth=1", domCalls)
+	if err := s.ensureDOM(); err == nil || !strings.Contains(err.Error(), "ERR_SCOPED_CAPABILITY") {
+		t.Fatalf("ensureDOM err = %v, want ERR_SCOPED_CAPABILITY", err)
+	}
+	if got := len(mb.requests()); got != before {
+		t.Fatalf("refused CDP dispatched %d requests, want 0", got-before)
+	}
+	if domCalls := mb.cdpCalls("DOM.getDocument"); len(domCalls) != 0 {
+		t.Fatalf("DOM.getDocument calls = %v, want none", domCalls)
 	}
 }
 
-func TestUIDNodeResolveObjectAndCallOnElement(t *testing.T) {
+func TestUIDNodeAndLegacyElementCDPRefused(t *testing.T) {
 	mb := newMockBridge(t)
 	s := newTestServer(t, mb)
+	tab := int64(101)
+	s.attachedTab = &tab
 	s.uids["1_1"] = 42
 
 	id, err := s.uidNode("1_1")
@@ -385,140 +405,51 @@ func TestUIDNodeResolveObjectAndCallOnElement(t *testing.T) {
 		t.Fatalf("uidNode(missing) err = %v, want unknown uid", err)
 	}
 
-	mb.onCDP("DOM.resolveNode", func(params map[string]any) map[string]any {
-		if intVal(params["backendNodeId"]) == 42 {
-			return map[string]any{
-				"ok":     true,
-				"result": map[string]any{"object": map[string]any{"objectId": "obj-42"}},
-			}
-		}
-		return map[string]any{"ok": true, "result": map[string]any{}}
-	})
-
-	objID, err := s.resolveObject(42)
-	if err != nil || objID != "obj-42" {
-		t.Fatalf("resolveObject(42) = (%q, %v), want obj-42", objID, err)
+	// resolveObject/callOnElement ride DOM.resolveNode and
+	// Runtime.callFunctionOn, which the scoped allowlist refuses before
+	// dispatch; element actions go through the uid_* worker commands.
+	if _, err := s.resolveObject(42); err == nil || !strings.Contains(err.Error(), "ERR_SCOPED_CAPABILITY") {
+		t.Fatalf("resolveObject(42) err = %v, want ERR_SCOPED_CAPABILITY", err)
 	}
-	if _, err := s.resolveObject(99); err == nil || !strings.Contains(err.Error(), "could not resolve") {
-		t.Fatalf("resolveObject(99) err = %v, want could not resolve", err)
+	if _, err := s.callOnElement(42, "function(x){return x;}", []any{"hello"}); err == nil ||
+		!strings.Contains(err.Error(), "ERR_SCOPED_CAPABILITY") {
+		t.Fatalf("callOnElement err = %v, want ERR_SCOPED_CAPABILITY", err)
 	}
-
-	// callOnElement success with args
-	mb.onCDP("Runtime.callFunctionOn", func(params map[string]any) map[string]any {
-		return cdpOK(map[string]any{"result": map[string]any{"value": "clicked-label"}})
-	})
-	val, err := s.callOnElement(42, "function(x){return x;}", []any{"hello"})
-	if err != nil || val != "clicked-label" {
-		t.Fatalf("callOnElement = (%v, %v), want clicked-label", val, err)
+	if n := len(mb.cdpCalls("DOM.resolveNode")); n != 0 {
+		t.Fatalf("DOM.resolveNode dispatched %d times, want 0", n)
 	}
-	calls := mb.cdpCalls("Runtime.callFunctionOn")
-	if len(calls) != 1 || strAny(calls[0]["objectId"]) != "obj-42" {
-		t.Fatalf("Runtime.callFunctionOn params = %v", calls)
+	if n := len(mb.cdpCalls("Runtime.callFunctionOn")); n != 0 {
+		t.Fatalf("Runtime.callFunctionOn dispatched %d times, want 0", n)
 	}
-	args, _ := calls[0]["arguments"].([]any)
-	if len(args) != 1 || strAny(args[0].(map[string]any)["value"]) != "hello" {
-		t.Fatalf("Runtime.callFunctionOn arguments = %v, want [{value: hello}]", args)
-	}
-
-	// callOnElement exception with description
-	mb.onCDP("Runtime.callFunctionOn", func(params map[string]any) map[string]any {
-		return map[string]any{
-			"ok": true,
-			"result": map[string]any{
-				"exceptionDetails": map[string]any{
-					"text":      "Uncaught",
-					"exception": map[string]any{"description": "TypeError: boom"},
-				},
-			},
-		}
-	})
-	if _, err := s.callOnElement(42, "function(){}", nil); err == nil || err.Error() != "TypeError: boom" {
-		t.Fatalf("callOnElement exception desc err = %v, want TypeError: boom", err)
-	}
-
-	// callOnElement exception fallback to text when description is missing
-	mb.onCDP("Runtime.callFunctionOn", func(params map[string]any) map[string]any {
-		return map[string]any{
-			"ok": true,
-			"result": map[string]any{
-				"exceptionDetails": map[string]any{
-					"text": "Uncaught SyntaxError",
-				},
-			},
-		}
-	})
-	if _, err := s.callOnElement(42, "function(){}", nil); err == nil || err.Error() != "Uncaught SyntaxError" {
-		t.Fatalf("callOnElement exception text fallback err = %v, want Uncaught SyntaxError", err)
+	if n := len(mb.requests()); n != 0 {
+		t.Fatalf("refused element CDP dispatched %d requests, want 0", n)
 	}
 }
 
-func TestElemBox(t *testing.T) {
-	t.Run("content quad", func(t *testing.T) {
-		mb := newMockBridge(t)
-		mb.onCDP("DOM.getBoxModel", func(params map[string]any) map[string]any {
-			return map[string]any{
-				"ok": true,
-				"result": map[string]any{
-					"model": map[string]any{
-						"content": []any{10.0, 20.0, 110.0, 20.0, 110.0, 70.0, 10.0, 70.0},
-					},
-				},
-			}
-		})
-		s := newTestServer(t, mb)
+func TestElemBoxRefusedByScopedProtocol(t *testing.T) {
+	mb := newMockBridge(t)
+	s := newTestServer(t, mb)
+	tab := int64(101)
+	s.attachedTab = &tab
 
-		b, err := s.elemBox(7)
-		if err != nil {
-			t.Fatalf("elemBox failed: %v", err)
-		}
-		if b.X != 60 || b.Y != 45 || b.Width != 100 || b.Height != 50 {
-			t.Fatalf("box = %+v, want X=60 Y=45 Width=100 Height=50", b)
-		}
-	})
-
-	t.Run("falls back to border quad", func(t *testing.T) {
-		mb := newMockBridge(t)
-		mb.onCDP("DOM.getBoxModel", func(params map[string]any) map[string]any {
-			return map[string]any{
-				"ok": true,
-				"result": map[string]any{
-					"model": map[string]any{
-						"content": []any{},
-						"border":  []any{4.0, 8.0, 24.0, 8.0, 24.0, 18.0, 4.0, 18.0},
-					},
-				},
-			}
-		})
-		s := newTestServer(t, mb)
-
-		b, err := s.elemBox(7)
-		if err != nil {
-			t.Fatalf("elemBox border fallback failed: %v", err)
-		}
-		if b.X != 14 || b.Y != 13 || b.Width != 20 || b.Height != 10 {
-			t.Fatalf("box = %+v, want X=14 Y=13 Width=20 Height=10", b)
-		}
-	})
-
-	t.Run("missing quad returns error", func(t *testing.T) {
-		mb := newMockBridge(t)
-		mb.onCDP("DOM.getBoxModel", func(params map[string]any) map[string]any {
-			return map[string]any{
-				"ok":     true,
-				"result": map[string]any{"model": map[string]any{}},
-			}
-		})
-		s := newTestServer(t, mb)
-
-		if _, err := s.elemBox(7); err == nil || !strings.Contains(err.Error(), "no box") {
-			t.Fatalf("elemBox missing quad err = %v, want no box", err)
-		}
-	})
+	// elemBox rides DOM.getBoxModel behind ensureDOM, both outside the
+	// scoped allowlist, so it is refused before any dispatch.
+	if _, err := s.elemBox(7); err == nil || !strings.Contains(err.Error(), "ERR_SCOPED_CAPABILITY") {
+		t.Fatalf("elemBox err = %v, want ERR_SCOPED_CAPABILITY", err)
+	}
+	if n := len(mb.cdpCalls("DOM.getBoxModel")); n != 0 {
+		t.Fatalf("DOM.getBoxModel dispatched %d times, want 0", n)
+	}
+	if n := len(mb.requests()); n != 0 {
+		t.Fatalf("refused elemBox dispatched %d requests, want 0", n)
+	}
 }
 
 func TestMouseAndPressKey(t *testing.T) {
 	mb := newMockBridge(t)
 	s := newTestServer(t, mb)
+	tab := int64(101)
+	s.attachedTab = &tab
 
 	if err := s.mouse("mousePressed", 12, 34, "", 0); err != nil {
 		t.Fatalf("mousePressed failed: %v", err)

@@ -37,7 +37,7 @@ func TestPageLifecycleTools(t *testing.T) {
 	t.Run("new_page select_page close_page", func(t *testing.T) {
 		mb := newMockBridge(t)
 		mb.setTabs(map[string]any{"tabId": 101, "title": "First", "url": "https://first.test"})
-		mb.onCmd("create_tab", func(cmd map[string]any) map[string]any {
+		mb.onCmd("claim", func(cmd map[string]any) map[string]any {
 			mb.setTabs(
 				map[string]any{"tabId": 101, "title": "First", "url": "https://first.test"},
 				map[string]any{"tabId": 202, "title": "Created", "url": strAny(cmd["url"])},
@@ -46,7 +46,9 @@ func TestPageLifecycleTools(t *testing.T) {
 		})
 		mb.onCmd("close_tab", func(cmd map[string]any) map[string]any {
 			mb.setTabs(map[string]any{"tabId": 101, "title": "First", "url": "https://first.test"})
-			return map[string]any{"ok": true, "result": nil}
+			// Empty result map: scopedReply enriches it with the confirmed
+			// closed tabId the merged call() post-check demands.
+			return map[string]any{"ok": true, "result": map[string]any{}}
 		})
 
 		s := newTestServer(t, mb)
@@ -89,7 +91,7 @@ func TestPageLifecycleTools(t *testing.T) {
 		)
 		mb.onCmd("close_tab", func(cmd map[string]any) map[string]any {
 			mb.setTabs(map[string]any{"tabId": 101, "title": "First", "url": "https://first.test"})
-			return map[string]any{"ok": true, "result": nil}
+			return map[string]any{"ok": true, "result": map[string]any{}}
 		})
 
 		s := newTestServer(t, mb)
@@ -245,106 +247,127 @@ func TestTakeSnapshotFilePath(t *testing.T) {
 
 func TestClickFillFillFormHoverDragPressKeyTypeText(t *testing.T) {
 	mb := newMockBridge(t)
-	mb.onCDP("DOM.resolveNode", func(params map[string]any) map[string]any {
-		return cdpOK(map[string]any{
-			"object": map[string]any{"objectId": "obj-" + strAny(intVal(params["backendNodeId"]))},
-		})
-	})
-	mb.onCDP("Runtime.callFunctionOn", func(params map[string]any) map[string]any {
-		args, _ := params["arguments"].([]any)
-		if len(args) == 1 {
-			val := args[0].(map[string]any)["value"]
-			return cdpOK(map[string]any{"result": map[string]any{"value": val}})
+	// Scoped worker commands replace the legacy DOM/Runtime CDP paths:
+	// each action is bound to a fresh snapshot and consumes it.
+	mb.onCmd("uid_click", func(cmd map[string]any) map[string]any {
+		clicks := 1
+		if cmd["dblClick"] == true {
+			clicks = 2
 		}
-		return cdpOK(map[string]any{"result": map[string]any{"value": "ok"}})
+		return map[string]any{"ok": true, "result": map[string]any{"clicked": true, "clicks": clicks}}
 	})
-	mb.onCDP("DOM.getBoxModel", func(params map[string]any) map[string]any {
-		if intVal(params["backendNodeId"]) == 22 {
-			return cdpOK(map[string]any{
-				"model": map[string]any{"content": []any{10.0, 20.0, 50.0, 20.0, 50.0, 40.0, 10.0, 40.0}},
-			})
+	mb.onCmd("uid_fill", func(cmd map[string]any) map[string]any {
+		fields, _ := cmd["fields"].([]any)
+		filled := make([]any, 0, len(fields))
+		for _, f := range fields {
+			if field, ok := f.(map[string]any); ok {
+				filled = append(filled, field["backendNodeId"])
+			}
 		}
-		return cdpOK(map[string]any{
-			"model": map[string]any{"content": []any{100.0, 200.0, 140.0, 200.0, 140.0, 220.0, 100.0, 220.0}},
-		})
+		return map[string]any{"ok": true, "result": map[string]any{"filled": filled}}
+	})
+	mb.onCmd("uid_hover", func(cmd map[string]any) map[string]any {
+		return map[string]any{"ok": true, "result": map[string]any{"hovered": true}}
 	})
 
 	s := newTestServer(t, mb)
 	cs := newTestMCPClient(t, s)
+	uidForBackend := func(backend int64) string {
+		for uid, b := range s.uids {
+			if b == backend {
+				return uid
+			}
+		}
+		t.Fatalf("no uid for backend %d in %v", backend, s.uids)
+		return ""
+	}
 	_ = callToolText(t, cs, "take_snapshot", map[string]any{"pageId": 1})
 
-	// click single
+	// click single (consumes the snapshot)
 	mb.resetRequests()
-	out := callToolText(t, cs, "click", map[string]any{"pageId": 1, "uid": "1_1"})
-	if !strings.Contains(out, "clicked uid=1_1 (1)") {
+	uid := uidForBackend(22)
+	out := callToolText(t, cs, "click", map[string]any{"pageId": 1, "uid": uid})
+	if !strings.Contains(out, "clicked uid="+uid+" (1)") {
 		t.Fatalf("single click = %q", out)
 	}
+	if clicks := mb.cmdsOfType("uid_click"); len(clicks) != 1 || intVal(clicks[0]["backendNodeId"]) != 22 ||
+		strAny(clicks[0]["snapshotId"]) == "" {
+		t.Fatalf("uid_click commands = %v, want backend 22 bound to a snapshot", clicks)
+	}
 
-	// click double + includeSnapshot
+	// click double + includeSnapshot, from a fresh snapshot
+	_ = callToolText(t, cs, "take_snapshot", map[string]any{"pageId": 1})
+	uid = uidForBackend(5)
 	out = callToolText(t, cs, "click", map[string]any{
 		"pageId":          1,
-		"uid":             "1_2",
+		"uid":             uid,
 		"dblClick":        true,
 		"includeSnapshot": true,
 	})
-	if !strings.Contains(out, "clicked uid=1_2 (2)") || !strings.Contains(out, "## Latest page snapshot") {
+	if !strings.Contains(out, "clicked uid="+uid+" (2)") || !strings.Contains(out, "## Latest page snapshot") {
 		t.Fatalf("double click with snapshot = %q", out)
 	}
 
-	// fill + includeSnapshot
+	// fill + includeSnapshot, from the snapshot the double click left;
+	// the value is never echoed back.
+	uid = uidForBackend(22)
 	out = callToolText(t, cs, "fill", map[string]any{
 		"pageId":          1,
-		"uid":             "1_1",
+		"uid":             uid,
 		"value":           "hello 'world'",
 		"includeSnapshot": true,
 	})
-	if !strings.Contains(out, `filled uid=1_1 with 'hello \'world\''`) || !strings.Contains(out, "## Latest page snapshot") {
+	if !strings.Contains(out, "filled 1 field(s) on page 1") || !strings.Contains(out, "## Latest page snapshot") {
 		t.Fatalf("fill = %q", out)
+	}
+	if strings.Contains(out, "hello") || strings.Contains(out, "world") {
+		t.Fatalf("fill echoed its value: %q", out)
 	}
 
 	// fill_form success + error branches
-	if errText := callToolError(t, cs, "fill_form", map[string]any{"pageId": 1}); !strings.Contains(errText, "elements is required") {
+	if errText := callToolError(t, cs, "fill_form", map[string]any{"pageId": 1}); !strings.Contains(errText, "fill requires between 1 and 32 fields") {
 		t.Fatalf("fill_form empty err = %q", errText)
 	}
 	if errText := callToolError(t, cs, "fill_form", map[string]any{
 		"pageId":   1,
 		"elements": []any{map[string]any{"uid": "", "value": "x"}},
-	}); !strings.Contains(errText, "every element needs a uid") {
+	}); !strings.Contains(errText, "unknown or expired uid") {
 		t.Fatalf("fill_form missing uid err = %q", errText)
 	}
 	out = callToolText(t, cs, "fill_form", map[string]any{
 		"pageId": 1,
 		"elements": []any{
-			map[string]any{"uid": "1_1", "value": "alice"},
-			map[string]any{"uid": "1_2", "value": "bob"},
+			map[string]any{"uid": uidForBackend(22), "value": "alice"},
+			map[string]any{"uid": uidForBackend(5), "value": "bob"},
 		},
 		"includeSnapshot": true,
 	})
-	if !strings.Contains(out, "filled uid=1_1 with 'alice'") ||
-		!strings.Contains(out, "filled uid=1_2 with 'bob'") ||
-		!strings.Contains(out, "## Latest page snapshot") {
+	if !strings.Contains(out, "filled 2 field(s) on page 1") || !strings.Contains(out, "## Latest page snapshot") {
 		t.Fatalf("fill_form = %q", out)
 	}
+	if strings.Contains(out, "alice") || strings.Contains(out, "bob") {
+		t.Fatalf("fill_form echoed its values: %q", out)
+	}
 
-	// hover with includeSnapshot
+	// hover with includeSnapshot, from the snapshot fill_form left
+	uid = uidForBackend(22)
 	out = callToolText(t, cs, "hover", map[string]any{
 		"pageId":          1,
-		"uid":             "1_1",
+		"uid":             uid,
 		"includeSnapshot": true,
 	})
-	if !strings.Contains(out, "hovered uid=1_1") || !strings.Contains(out, "## Latest page snapshot") {
+	if !strings.Contains(out, "hover dispatched to uid="+uid) || !strings.Contains(out, "## Latest page snapshot") {
 		t.Fatalf("hover = %q", out)
 	}
 
-	// drag with includeSnapshot
-	out = callToolText(t, cs, "drag", map[string]any{
+	// drag is refused: a canceled drag cannot guarantee mouse release.
+	if errText := callToolError(t, cs, "drag", map[string]any{
 		"pageId":          1,
-		"fromUid":         "1_1",
-		"toUid":           "1_2",
+		"fromUid":         uidForBackend(22),
+		"toUid":           uidForBackend(5),
 		"includeSnapshot": true,
-	})
-	if !strings.Contains(out, "dragged uid=1_1 to uid=1_2") || !strings.Contains(out, "## Latest page snapshot") {
-		t.Fatalf("drag = %q", out)
+	}); !strings.Contains(errText, "ERR_SCOPED_CAPABILITY") {
+		t.Fatalf("drag err = %q, want ERR_SCOPED_CAPABILITY", errText)
 	}
 
 	// press_key with includeSnapshot
@@ -410,13 +433,6 @@ func TestEvaluateScriptTool(t *testing.T) {
 			"result": map[string]any{"value": map[string]any{"expr": cmd["expression"], "sum": 3}},
 		}
 	})
-	mb.onCDP("DOM.resolveNode", func(params map[string]any) map[string]any {
-		return cdpOK(map[string]any{"object": map[string]any{"objectId": "obj-22"}})
-	})
-	mb.onCDP("Runtime.callFunctionOn", func(params map[string]any) map[string]any {
-		return cdpOK(map[string]any{"result": map[string]any{"value": "Learn more"}})
-	})
-
 	s := newTestServer(t, mb)
 	cs := newTestMCPClient(t, s)
 	_ = callToolText(t, cs, "take_snapshot", map[string]any{"pageId": 1})
@@ -460,55 +476,21 @@ func TestEvaluateScriptTool(t *testing.T) {
 		t.Fatalf("plain object eval expression = %v", evalCmds)
 	}
 
-	// uid arg with extra args forwards all arguments in order
-	mb.resetRequests()
-	out = callToolText(t, cs, "evaluate_script", map[string]any{
-		"pageId":   1,
-		"function": "(prefix, el, opts) => prefix + el.textContent + opts.suffix",
-		"args": []any{
-			"pre:",
-			map[string]any{"uid": "1_1"},
-			map[string]any{"suffix": "!"},
-		},
-	})
-	if !strings.Contains(out, `"result":"Learn more"`) {
-		t.Fatalf("multi-arg uid evaluate_script = %q", out)
-	}
-	fnCalls := mb.cdpCalls("Runtime.callFunctionOn")
-	if len(fnCalls) != 1 {
-		t.Fatalf("Runtime.callFunctionOn calls = %d, want 1", len(fnCalls))
-	}
-	decl := strAny(fnCalls[0]["functionDeclaration"])
-	if !strings.Contains(decl, "splice(1, 0, this)") {
-		t.Fatalf("functionDeclaration = %q, want splice(1, 0, this)", decl)
-	}
-	callArgs, _ := fnCalls[0]["arguments"].([]any)
-	if len(callArgs) != 2 {
-		t.Fatalf("Runtime.callFunctionOn arguments = %v, want 2 extra args", callArgs)
-	}
-	arg0, _ := callArgs[0].(map[string]any)
-	arg1, _ := callArgs[1].(map[string]any)
-	arg1Val, _ := arg1["value"].(map[string]any)
-	if strAny(arg0["value"]) != "pre:" || strAny(arg1Val["suffix"]) != "!" {
-		t.Fatalf("Runtime.callFunctionOn arguments = %v, want [pre:, {suffix:!}]", callArgs)
-	}
-
-	// uid arg
-	out = callToolText(t, cs, "evaluate_script", map[string]any{
+	// uid arg is refused before dispatch (unscoped CDP path).
+	if errText := callToolError(t, cs, "evaluate_script", map[string]any{
 		"pageId":   1,
 		"function": "(el) => el.textContent",
 		"args":     []any{map[string]any{"uid": "1_1"}},
-	})
-	if !strings.Contains(out, `"result":"Learn more"`) {
-		t.Fatalf("uid evaluate_script = %q", out)
+	}); !strings.Contains(errText, "ERR_SCOPED_CAPABILITY") {
+		t.Fatalf("uid evaluate_script err = %q, want ERR_SCOPED_CAPABILITY", errText)
 	}
 
-	// filePath
+	// filePath with plain args
 	dest := filepath.Join(t.TempDir(), "eval.json")
 	out = callToolText(t, cs, "evaluate_script", map[string]any{
 		"pageId":   1,
-		"function": "(el) => el.textContent",
-		"args":     []any{map[string]any{"uid": "1_1"}},
+		"function": "(a) => a + 1",
+		"args":     []any{41},
 		"filePath": dest,
 	})
 	if out != "result saved to "+dest {
@@ -518,26 +500,36 @@ func TestEvaluateScriptTool(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read eval file: %v", err)
 	}
-	if strings.TrimSpace(string(raw)) != `"Learn more"` {
-		t.Fatalf("eval file content = %q", string(raw))
+	// The result file is MarshalIndent output, so compare the parsed
+	// value rather than a compact-JSON substring.
+	var saved map[string]any
+	if err := json.Unmarshal(raw, &saved); err != nil {
+		t.Fatalf("unmarshal eval file %q: %v", string(raw), err)
+	}
+	if intVal(saved["sum"]) != 3 {
+		t.Fatalf("eval file content = %q, want sum 3", string(raw))
 	}
 }
 
 func TestTakeScreenshotTool(t *testing.T) {
 	mb := newMockBridge(t)
-	imgBytes := []byte("fake-image-payload")
-	mb.onCDP("Page.captureScreenshot", func(params map[string]any) map[string]any {
-		return cdpOK(map[string]any{"data": base64.StdEncoding.EncodeToString(imgBytes)})
-	})
-	mb.onCDP("DOM.getBoxModel", func(params map[string]any) map[string]any {
-		return cdpOK(map[string]any{
-			"model": map[string]any{"content": []any{5.0, 15.0, 55.0, 15.0, 55.0, 35.0, 5.0, 35.0}},
-		})
-	})
-	mb.onCmd("eval", func(cmd map[string]any) map[string]any {
+	pngBytes := append([]byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}, []byte("fake-png-payload")...)
+	jpegBytes := append([]byte{0xff, 0xd8, 0xff}, []byte("fake-jpeg-payload")...)
+	mb.onCmd("screenshot", func(cmd map[string]any) map[string]any {
+		data := pngBytes
+		format := strAny(cmd["format"])
+		if format == "" {
+			format = "png"
+		}
+		if format == "jpeg" {
+			data = jpegBytes
+		}
 		return map[string]any{
-			"ok":     true,
-			"result": map[string]any{"value": map[string]any{"w": 1280, "h": 2400}},
+			"ok": true,
+			"result": map[string]any{
+				"base64": base64.StdEncoding.EncodeToString(data),
+				"format": format,
+			},
 		}
 	})
 
@@ -557,11 +549,11 @@ func TestTakeScreenshotTool(t *testing.T) {
 	if !ok {
 		t.Fatalf("content type = %T, want *mcp.ImageContent", res.Content[0])
 	}
-	if ic.MIMEType != "image/png" || string(ic.Data) != string(imgBytes) {
-		t.Fatalf("ImageContent = (%q, %q), want (image/png, %q)", ic.MIMEType, string(ic.Data), string(imgBytes))
+	if ic.MIMEType != "image/png" || string(ic.Data) != string(pngBytes) {
+		t.Fatalf("ImageContent = (%q, %q), want (image/png, %q)", ic.MIMEType, ic.Data, pngBytes)
 	}
 
-	// 2. fullPage + jpeg + quality
+	// 2. fullPage + jpeg + quality -> one scoped screenshot command
 	mb.resetRequests()
 	res, err = cs.CallTool(t.Context(), &mcp.CallToolParams{
 		Name: "take_screenshot",
@@ -579,19 +571,15 @@ func TestTakeScreenshotTool(t *testing.T) {
 	if ic.MIMEType != "image/jpeg" {
 		t.Fatalf("MIMEType = %q, want image/jpeg", ic.MIMEType)
 	}
-	shots := mb.cdpCalls("Page.captureScreenshot")
+	shots := mb.cmdsOfType("screenshot")
 	if len(shots) != 1 {
-		t.Fatalf("captureScreenshot calls = %d, want 1", len(shots))
+		t.Fatalf("screenshot calls = %d, want 1", len(shots))
 	}
-	if strAny(shots[0]["format"]) != "jpeg" || intVal(shots[0]["quality"]) != 80 {
-		t.Fatalf("captureScreenshot params = %v, want format=jpeg quality=80", shots[0])
-	}
-	clip, _ := shots[0]["clip"].(map[string]any)
-	if intVal(clip["x"]) != 0 || intVal(clip["y"]) != 0 || intVal(clip["width"]) != 1280 || intVal(clip["height"]) != 2400 {
-		t.Fatalf("fullPage clip = %v, want 0,0,1280,2400", clip)
+	if strAny(shots[0]["format"]) != "jpeg" || intVal(shots[0]["quality"]) != 80 || shots[0]["fullPage"] != true {
+		t.Fatalf("screenshot cmd = %v, want format=jpeg quality=80 fullPage=true", shots[0])
 	}
 
-	// 3. uid + filePath
+	// 3. uid + filePath -> verified element identity on the command
 	mb.resetRequests()
 	dest := filepath.Join(t.TempDir(), "elem.png")
 	out := callToolText(t, cs, "take_screenshot", map[string]any{
@@ -603,31 +591,39 @@ func TestTakeScreenshotTool(t *testing.T) {
 		t.Fatalf("filePath screenshot = %q", out)
 	}
 	gotBytes, err := os.ReadFile(dest)
-	if err != nil || string(gotBytes) != string(imgBytes) {
-		t.Fatalf("saved screenshot = (%q, %v), want %q", string(gotBytes), err, string(imgBytes))
+	if err != nil || string(gotBytes) != string(pngBytes) {
+		t.Fatalf("saved screenshot = (%q, %v), want %q", string(gotBytes), err, string(pngBytes))
 	}
-	shots = mb.cdpCalls("Page.captureScreenshot")
-	clip, _ = shots[0]["clip"].(map[string]any)
-	if x, _ := numVal(clip["x"]); x != 5 {
-		t.Fatalf("uid clip.x = %v, want 5", clip["x"])
-	}
-	if y, _ := numVal(clip["y"]); y != 15 {
-		t.Fatalf("uid clip.y = %v, want 15", clip["y"])
+	shots = mb.cmdsOfType("screenshot")
+	if len(shots) != 1 || intVal(shots[0]["backendNodeId"]) != 22 || strAny(shots[0]["snapshotId"]) == "" {
+		t.Fatalf("uid screenshot cmd = %v, want backendNodeId=22 with snapshotId", shots)
 	}
 
 	// 4. empty image data error
-	mb.onCDP("Page.captureScreenshot", func(params map[string]any) map[string]any {
-		return cdpOK(map[string]any{"data": ""})
+	mb.onCmd("screenshot", func(cmd map[string]any) map[string]any {
+		return map[string]any{
+			"ok": true,
+			"result": map[string]any{
+				"base64": "",
+				"format": "png",
+			},
+		}
 	})
-	if errText := callToolError(t, cs, "take_screenshot", map[string]any{"pageId": 1}); !strings.Contains(errText, "no image data") {
+	if errText := callToolError(t, cs, "take_screenshot", map[string]any{"pageId": 1}); !strings.Contains(errText, "unconfirmed or oversized screenshot") {
 		t.Fatalf("empty image data err = %q", errText)
 	}
 
 	// 5. invalid base64 image data error
-	mb.onCDP("Page.captureScreenshot", func(params map[string]any) map[string]any {
-		return cdpOK(map[string]any{"data": "!!!not-valid-base64!!!"})
+	mb.onCmd("screenshot", func(cmd map[string]any) map[string]any {
+		return map[string]any{
+			"ok": true,
+			"result": map[string]any{
+				"base64": "!!!not-valid-base64!!!",
+				"format": "png",
+			},
+		}
 	})
-	if errText := callToolError(t, cs, "take_screenshot", map[string]any{"pageId": 1}); !strings.Contains(errText, "base64") {
-		t.Fatalf("invalid base64 err = %q, want base64 decode error", errText)
+	if errText := callToolError(t, cs, "take_screenshot", map[string]any{"pageId": 1}); !strings.Contains(errText, "invalid screenshot data") {
+		t.Fatalf("invalid base64 err = %q, want invalid screenshot data", errText)
 	}
 }
