@@ -173,10 +173,10 @@ test("wiring: background.js replaces global CDP singletons with tabStates and cl
   // Attach clears only the target tab's capture state.
   expect(BACKGROUND).toContain("clearTabCapture(tabStates, tabId);");
 
-  // Cleanup via shared cleanupDetachedTab (detachTab + onDetach) and onRemoved.
+  // Cleanup via shared clearAttachment (detachOwned, onDetach, onRemoved, release, close_tab) and onRemoved.
   const deleteCalls = BACKGROUND.match(/deleteTabState\(tabStates,/g) || [];
   expect(deleteCalls.length).toBeGreaterThanOrEqual(2);
-  const detachCleanupCalls = BACKGROUND.match(/cleanupDetachedTab\(/g) || [];
+  const detachCleanupCalls = BACKGROUND.match(/clearAttachment\(/g) || [];
   expect(detachCleanupCalls.length).toBeGreaterThanOrEqual(3);
 
   // BUILD was bumped for this change.

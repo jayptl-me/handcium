@@ -55,7 +55,7 @@ func TestRunModelsAllSitesFail(t *testing.T) {
 	t.Setenv("HANDCIUM_MODELS_CACHE", cachePath)
 
 	setupMockBridge(t, func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, map[string]any{"ok": false, "error": "claim failed for test"})
+		scopedErr(w, "claim failed for test")
 	})
 
 	// Text output
@@ -128,14 +128,17 @@ func TestRunModelsRefreshMixedTextAndJSON(t *testing.T) {
 			t.Errorf("decode: %v", err)
 			return
 		}
+		unwrapCmd(&req)
 		mu.Lock()
 		defer mu.Unlock()
 		switch req.Cmd["type"] {
+		case "ensure_window":
+			scopedOK(w, map[string]any{"windowId": 1})
 		case "claim":
 			u, _ := req.Cmd["url"].(string)
 			switch {
 			case strings.Contains(u, "gemini"):
-				writeJSON(w, map[string]any{"ok": false, "error": "gemini tab unavailable"})
+				scopedErr(w, "gemini tab unavailable")
 				return
 			case strings.Contains(u, "chatgpt"):
 				nextTab++
@@ -147,11 +150,11 @@ func TestRunModelsRefreshMixedTextAndJSON(t *testing.T) {
 				nextTab++
 				tabSite[nextTab] = "mistral"
 			}
-			writeJSON(w, map[string]any{"ok": true, "result": map[string]any{"tabId": nextTab, "windowId": 1}})
+			scopedOK(w, map[string]any{"tabId": nextTab, "windowId": 1, "ours": true, "ownerVerified": true})
 		case "activate_tab":
-			writeJSON(w, map[string]any{"ok": true, "result": map[string]any{}})
+			scopedOK(w, map[string]any{"tabId": req.Cmd["tabId"]})
 		case "cdp":
-			writeJSON(w, map[string]any{"ok": true, "result": map[string]any{"result": map[string]any{}}})
+			scopedOK(w, map[string]any{"result": map[string]any{}})
 		case "close_tab":
 			id := toInt(req.Cmd["tabId"])
 			if tabSite[id] == "chatgpt" {
@@ -159,7 +162,7 @@ func TestRunModelsRefreshMixedTextAndJSON(t *testing.T) {
 				_, _ = w.Write([]byte("{bad json"))
 				return
 			}
-			writeJSON(w, map[string]any{"ok": true, "result": map[string]any{}})
+			scopedOK(w, map[string]any{"closed": id})
 		case "eval":
 			id := toInt(req.Cmd["tabId"])
 			site := tabSite[id]
@@ -167,22 +170,22 @@ func TestRunModelsRefreshMixedTextAndJSON(t *testing.T) {
 			n := evalCounts[id]
 			if site == "claude" {
 				// No picker found -> RefreshSite fails.
-				writeJSON(w, map[string]any{"ok": true, "result": map[string]any{"value": `{"ok":false,"why":"no picker"}`}})
+				scopedOK(w, map[string]any{"value": `{"ok":false,"why":"no picker"}`})
 				return
 			}
 			switch n {
 			case 1:
 				// AwaitComposer
-				writeJSON(w, map[string]any{"ok": true, "result": map[string]any{"value": `{"ok":true}`}})
+				scopedOK(w, map[string]any{"value": `{"ok":true}`})
 			case 2:
 				// awaitPicker / Page
-				writeJSON(w, map[string]any{"ok": true, "result": map[string]any{"value": `{"ok":true,"label":"Model","x":100,"y":200}`}})
+				scopedOK(w, map[string]any{"value": `{"ok":true,"label":"Model","x":100,"y":200}`})
 			default:
 				// menuRows
 				if site == "mistral" {
-					writeJSON(w, map[string]any{"ok": true, "result": map[string]any{"value": string(mistralMenuBytes)}})
+					scopedOK(w, map[string]any{"value": string(mistralMenuBytes)})
 				} else {
-					writeJSON(w, map[string]any{"ok": true, "result": map[string]any{"value": string(chatgptMenuBytes)}})
+					scopedOK(w, map[string]any{"value": string(chatgptMenuBytes)})
 				}
 			}
 		}
