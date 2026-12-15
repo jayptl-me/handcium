@@ -490,7 +490,7 @@ func TestMCPRejectsUnscopedBeforeDispatch(t *testing.T) {
 	}
 	if _, err := s.evaluate(evaluateIn{
 		Function: "el => el.tagName",
-		Args:     []json.RawMessage{json.RawMessage(`{"uid":"e1"}`)},
+		Args:     []any{map[string]any{"uid": "e1"}},
 	}); err == nil || !strings.Contains(err.Error(), "ERR_SCOPED_CAPABILITY") {
 		t.Errorf("accepted uid evaluate_script before dispatch: %v", err)
 	}

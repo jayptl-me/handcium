@@ -322,7 +322,7 @@ type typeTextIn struct {
 type evaluateIn struct {
 	PageID   *int64            `json:"pageId,omitempty" jsonschema:"Page to evaluate in"`
 	Function string            `json:"function,omitempty" jsonschema:"Function to call, for example () => document.title"`
-	Args     []json.RawMessage `json:"args,omitempty" jsonschema:"Arguments as plain JSON values"`
+	Args     []any             `json:"args,omitempty" jsonschema:"Arguments as plain JSON values"`
 	FilePath *string           `json:"filePath,omitempty" jsonschema:"Write the JSON result here instead of returning it"`
 }
 
@@ -552,9 +552,7 @@ func (s *Server) evaluate(in evaluateIn) (string, error) {
 		return "", errors.New("function is required")
 	}
 	args := make([]any, 0, len(in.Args))
-	for _, raw := range in.Args {
-		var v any
-		_ = json.Unmarshal(raw, &v)
+	for _, v := range in.Args {
 		if m, ok := v.(map[string]any); ok {
 			if _, has := m["uid"]; has {
 				return "", errUnscopedTool

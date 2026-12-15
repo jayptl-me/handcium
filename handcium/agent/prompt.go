@@ -153,25 +153,25 @@ func touchSessionState(state map[string]any, sessionID, cwd string) {
 		entry["cwd"] = cwd
 	}
 	entry["touchedAt"] = nowUnix()
+	sessions[sessionID] = entry
 	// Closed tabs leave dead entries; keep the file small. The current
 	// session was touched just now, so it is never the one dropped.
 	if len(sessions) > 20 {
 		keys := make([]string, 0, len(sessions))
 		for k := range sessions {
-			keys = append(keys, k)
+			if k != sessionID {
+				keys = append(keys, k)
+			}
 		}
 		sort.Slice(keys, func(i, j int) bool {
 			ei, _ := sessions[keys[i]].(map[string]any)
 			ej, _ := sessions[keys[j]].(map[string]any)
 			return floatField(ei, "touchedAt") < floatField(ej, "touchedAt")
 		})
-		for _, k := range keys[:len(keys)-20] {
-			if k != sessionID {
-				delete(sessions, k)
-			}
+		for _, k := range keys[:len(sessions)-20] {
+			delete(sessions, k)
 		}
 	}
-	sessions[sessionID] = entry
 	// hands.py has no idea which thread it serves: the last turn's
 	// directory wins in the shared state file.
 	wd := strField(entry, "cwd")
