@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -132,18 +133,28 @@ var sendFunc = func(path string, body []byte, timeout time.Duration) (map[string
 		return nil, &BridgeUnavailable{Msg: fmt.Sprintf("browser bridge connection failed: %v", err)}
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, &BridgeUnavailable{Msg: fmt.Sprintf("browser bridge refused %s (HTTP %d)", path, resp.StatusCode)}
-	}
 	data, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return nil, err
 	}
-	if len(bytes.TrimSpace(data)) == 0 {
-		data = []byte("{}")
+	trimmed := bytes.TrimSpace(data)
+	if resp.StatusCode != http.StatusOK {
+		if resp.StatusCode >= 400 && len(trimmed) > 0 {
+			var out map[string]any
+			if json.Unmarshal(trimmed, &out) == nil && out != nil {
+				if errMsg, ok := out["error"].(string); ok && strings.TrimSpace(errMsg) != "" {
+					out["ok"] = false
+					return out, nil
+				}
+			}
+		}
+		return nil, &BridgeUnavailable{Msg: fmt.Sprintf("browser bridge refused %s (HTTP %d)", path, resp.StatusCode)}
+	}
+	if len(trimmed) == 0 {
+		trimmed = []byte("{}")
 	}
 	var out map[string]any
-	if err := json.Unmarshal(data, &out); err != nil {
+	if err := json.Unmarshal(trimmed, &out); err != nil {
 		return nil, err
 	}
 	if out == nil {
@@ -346,7 +357,7 @@ func Count(value any) (int, bool) {
 		// encoding/json without UseNumber lands here; an integral value is
 		// the bridge's int seen through Go's decoder. Wire reads use
 		// UseNumber, so fractional floats stay unreadable via json.Number.
-		if v == float64(int64(v)) {
+		if !math.IsNaN(v) && !math.IsInf(v, 0) && v == float64(int64(v)) {
 			return int(v), true
 		}
 		return 0, false
