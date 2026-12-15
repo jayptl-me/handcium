@@ -216,17 +216,18 @@ describe("MCP server over stdio (spec 3)", () => {
     expect(e.cmds.slice(before).filter((c) => String(c.type).startsWith("dom_")).length).toBe(0);
   }, T);
 
-  test("dia_dom read sends dom_read for the named tab", async () => {
+  // The scoped protocol has no direct DOM command: every dia_dom action
+  // refuses and sends nothing (tools2.go registers it unavailable).
+  test("dia_dom read refuses and sends no dom_read", async () => {
     const e = r.ext(dia());
     const s = await r.server();
-    await s.call("dia_dom", { action: "read", tab_id: 101 });
-    const d = e.ofType("dom_read");
-    expect(d.length).toBe(1);
-    expect(d[0].tabId).toBe(101);
+    const res = await s.call("dia_dom", { action: "read", tab_id: 101 });
+    expect(res.isError).toBe(true);
+    expect(e.ofType("dom_read").length).toBe(0);
   }, T);
 
   test("dia_claim never sends force", async () => {
-    const e = r.ext(dia({ ensure_window: () => ({ ok: true, result: { windowId: 5 } }), claim: (c) => ({ ok: true, result: { tabId: 303, windowId: c.windowId ?? 5 } }) }));
+    const e = r.ext(dia({ ensure_window: () => ({ ok: true, result: { windowId: 5 } }), claim: (c) => ({ ok: true, result: { tabId: 303, windowId: c.windowId ?? 5, ours: true, ownerVerified: true } }) }));
     const s = await r.server();
     await s.call("dia_claim", { url: "https://claim.test/" });
     const claims = e.ofType("claim");
@@ -245,11 +246,14 @@ describe("MCP server over stdio (spec 3)", () => {
   }, T);
 
   test("dia_release sends one release for this agent and returns the extension's answer", async () => {
-    const e = r.ext(dia({ release: () => ({ ok: true, result: { closed: [7] } }) }));
+    const e = r.ext(dia({ release: () => ({ ok: true, result: {
+      closed: [7], detached: [], failedToClose: [], failedToDetach: [], unattributed: [],
+    } }) }));
     const s = await r.server();
     const res = await s.call("dia_release", {});
     expect(res.isError).toBe(false);
     expect(JSON.parse(res.text).closed).toEqual([7]);
+    expect(JSON.parse(res.text).complete).toBe(true);
     expect(e.ofType("release").length).toBe(1);
   }, T);
 
@@ -261,8 +265,10 @@ describe("MCP server over stdio (spec 3)", () => {
     const res = await s.call("evaluate_script", { function: "() => 1" });
     const took = (performance.now() - st) / 1000;
     expect(res.isError).toBe(true);
-    expect(res.text).toContain("did not answer in time");
-    expect(res.text).toContain("It started");
+    // A started command whose reply never lands is unconfirmed, never
+    // replayed: the bridge answers ERR_SCOPED_UNCONFIRMED.
+    expect(res.text).toContain("ERR_SCOPED_UNCONFIRMED");
+    expect(res.text).toContain("do not replay");
     expect(took).toBeGreaterThan(2.5);
     expect(took).toBeLessThan(15);
     expect(e.ofType("eval").length).toBe(1); // a started command is never re-sent
