@@ -2,6 +2,7 @@ package models
 
 import (
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -11,7 +12,7 @@ import (
 
 func TestChatGPTCatalogIsTodaysPage(t *testing.T) {
 	want := []string{
-		"auto", "gpt-6-2-astra", "gpt-6-2-sol", "gpt-6-2", "gpt-6-1-terra",
+		"auto", "think", "gpt-6-2-astra", "gpt-6-2-sol", "gpt-6-2", "gpt-6-1-terra",
 		"gpt-6-luna", "gpt-6-1-sol", "gpt-6-astra", "gpt-6-sol", "gpt-6",
 		"gpt-5-6-sol", "gpt-5-6", "gpt-5-6-terra", "gpt-5-6-luna",
 	}
@@ -44,6 +45,8 @@ func TestMatchCases(t *testing.T) {
 	mustMatch(t, "Everyday help 4 Hydrogen", "gemini", "hydrogen")
 	mustMatch(t, "Code and complex work 4 Carbon", "gemini", "carbon")
 	mustMatch(t, "Auto Adapts to your needs", "gemini", "auto")
+	mustMatch(t, "Instant", "chatgpt", "auto")
+	mustMatch(t, "Think", "chatgpt", "think")
 }
 
 func TestUnofferedMatchesNothing(t *testing.T) {
@@ -52,6 +55,68 @@ func TestUnofferedMatchesNothing(t *testing.T) {
 	}
 	if got, ok := Match("", "chatgpt"); ok || got != "" {
 		t.Fatalf("empty matched %q,%v", got, ok)
+	}
+}
+
+// Free-tier names researched 2026-12-11 (handcium-harness research report):
+// ChatGPT Instant/Think are real free picker labels; Claude Sonnet 4.6 left
+// the selector on 8 Dec 2026; Gemini Neon is Pro+, Carbon Ultra-only, and
+// Argon/Pro/Flash are not current rows; Mistral Large/GLM free status is
+// UNKNOWN, anticipated only if offered.
+func TestFreeTierNames20261211(t *testing.T) {
+	mustMatch(t, "Instant", "chatgpt", "auto")
+	mustMatch(t, "Think", "chatgpt", "think")
+	// Instant is the page's name for the auto row (the value agents and
+	// refresh already pin), not a separate slug: refresh maps both the
+	// Instant and Default rows to auto.
+	if ChatGPTCatalog[0].Value != "auto" || ChatGPTCatalog[0].Name != "Instant" {
+		t.Fatalf("chatgpt first row = %+v, want auto named Instant", ChatGPTCatalog[0])
+	}
+	if !slices.Contains(entryValues(Catalog("chatgpt")), "think") {
+		t.Fatalf("chatgpt think row missing: %v", entryValues(Catalog("chatgpt")))
+	}
+	// Auto stays the recorded-only row (Switch refuses it as before).
+	if DefaultModelFor("chatgpt") != "auto" {
+		t.Fatalf("chatgpt default = %q, want auto", DefaultModelFor("chatgpt"))
+	}
+	if slices.Contains(entryValues(Catalog("claude")), "sonnet-4-6") {
+		t.Fatal("claude sonnet-4-6 row must be retired (removed upstream 8 Dec 2026)")
+	}
+	if got, ok := Match("Sonnet 4.6", "claude"); ok {
+		t.Fatalf("Sonnet 4.6 matched %q, want nothing", got)
+	}
+	if DefaultModelFor("claude") != "sonnet-5-5" {
+		t.Fatalf("claude default = %q, want sonnet-5-5", DefaultModelFor("claude"))
+	}
+	claudeVals := entryValues(Catalog("claude"))
+	if !slices.Contains(claudeVals, "opus-5-5") || !slices.Contains(claudeVals, "fable-5-2") {
+		t.Fatal("claude locked Opus/Fable rows must stay")
+	}
+	geminiDesc := map[string]string{}
+	for _, e := range GeminiCatalog {
+		geminiDesc[e.Value] = e.Description
+	}
+	if !strings.Contains(geminiDesc["neon"], "Pro") {
+		t.Fatalf("gemini neon description = %q, want Pro tier named", geminiDesc["neon"])
+	}
+	if !strings.Contains(geminiDesc["carbon"], "Ultra") {
+		t.Fatalf("gemini carbon description = %q, want Ultra tier named", geminiDesc["carbon"])
+	}
+	geminiVals := entryValues(Catalog("gemini"))
+	for _, v := range []string{"argon", "pro", "flash", "flash-lite"} {
+		if slices.Contains(geminiVals, v) {
+			t.Fatalf("gemini %q must not be a catalog row", v)
+		}
+	}
+	for _, e := range MistralCatalog {
+		if e.Value == "mistral-large-4" || strings.HasPrefix(e.Value, "glm-") {
+			if !strings.Contains(e.Description, "UNKNOWN") || !strings.Contains(e.Description, "only if") {
+				t.Fatalf("mistral %s description = %q, want UNKNOWN free status, only-if-offered", e.Value, e.Description)
+			}
+		}
+	}
+	if DefaultModelFor("mistral") != "fast" {
+		t.Fatalf("mistral default = %q, want fast", DefaultModelFor("mistral"))
 	}
 }
 

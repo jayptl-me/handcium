@@ -1,8 +1,10 @@
 // Package models knows which model answers a thread, per site.
 //
 // Port of dia-agent/models.py. Labels are the pages' own, read live
-// 2026-12-09; a model the account does not offer simply does not move the
-// page, and Switch says so instead of claiming a move nobody saw.
+// 2026-12-09; free-tier names updated 2026-12-11 from the handcium-harness
+// research report (official help/pricing pages, no sign-in). A model the
+// account does not offer simply does not move the page, and Switch says so
+// instead of claiming a move nobody saw.
 package models
 
 import (
@@ -25,7 +27,8 @@ type Entry struct {
 // Catalogs per site, in page order. Order is behaviour: matching walks it.
 var (
 	ChatGPTCatalog = []Entry{
-		{"auto", "Auto", "the page's own default; ChatGPT picks the model"},
+		{"auto", "Instant", "the page default; fast responses for everyday questions; free (GPT-5.6 Luna)"},
+		{"think", "Think", "ask ChatGPT to think longer; free (GPT-5.6 Luna)"},
 		{"gpt-6-2-astra", "GPT-6.2 Astra", "top menu; only if the page offers it"},
 		{"gpt-6-2-sol", "GPT-6.2 Sol", "top menu; only if the page offers it"},
 		{"gpt-6-2", "GPT-6.2", "top menu; only if the page offers it"},
@@ -53,20 +56,19 @@ var (
 		{"opus-4-7", "Opus 4.7", "locked unless Pro"},
 		{"opus-4-6", "Opus 4.6", "locked unless Pro"},
 		{"opus-3", "Opus 3", "locked unless Pro"},
-		{"sonnet-4-6", "Sonnet 4.6", "locked; the page said available until December 8"},
 	}
 	MistralCatalog = []Entry{
 		{"fast", "Fast", "get answers fast (Work mode)"},
 		{"think", "Think", "handle complex tasks (Work mode)"},
-		{"mistral-large-4", "Mistral Large 4", "Work model"},
-		{"glm-5-3", "GLM 5.3", "Work model"},
-		{"glm-5-3-flash-preview", "GLM 5.3 Flash Preview", "Work model"},
+		{"mistral-large-4", "Mistral Large 4", "Work model; only if the page offers it; free status UNKNOWN"},
+		{"glm-5-3", "GLM 5.3", "Work model; only if the page offers it; free status UNKNOWN"},
+		{"glm-5-3-flash-preview", "GLM 5.3 Flash Preview", "Work model; only if the page offers it; free status UNKNOWN"},
 	}
 	GeminiCatalog = []Entry{
 		{"auto", "Auto", "adapts to your needs"},
 		{"hydrogen", "Hydrogen", "everyday help"},
-		{"neon", "Neon", "deeper analysis"},
-		{"carbon", "Carbon", "code and complex work"},
+		{"neon", "Neon", "deeper analysis; paid (Pro+)"},
+		{"carbon", "Carbon", "code and complex work; paid (Ultra only)"},
 	}
 )
 
