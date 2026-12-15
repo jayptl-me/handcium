@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/jayptl-me/handcium/handcium/sites"
+	"github.com/jayptl-me/handcium/internal/sysutil"
 )
 
 // Timing knobs, measured on the live page (27 Nov 2026). A site may carry
@@ -139,7 +140,7 @@ type Tab interface {
 }
 
 // Driver opens tabs. Adapter needed from handcium/tabdriver: Claim opens
-// a tab we own (in windowID when non-zero) and returns it with its window;
+// a tab we own in a positive managed window ID and returns it with its window;
 // Attach reattaches to a known tab id, erroring ErrTabClosed when gone;
 // CloseTab closes one tab; TidyWindows removes empty shells we own.
 type Driver interface {
@@ -170,14 +171,6 @@ func isFrozen(err error) bool {
 	return err != nil && strings.Contains(err.Error(), FrozenMarker)
 }
 
-func truncateRunes(s string, n int) string {
-	r := []rune(s)
-	if len(r) <= n {
-		return s
-	}
-	return string(r[:n])
-}
-
 // Flat collapses whitespace runs, for comparing what we typed with what
 // landed (the composer adds newlines; a literal check fails on nothing).
 func Flat(text string) string { return strings.Join(strings.Fields(text), " ") }
@@ -187,7 +180,7 @@ func Landed(text, draft string, take int) bool {
 	if take <= 0 {
 		take = 24
 	}
-	head := truncateRunes(Flat(text), take)
+	head := sysutil.TruncateRunes(Flat(text), take)
 	return head != "" && strings.Contains(Flat(draft), head)
 }
 
@@ -316,32 +309,34 @@ func siteOrDefault(site *sites.Site) *sites.Site {
 	return s
 }
 
-// Open is a brand-new chat in a tab we own, in the harness's one agent
-// window: shown once, unfocused, which is the only thing that stops Dia
-// parking it forever. Falls back to a plain claim when the window dance
-// fails.
+// Open is a brand-new chat in a tab we own, in this session's leased
+// window (one window per helper, cap 2, allocated by the extension):
+// shown once, unfocused, which is the only thing that stops Dia
+// parking it forever. No fallback: a claim can run even if its answer is lost,
+// and omitting the window would target the user's current browser window.
 func Open(ctx context.Context, driver Driver, site *sites.Site, session string, active bool) (*Conversation, error) {
 	site = siteOrDefault(site)
 	if driver == nil {
 		return nil, turnErr("no tab driver wired")
 	}
-	var tab Tab
 	win, err := driver.EnsureWindow(ctx)
-	if err == nil {
-		made, _, cerr := driver.Claim(ctx, site.Home, active, win)
-		if cerr == nil && made != nil {
-			tab = made
-			if !active {
-				_ = driver.ActivateTab(ctx, tab.ID())
-			}
-		}
+	if err != nil {
+		return nil, err
 	}
-	if tab == nil {
-		made, _, err := driver.Claim(ctx, site.Home, active, 0)
-		if err != nil {
+	if win <= 0 {
+		return nil, turnErr("no managed window was confirmed")
+	}
+	tab, claimedWin, err := driver.Claim(ctx, site.Home, active, win)
+	if err != nil {
+		return nil, err
+	}
+	if tab == nil || tab.ID() <= 0 || claimedWin != win {
+		return nil, turnErr("claim did not confirm a tab in the managed window")
+	}
+	if !active {
+		if err := driver.ActivateTab(ctx, tab.ID()); err != nil {
 			return nil, err
 		}
-		tab = made
 	}
 	conv := &Conversation{Tab: tab, Site: site, Session: session, Driver: driver}
 	if err := conv.Boot(ctx, 0); err != nil {
@@ -394,7 +389,7 @@ func (c *Conversation) Boot(ctx context.Context, limitS float64) error {
 func (c *Conversation) Wake(ctx context.Context, settleS float64) bool {
 	if err := c.Tab.Reload(ctx); err != nil {
 		logf("wake: the tab would not reload (%v)", err)
-		Stuck.Note(c.Session, "reload", false, truncateRunes(err.Error(), 160))
+		Stuck.Note(c.Session, "reload", false, sysutil.TruncateRunes(err.Error(), 160))
 		return false
 	}
 	Stuck.Note(c.Session, "reload", true, "")
@@ -443,7 +438,7 @@ func (c *Conversation) ChatTitle(ctx context.Context) string {
 		}
 		s = s2
 	}
-	return truncateRunes(s.Title, 1024)
+	return sysutil.TruncateRunes(s.Title, 1024)
 }
 
 func completionOf(site *sites.Site) string {
@@ -1005,7 +1000,7 @@ func (c *Conversation) Ask(ctx context.Context, text string, limitS float64, pro
 	tabID := c.TabID()
 	now := float64(time.Now().UnixMicro()) / 1e6
 	ReceiptWrite(Receipt{At: now, Site: c.Site.ID, URL: c.url, Tab: &tabID,
-		MessageID: baseID, Sent: truncateRunes(text, 400)}, c.Site.ID, c.Session)
+		MessageID: baseID, Sent: sysutil.TruncateRunes(text, 400)}, c.Site.ID, c.Session)
 	if err := c.Send(ctx, text); err != nil {
 		return Result{}, err
 	}
@@ -1013,7 +1008,7 @@ func (c *Conversation) Ask(ctx context.Context, text string, limitS float64, pro
 		c.url = s.URL
 	}
 	ReceiptWrite(Receipt{At: float64(time.Now().UnixMicro()) / 1e6, Site: c.Site.ID, URL: c.url,
-		MessageID: baseID, Sent: truncateRunes(text, 400)}, c.Site.ID, c.Session)
+		MessageID: baseID, Sent: sysutil.TruncateRunes(text, 400)}, c.Site.ID, c.Session)
 	result, err := c.Wait(ctx, WaitOptions{
 		Baseline: baseline, LimitS: limitS, Progress: progress,
 		ShouldStop: shouldStop, Base: base,

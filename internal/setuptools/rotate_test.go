@@ -90,3 +90,40 @@ func TestRotateTokenWritesBothKeepsOldNeverPrints(t *testing.T) {
 		t.Fatal("the --apply run never says it is writing")
 	}
 }
+
+func TestRotateMainFlags(t *testing.T) {
+	cfg, root, _ := setupCfg(t)
+	_ = os.Remove(filepath.Join(root, ".bridge-token"))
+	_ = os.Remove(filepath.Join(root, "extension", "bridge-token.txt"))
+
+	// Default (no flags) is a dry run and writes nothing.
+	cfg = resetOut(cfg)
+	if rc := RotateMain(nil, cfg); rc != 0 {
+		t.Fatalf("dry run rc=%d out=%s", rc, outText(cfg))
+	}
+	if !strings.Contains(outText(cfg), "dry run: nothing written") {
+		t.Fatalf("expected dry-run message:\n%s", outText(cfg))
+	}
+	if fileExists(filepath.Join(root, ".bridge-token")) {
+		t.Fatal("dry run must not create .bridge-token")
+	}
+
+	// --apply writes both copies.
+	cfg = resetOut(cfg)
+	if rc := RotateMain([]string{"--apply"}, cfg); rc != 0 {
+		t.Fatalf("--apply rc=%d out=%s", rc, outText(cfg))
+	}
+	assertTokenPair(t, root, "RotateMain --apply")
+
+	// --help exits 0.
+	cfg = resetOut(cfg)
+	if rc := RotateMain([]string{"--help"}, cfg); rc != 0 {
+		t.Fatalf("--help rc=%d, want 0", rc)
+	}
+
+	// Unknown flag exits 2.
+	cfg = resetOut(cfg)
+	if rc := RotateMain([]string{"--bogus"}, cfg); rc != 2 {
+		t.Fatalf("unknown flag rc=%d, want 2", rc)
+	}
+}

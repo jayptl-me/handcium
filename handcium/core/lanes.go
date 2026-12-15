@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/jayptl-me/handcium/handcium/sites"
+	"github.com/jayptl-me/handcium/internal/sysutil"
 )
 
 // Lanes: more than one web chat at once, each with its own tab and receipt.
@@ -176,8 +177,8 @@ func Spawn(task, siteID, title string) map[string]any {
 		title = firstLine
 	}
 	mutateLane(laneID, map[string]any{
-		"id": laneID, "site": chosen.ID, "task": truncRunes(text, 2000),
-		"title": truncRunes(title, 90), "status": "running",
+		"id": laneID, "site": chosen.ID, "task": sysutil.TruncateRunes(text, 2000),
+		"title": sysutil.TruncateRunes(title, 90), "status": "running",
 		"startedAt": nowFloat(), "finishedAt": nil, "outcome": nil,
 		"answer": "", "tab": nil, "turnMs": nil,
 	})
@@ -206,7 +207,7 @@ func runLane(laneID, siteID, text string) {
 	if OpenConversationFunc == nil {
 		mutateLane(laneID, map[string]any{
 			"status": "failed", "finishedAt": nowFloat(), "outcome": "failed",
-			"answer": "", "error": truncRunes("no conversation opener wired", 600),
+			"answer": "", "error": sysutil.TruncateRunes("no conversation opener wired", 600),
 			"turnMs": int((nowFloat() - started) * 1000),
 		})
 		return
@@ -216,7 +217,7 @@ func runLane(laneID, siteID, text string) {
 	if err != nil {
 		mutateLane(laneID, map[string]any{
 			"status": "failed", "finishedAt": nowFloat(), "outcome": "failed",
-			"answer": "", "error": truncRunes(err.Error(), 600),
+			"answer": "", "error": sysutil.TruncateRunes(err.Error(), 600),
 			"turnMs": int((nowFloat() - started) * 1000),
 		})
 		return
@@ -226,7 +227,7 @@ func runLane(laneID, siteID, text string) {
 	if err != nil {
 		mutateLane(laneID, map[string]any{
 			"status": "failed", "finishedAt": nowFloat(), "outcome": "failed",
-			"answer": "", "error": truncRunes(err.Error(), 600),
+			"answer": "", "error": sysutil.TruncateRunes(err.Error(), 600),
 			"turnMs": int((nowFloat() - started) * 1000),
 		})
 		return
@@ -234,7 +235,7 @@ func runLane(laneID, siteID, text string) {
 	answerText, _ := result["text"].(string)
 	mutateLane(laneID, map[string]any{
 		"status": "done", "finishedAt": nowFloat(), "outcome": result["outcome"],
-		"answer": truncRunes(strings.TrimSpace(answerText), AnswerStore),
+		"answer": sysutil.TruncateRunes(strings.TrimSpace(answerText), AnswerStore),
 		"turnMs": int((nowFloat() - started) * 1000), "source": result["source"],
 	})
 }
@@ -263,7 +264,7 @@ func LanesList() map[string]any {
 			if idx := strings.Index(trimmed, "\n"); idx >= 0 {
 				first = trimmed[:idx]
 			}
-			firstLine = truncRunes(first, 160)
+			firstLine = sysutil.TruncateRunes(first, 160)
 		}
 		startedAt, hasStarted := lane["startedAt"].(float64)
 		age := 0
@@ -329,7 +330,7 @@ func LaneWait(laneID string, timeoutS float64) map[string]any {
 			answer, _ := lane["answer"].(string)
 			return map[string]any{
 				"ok": true, "lane": laneID, "status": lane["status"],
-				"outcome": lane["outcome"], "answer": truncRunes(answer, AnswerStore),
+				"outcome": lane["outcome"], "answer": sysutil.TruncateRunes(answer, AnswerStore),
 				"turnMs": lane["turnMs"], "error": lane["error"],
 			}
 		}
@@ -358,7 +359,7 @@ func WaitForAll(timeoutS float64) map[string]any {
 			answer, _ := lane["answer"].(string)
 			rows = append(rows, map[string]any{
 				"lane": lane["id"], "status": lane["status"], "outcome": lane["outcome"],
-				"answer": truncRunes(answer, AnswerStore), "error": lane["error"],
+				"answer": sysutil.TruncateRunes(answer, AnswerStore), "error": lane["error"],
 			})
 		}
 	}

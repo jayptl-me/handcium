@@ -194,6 +194,7 @@ test("wiring: background.js imports tab-ownership-guard and bumps BUILD", () => 
   expect(BACKGROUND).toContain("domReadRefusal");
   expect(BACKGROUND).toContain("SENSITIVE_AUTOCOMPLETE_TOKENS");
   expect(BACKGROUND).not.toContain("const BUILD = '2026-12-06-create-tab-agnostic'");
+  expect(BACKGROUND).not.toContain("const BUILD = '2026-12-15-window-lease-v1'");
 });
 
 test("wiring: attach() enforces ownership before chrome.debugger.attach", () => {
@@ -202,7 +203,7 @@ test("wiring: attach() enforces ownership before chrome.debugger.attach", () => 
   const attachEnd = BACKGROUND.indexOf("async function detachTab(", attachStart);
   const attachFn = BACKGROUND.slice(attachStart, attachEnd);
 
-  expect(attachFn).toContain("async function attach(tabId, { force = false } = {})");
+  expect(attachFn).toContain("async function attach(tabId, requiredOwner = null, { force = false } = {})");
   const guardIdx = attachFn.indexOf("attachRefusal(");
   const debuggerIdx = attachFn.indexOf("chrome.debugger.attach(");
   expect(guardIdx).toBeGreaterThan(-1);
@@ -216,12 +217,12 @@ test("wiring: run() auto-attach uses default force:false while case 'attach' for
   const runPreamble = BACKGROUND.slice(runStart, switchStart);
 
   // Auto-attach must NOT pass force: true.
-  expect(runPreamble).toContain("await attach(cmd.tabId);");
+  expect(runPreamble).toContain("await attach(cmd.tabId, verifyOwner ? cmd.agent : null);");
   expect(runPreamble).not.toContain("force");
 
-  // Explicit case 'attach' forwards { force: cmd.force === true }.
+  // Explicit case 'attach' forwards { force: !verifyOwner && cmd.force === true }.
   const attachCase = caseBlock("attach");
-  expect(attachCase).toContain("await attach(tabId, { force: cmd.force === true })");
+  expect(attachCase).toContain("await attach(tabId, verifyOwner ? cmd.agent : null, { force: !verifyOwner && cmd.force === true })");
 });
 
 test("wiring: case 'dom_read' enforces domReadRefusal before chrome.scripting.executeScript", () => {

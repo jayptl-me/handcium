@@ -468,3 +468,88 @@ func TestTokenStepCleanAndGoodPairAndDrifted(t *testing.T) {
 	}
 	assertTokenPair(t, root, "drifted")
 }
+
+func TestTomlSpanEdgeCases(t *testing.T) {
+	t.Run("trailing comment on header", func(t *testing.T) {
+		text := "[mcp_servers.dia] # added by hand\ncommand = \"/old/python\"\n[other]\nx = 1\n"
+		start, end, ok := tomlSpan(text)
+		if !ok {
+			t.Fatal("tomlSpan must match header with trailing # comment")
+		}
+		got := text[start:end]
+		if !strings.Contains(got, `command = "/old/python"`) || strings.Contains(got, "[other]") {
+			t.Fatalf("unexpected span:\n%q", got)
+		}
+	})
+
+	t.Run("table array entry for dia", func(t *testing.T) {
+		text := "[[mcp_servers]]\nname = \"other\"\ncommand = \"/bin/other\"\n\n" +
+			"[[mcp_servers]] # dia entry\nname = \"dia\"\ncommand = \"/old/python\"\nargs = [\"/old/mcp_server.py\"]\n\n" +
+			"[[mcp_servers]]\nname = \"third\"\ncommand = \"/bin/third\"\n"
+		start, end, ok := tomlSpan(text)
+		if !ok {
+			t.Fatal("tomlSpan must match [[mcp_servers]] entry with name = \"dia\"")
+		}
+		got := text[start:end]
+		if !strings.Contains(got, `name = "dia"`) || strings.Contains(got, `name = "other"`) || strings.Contains(got, `name = "third"`) {
+			t.Fatalf("unexpected span:\n%q", got)
+		}
+	})
+
+	t.Run("ignores bracket inside multiline array value", func(t *testing.T) {
+		text := "[mcp_servers.dia]\nargs = [\n  \"serve\",\n  [\"nested\"]\n]\ncommand = \"/old/python\"\n[next]\na = 1\n"
+		start, end, ok := tomlSpan(text)
+		if !ok {
+			t.Fatal("tomlSpan failed")
+		}
+		got := text[start:end]
+		if !strings.Contains(got, `command = "/old/python"`) || strings.Contains(got, "[next]") {
+			t.Fatalf("span stopped early or overran:\n%q", got)
+		}
+	})
+
+	t.Run("ignores bracket inside multiline string literal", func(t *testing.T) {
+		text := "[mcp_servers.dia]\nnote = \"\"\"\n[not_a_table]\n\"\"\"\nlit = '''\n[also_not_a_table]\n'''\ncommand = \"/old/python\"\n[real_next]\na = 1\n"
+		start, end, ok := tomlSpan(text)
+		if !ok {
+			t.Fatal("tomlSpan failed")
+		}
+		got := text[start:end]
+		if !strings.Contains(got, `command = "/old/python"`) || strings.Contains(got, "[real_next]") {
+			t.Fatalf("span stopped inside multiline string:\n%q", got)
+		}
+	})
+
+	t.Run("setupReplace updates codex TOML with trailing comment", func(t *testing.T) {
+		cfg, _, home := setupCfg(t)
+		codexPath := filepath.Join(home, ".codex", "config.toml")
+		initial := "[mcp_servers.dia] # managed\ncommand = \"/old/python\"\nargs = [\"/old/mcp_server.py\"]\n[other]\nkey = \"keep\"\n"
+		writeFile(t, codexPath, initial)
+		h, _ := harnessByKey(cfg, "codex")
+		_, _, newText, err := setupReplace(cfg, h)
+		if err != nil {
+			t.Fatalf("setupReplace failed: %v", err)
+		}
+		if !strings.Contains(newText, cfg.Binary) || !strings.Contains(newText, `"serve"`) || !strings.Contains(newText, `[other]`) {
+			t.Fatalf("unexpected replaced TOML:\n%s", newText)
+		}
+	})
+
+	t.Run("setupReplace updates vibe [[mcp_servers]] table array", func(t *testing.T) {
+		cfg, _, home := setupCfg(t)
+		vibePath := filepath.Join(home, ".vibe", "config.toml")
+		initial := "[[mcp_servers]]\nname = \"other\"\ncommand = \"/old/python\"\n\n[[mcp_servers]]\nname = \"dia\"\ncommand = \"/old/python\"\nargs = [\"/old/mcp_server.py\"]\n"
+		writeFile(t, vibePath, initial)
+		h, _ := harnessByKey(cfg, "vibe")
+		_, _, newText, err := setupReplace(cfg, h)
+		if err != nil {
+			t.Fatalf("setupReplace failed: %v", err)
+		}
+		if !strings.Contains(newText, "name = \"other\"\ncommand = \"/old/python\"") {
+			t.Fatalf("other entry must remain untouched:\n%s", newText)
+		}
+		if !strings.Contains(newText, "name = \"dia\"\ncommand = "+marshalNoEscape(cfg.Binary)) {
+			t.Fatalf("dia entry was not repointed:\n%s", newText)
+		}
+	})
+}

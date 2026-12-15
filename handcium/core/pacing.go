@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/jayptl-me/handcium/handcium/sites"
+	"github.com/jayptl-me/handcium/internal/sysutil"
 )
 
 // PacingLogPath (pacing.jsonl, one line per request) and PacingStatePath
@@ -197,7 +198,7 @@ func NoteLimit(text, site string) (float64, bool) {
 	state := loadPacingState()
 	s := slot(state, site)
 	s["cooldownUntil"] = until
-	s["lastLimit"] = truncRunes(text, 400)
+	s["lastLimit"] = sysutil.TruncateRunes(text, 400)
 	s["lastLimitAt"] = now
 	savePacingState(state)
 	return until, true

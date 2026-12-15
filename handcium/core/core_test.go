@@ -1,11 +1,14 @@
 package core
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/jayptl-me/handcium/handcium/hands"
 )
 
 // Scratch dirs for every file-backed var; restored after each test.
@@ -226,9 +229,14 @@ func TestNativeRoutingAndFallback(t *testing.T) {
 		"fs":       map[string]any{"readTextFile": true, "writeTextFile": true},
 		"terminal": true,
 	}
-	n := NewNative(fake, caps, "s1", "/work", nil)
+	workdir := t.TempDir()
+	realWorkdir, err := filepath.EvalSymlinks(workdir)
+	if err != nil {
+		realWorkdir = workdir
+	}
+	n := NewNative(fake, caps, "s1", workdir, nil)
 	got := n.ReadFile("a.txt", 2, 1)
-	if got == nil || got["content"] != "two" || got["total_lines"] != 3 || got["path"] != "/work/a.txt" {
+	if got == nil || got["content"] != "two" || got["total_lines"] != 3 || got["path"] != filepath.Join(realWorkdir, "a.txt") {
 		t.Fatalf("read routed: %v", got)
 	}
 	got = n.WriteFile("b.txt", "hello")
@@ -236,7 +244,7 @@ func TestNativeRoutingAndFallback(t *testing.T) {
 		t.Fatalf("write routed: %v", got)
 	}
 	// Python counts str(content) bytes; Go counts bytes of the string.
-	got = n.RunCommand("make tea", 5)
+	got = n.RunCommand("echo tea", 5)
 	if got == nil || got["ok"] != true || got["stdout"] != "done\n" || got["routed"] != "client terminal" {
 		t.Fatalf("run routed: %v", got)
 	}
@@ -252,7 +260,7 @@ func TestNativeRoutingAndFallback(t *testing.T) {
 	}
 
 	// A client that cannot serve fs: nil, and no calls made.
-	blind := NewNative(fake, map[string]any{}, "s1", "/work", nil)
+	blind := NewNative(fake, map[string]any{}, "s1", workdir, nil)
 	calls = nil
 	if v := blind.ReadFile("a.txt", 1, 10); v != nil {
 		t.Fatalf("blind read = %v want nil fallback", v)
@@ -263,9 +271,103 @@ func TestNativeRoutingAndFallback(t *testing.T) {
 	// A client that errors: fell back, counted.
 	broken := NewNative(func(string, map[string]any, time.Duration) (any, error) {
 		return nil, errFake
-	}, caps, "s1", "/work", nil)
+	}, caps, "s1", workdir, nil)
 	if v := broken.ReadFile("a.txt", 1, 10); v != nil || broken.FellBack != 1 {
 		t.Fatalf("broken read = %v fell=%d", v, broken.FellBack)
+	}
+}
+
+func TestNativeConfinementGates(t *testing.T) {
+	oldMode := hands.Mode
+	hands.Mode = "safe"
+	t.Cleanup(func() { hands.Mode = oldMode })
+
+	workdir := t.TempDir()
+	outsideDir := t.TempDir()
+	t.Setenv("HANDCIUM_STATE_PATH", filepath.Join(workdir, "state.json"))
+	t.Setenv("HANDCIUM_RELATED_PATH", filepath.Join(workdir, "related.json"))
+
+	outsideFile := filepath.Join(outsideDir, "secret.txt")
+	if err := os.WriteFile(outsideFile, []byte("top secret\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	linkPath := filepath.Join(workdir, "escape.txt")
+	if err := os.Symlink(outsideFile, linkPath); err != nil {
+		t.Fatal(err)
+	}
+
+	calls := []string{}
+	var lastParams map[string]any
+	fake := func(method string, params map[string]any, limit time.Duration) (any, error) {
+		calls = append(calls, method)
+		lastParams = params
+		switch method {
+		case FSRead:
+			return map[string]any{"content": "ok\n"}, nil
+		case FSWrite:
+			return map[string]any{"result": map[string]any{}}, nil
+		case TermCreate:
+			return map[string]any{"terminalId": "t1"}, nil
+		case TermWait:
+			return map[string]any{"exitCode": 0}, nil
+		case TermOutput:
+			return map[string]any{"output": "ok\n", "truncated": false}, nil
+		case TermRelease:
+			return map[string]any{}, nil
+		}
+		return nil, nil
+	}
+	caps := map[string]any{
+		"fs":       map[string]any{"readTextFile": true, "writeTextFile": true},
+		"terminal": true,
+	}
+	n := NewNative(fake, caps, "s-confine", workdir, nil)
+
+	// Outside reads (relative, absolute, symlink) must fail closed without invoking client.
+	for _, p := range []string{"../secret.txt", outsideFile, "escape.txt"} {
+		res := n.ReadFile(p, 1, 10)
+		if res == nil || res["ok"] != false {
+			t.Fatalf("ReadFile(%q) must refuse, got %v", p, res)
+		}
+	}
+	// Outside writes (relative, absolute, symlink) must fail closed without invoking client.
+	for _, p := range []string{"../pwn.txt", outsideFile, "escape.txt"} {
+		res := n.WriteFile(p, "bad")
+		if res == nil || res["ok"] != false {
+			t.Fatalf("WriteFile(%q) must refuse, got %v", p, res)
+		}
+	}
+	// Mac build commands and mode-blocked commands must fail closed without invoking client.
+	for _, cmd := range []string{"go test ./...", "make all", "rm -rf .", "cat " + outsideFile} {
+		res := n.RunCommand(cmd, 5)
+		if res == nil || res["ok"] != false || res["blocked"] != true {
+			t.Fatalf("RunCommand(%q) must refuse, got %v", cmd, res)
+		}
+	}
+	if len(calls) != 0 {
+		t.Fatalf("client request hook was called for refused operations: %v", calls)
+	}
+
+	// Approved related folder: readable via CallContext, still not writable.
+	hctx := hands.WithContext(context.Background(), workdir, "s-confine")
+	if addRes := hands.AddRelatedFolder(hctx, outsideDir, "compare"); addRes["ok"] != true {
+		t.Fatalf("AddRelatedFolder = %v", addRes)
+	}
+	readRes := n.CallContext(hctx, "read_file", map[string]any{"path": outsideFile})
+	if readRes == nil || readRes["ok"] != true {
+		t.Fatalf("approved related read failed: %v", readRes)
+	}
+	realOutsideFile, _ := filepath.EvalSymlinks(outsideFile)
+	if lastParams["path"] != realOutsideFile {
+		t.Fatalf("forwarded path = %v, want canonical %q", lastParams["path"], realOutsideFile)
+	}
+	calls = nil
+	writeRes := n.CallContext(hctx, "write_file", map[string]any{"path": outsideFile, "content": "nope"})
+	if writeRes == nil || writeRes["ok"] != false {
+		t.Fatalf("related folder write must refuse: %v", writeRes)
+	}
+	if len(calls) != 0 {
+		t.Fatalf("client request hook was called for related-folder write: %v", calls)
 	}
 }
 
