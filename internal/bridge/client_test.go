@@ -14,6 +14,8 @@ import (
 	"testing"
 	"time"
 	"unicode/utf8"
+
+	"github.com/jayptl-me/handcium/internal/lease"
 )
 
 var (
@@ -443,3 +445,33 @@ func TestMainModes(t *testing.T) {
 	})
 }
 
+func TestNamedCallCannotFallBackOrReportPartialCleanupAsSuccess(t *testing.T) {
+	calls := 0
+	post := func(path string, payload map[string]any, timeout time.Duration) map[string]any {
+		calls++
+		env, _ := payload["cmd"].(map[string]any)
+		cmd, _ := env["command"].(map[string]any)
+		if path != lease.ScopedPath || len(env) != 2 || env["type"] != lease.ScopedProtocol || cmd["agent"] != "one" {
+			t.Fatal("named call escaped the scoped wire")
+		}
+		if calls == 1 {
+			return neverStarted
+		}
+		return map[string]any{
+			"ok": true, "scopedProtocol": lease.ScopedProtocol, "id": "test", "lease": 1,
+			"result": map[string]any{
+				"closed": []any{}, "detached": []any{}, "failedToDetach": []any{4}, "failedToClose": []any{},
+			},
+		}
+	}
+	if res := Call(post, map[string]any{"type": "release"}, time.Second); res["ok"] != false || calls != 0 {
+		t.Fatal("anonymous cleanup reached the bridge")
+	}
+	if res := Call(post, map[string]any{"type": "status", "agent": "one"}, time.Second); res["ok"] != false || calls != 1 {
+		t.Fatal("incompatible receipt replayed or reported as success")
+	}
+	if res := Call(post, map[string]any{"type": "release", "agent": "one"}, time.Second); res["ok"] != false ||
+		res["result"] == nil || calls != 2 {
+		t.Fatal("partial cleanup was retried, lost or reported as success")
+	}
+}

@@ -15,6 +15,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/jayptl-me/handcium/internal/bridgecommand"
+	"github.com/jayptl-me/handcium/internal/lease"
 )
 
 // Poster sends one JSON payload to a bridge path and returns the decoded
@@ -29,6 +30,13 @@ type Poster func(path string, payload map[string]any, timeout time.Duration) map
 func (s *Server) Post(path string, payload map[string]any, timeout time.Duration) map[string]any {
 	body := marshalJSON(payload)
 	url := strings.TrimRight(s.cfg.BaseURL, "/") + path
+	if path == lease.ScopedPath {
+		endpoint, err := lease.ScopedURL(s.cfg.BaseURL)
+		if err != nil {
+			return scopedFailure(err.Error())
+		}
+		url = endpoint
+	}
 	ctx := context.Background()
 	if timeout > 0 {
 		var cancel context.CancelFunc
@@ -41,24 +49,30 @@ func (s *Server) Post(path string, payload map[string]any, timeout time.Duration
 	}
 	req.Header.Set("content-type", "application/json")
 	bridgecommand.SetTokenHeader(req, s.cfg.Token)
-	resp, err := s.httpClient().Do(req)
+	client := *s.httpClient()
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resp, err := client.Do(req)
 	if err != nil {
 		return map[string]any{"ok": false, "error": err.Error()}
 	}
 	defer resp.Body.Close()
+	if path == lease.ScopedPath && (resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed) {
+		return scopedFailure("bridge does not support scoped commands")
+	}
 	data, readErr := io.ReadAll(resp.Body)
 	var m map[string]any
 	var unmarshalErr error
 	if readErr == nil && len(bytes.TrimSpace(data)) > 0 {
 		unmarshalErr = json.Unmarshal(data, &m)
+		if unmarshalErr != nil {
+			m = nil
+		}
 	}
-	if resp.StatusCode >= 400 {
+	if resp.StatusCode != http.StatusOK {
 		if m == nil {
 			m = map[string]any{}
 		}
-		if _, ok := m["ok"]; !ok {
-			m["ok"] = false
-		}
+		m["ok"] = false
 		if _, ok := m["error"]; !ok {
 			m["error"] = fmt.Sprintf("bridge refused the request (HTTP %d)", resp.StatusCode)
 		}
@@ -76,11 +90,38 @@ func (s *Server) Post(path string, payload map[string]any, timeout time.Duration
 	return m
 }
 
-// Call sends one command, with the one safe re-send: a command the bridge
+// Call sends one command, with one legacy-only re-send: a command the bridge
 // proves never started (started:false, withdrawn:true on a timeout) goes
 // again exactly once, as a new command with a fresh id. A command that may
 // have run is never sent again.
 func Call(post Poster, cmd map[string]any, timeout time.Duration) map[string]any {
+	if _, named := cmd["agent"]; named || needsScopedWire(cmd) {
+		owner, _ := cmd["agent"].(string)
+		if !lease.ValidOwner(owner) || cmd["type"] == "batch" || cmd["type"] == lease.ScopedProtocol {
+			return scopedFailure("a single scoped command with a live owner is required")
+		}
+		res := post(lease.ScopedPath, map[string]any{
+			"cmd": lease.ScopedCommand(cmd), "timeout": timeout.Seconds(),
+		}, timeout+10*time.Second)
+		if res["scopedProtocol"] != lease.ScopedProtocol {
+			return map[string]any{"ok": false, "code": "ERR_SCOPED_UNCONFIRMED",
+				"error": "missing scoped command receipt; do not replay"}
+		}
+		if res["ok"] == true {
+			result, ok := res["result"].(map[string]any)
+			_, list := res["result"].([]any)
+			if (!ok && !(list && cmd["type"] == "list_tabs")) || res["error"] != nil || res["code"] != nil {
+				return map[string]any{"ok": false, "code": "ERR_SCOPED_UNCONFIRMED",
+					"error": "ambiguous scoped command receipt; do not replay"}
+			}
+			if cmd["type"] == "release" || cmd["type"] == "detach" {
+				if !cleanupComplete(asString(cmd["type"]), result) {
+					res["ok"], res["error"] = false, "scoped cleanup incomplete or unconfirmed"
+				}
+			}
+		}
+		return res // no retries or downgrade on this wire
+	}
 	payload := map[string]any{"cmd": cmd, "timeout": timeout.Seconds()}
 	res := post("/request", payload, timeout+10*time.Second)
 	if bridgecommand.NeverStarted(res) {
@@ -117,6 +158,8 @@ Run it in the background, then drive it:
 
 Commands understood by the extension: status, list_tabs, attach, detach, eval, cdp,
 navigate, snapshot, click, fill, network, body, console, shot.
+Named commands and cleanup require a scoped worker and a live agent.
+Only unscoped non-cleanup operations retain legacy compatibility.
 
 Every command path requires the x-bridge-token header matching .bridge-token.
 No CORS headers are sent.`

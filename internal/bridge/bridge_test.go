@@ -16,6 +16,8 @@ import (
 	"testing"
 	"time"
 	"unicode/utf8"
+
+	"github.com/jayptl-me/handcium/internal/lease"
 )
 
 const testToken = "test-token"
@@ -347,7 +349,11 @@ func TestSweepReleasesOnlyTheQuietAgent(t *testing.T) {
 		t.Fatal("the live lease was swept")
 	}
 	var queued []map[string]any
-	for _, c := range f.srv.QueueSnapshot() {
+	for _, envelope := range f.srv.QueueSnapshot() {
+		if envelope["type"] != lease.ScopedProtocol || envelope["agent"] != nil {
+			t.Fatal("idle release leaked into legacy wire format")
+		}
+		c, _ := envelope["command"].(map[string]any)
 		if c["agent"] == "idle" {
 			queued = append(queued, c)
 		}
@@ -731,21 +737,31 @@ func TestResultTTLEviction(t *testing.T) {
 	f := &fixture{srv: s, ts: ts, port: ts.Listener.Addr().String(),
 		client: &http.Client{Transport: &http.Transport{Proxy: nil}}}
 
-	f.post(t, "/result", map[string]any{"id": "old-id", "ok": true})
+	oldID := s.Enqueue(map[string]any{"type": "status"})
+	f.get("/cmd?timeout=1", testToken)
+	code, _ := f.post(t, "/result", map[string]any{"id": oldID, "ok": true})
+	if code != http.StatusOK {
+		t.Fatalf("POST /result for oldID: status=%d, want 200", code)
+	}
 	time.Sleep(60 * time.Millisecond)
-	f.post(t, "/result", map[string]any{"id": "new-id", "ok": true})
+	newID := s.Enqueue(map[string]any{"type": "status"})
+	f.get("/cmd?timeout=1", testToken)
+	code, _ = f.post(t, "/result", map[string]any{"id": newID, "ok": true})
+	if code != http.StatusOK {
+		t.Fatalf("POST /result for newID: status=%d, want 200", code)
+	}
 
 	s.mu.Lock()
-	_, oldStillPresent := s.results["old-id"]
-	_, oldAtPresent := s.resultAt["old-id"]
-	_, newPresent := s.results["new-id"]
+	_, oldStillPresent := s.results[oldID]
+	_, oldAtPresent := s.resultAt[oldID]
+	_, newPresent := s.results[newID]
 	s.mu.Unlock()
 
 	if oldStillPresent || oldAtPresent {
-		t.Fatalf("expired result old-id was not evicted (results=%v resultAt=%v)", oldStillPresent, oldAtPresent)
+		t.Fatalf("expired result %s was not evicted (results=%v resultAt=%v)", oldID, oldStillPresent, oldAtPresent)
 	}
 	if !newPresent {
-		t.Fatal("fresh result new-id missing")
+		t.Fatalf("fresh result %s missing", newID)
 	}
 }
 
@@ -846,4 +862,3 @@ func TestPackageServe(t *testing.T) {
 		t.Fatal("Serve(nil) with missing token must fail closed")
 	}
 }
-
