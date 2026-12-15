@@ -143,6 +143,9 @@ func (s *Server) registerRest(srv *mcp.Server) {
 
 	mcp.AddTool(srv, &mcp.Tool{Name: "dia_cdp", Description: "Send an allowed Input or Page.reload command to this session’s selected page. Other CDP methods are refused."},
 		func(_ context.Context, _ *mcp.CallToolRequest, in cdpIn) (*mcp.CallToolResult, any, error) {
+			if err := cdpMethodRefusal(in.Method); err != nil {
+				return nil, nil, err
+			}
 			s.mu.Lock()
 			defer s.mu.Unlock()
 			if _, err := s.usePage(nil); err != nil {
@@ -158,6 +161,39 @@ func (s *Server) registerRest(srv *mcp.Server) {
 			}
 			return nil, res, nil
 		})
+}
+
+// allowedCDPMethods mirrors ALLOWED_CDP_METHODS in extension/cdp-guard.js.
+// Never add Storage.*, Browser.*, Target.*, Fetch.*, Network.getAllCookies,
+// Network.clearBrowserCookies, or DOM.setFileInputFiles here.
+var allowedCDPMethods = map[string]bool{
+	"CSS.enable":                         true,
+	"CSS.getMatchedStylesForNode":        true,
+	"DOM.getBoxModel":                    true,
+	"DOM.getDocument":                    true,
+	"DOM.pushNodesByBackendIdsToFrontend": true,
+	"DOM.resolveNode":                    true,
+	"Emulation.setCPUThrottlingRate":     true,
+	"Emulation.setDeviceMetricsOverride": true,
+	"Emulation.setEmulatedMedia":         true,
+	"Emulation.setGeolocationOverride":   true,
+	"Emulation.setUserAgentOverride":     true,
+	"Input.dispatchKeyEvent":             true,
+	"Input.dispatchMouseEvent":           true,
+	"Input.insertText":                   true,
+	"Network.emulateNetworkConditions":   true,
+	"Network.setExtraHTTPHeaders":        true,
+	"Page.bringToFront":                  true,
+	"Page.captureScreenshot":             true,
+	"Page.reload":                        true,
+	"Runtime.callFunctionOn":             true,
+}
+
+func cdpMethodRefusal(method string) error {
+	if allowedCDPMethods[method] {
+		return nil
+	}
+	return fmt.Errorf("%w: CDP method %q is not allowed; only allowlisted tab-scoped methods may be called via dia_cdp", errUnscopedTool, method)
 }
 
 type netListIn struct {

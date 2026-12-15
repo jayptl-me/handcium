@@ -11,6 +11,7 @@ import { resolveCommandTab } from "../extension/command-tab.js";
 import { batchRefusal } from "../extension/whatsapp-guard.js";
 import { domActBatchRefusal } from "../extension/dom-act-guard.js";
 import * as tabStateOps from "../extension/tab-state.js";
+import * as cdpGuardOps from "../extension/cdp-guard.js";
 
 const source = readFileSync(new URL("../extension/background.js", import.meta.url), "utf8");
 const boundary = source.indexOf("// ---------- long-poll loop");
@@ -119,7 +120,7 @@ async function fixture(initial: [number, string][] = [[1, "A"], [2, "B"]]) {
     ;({ run, dispatchPolled, ownedReady, ownedTabs, ownedWindows, owners, windowOwners, attached, lastTabFor,
         current: () => attachedTabId, select: id => { attachedTabId = lastTabId = id; } })
   `, { chrome, navigator: { userAgent: "fixture" }, Map, Set, ...ownerOps, ...leaseOps, ...pageOps, resolveCommandTab,
-    URL, TextEncoder, ...limitOps, batchRefusal, domActBatchRefusal, ...tabStateOps });
+    URL, TextEncoder, ...limitOps, batchRefusal, domActBatchRefusal, ...tabStateOps, ...cdpGuardOps });
   await state.ownedReady;
   state.ownedWindows.add(7);
   for (const [id, agent] of initial) {
@@ -217,12 +218,12 @@ test("the worker advertises scoped commands and checks named ACP tabs before dis
   }
   expect(f.lastTabFor.get("A")).toBe(1);
   expect(f.calls).toEqual([]);
-  const result = await f.run({ ...scoped, type: "cdp", tabId: 1, method: "Fixture.read" });
+  const result = await f.run({ ...scoped, type: "cdp", tabId: 1, method: "Page.reload" });
   expect(result.result.target).toBe(1);
   const attempt = await f.run({ ...scoped, type: "batch", tabId: 1,
-    cmds: [{ type: "cdp", tabId: 3, agent: "recovered", requireOwner: false, method: "Fixture.read" }] });
+    cmds: [{ type: "cdp", tabId: 3, agent: "recovered", requireOwner: false, method: "Page.reload" }] });
   expect(attempt.steps[0].ok).toBe(false);
-  expect(f.calls).toEqual(["Fixture.read:1"]);
+  expect(f.calls).toEqual(["Page.reload:1"]);
 });
 
 test("failed tab or window close retains the exact lease; a retry can finish", async () => {
