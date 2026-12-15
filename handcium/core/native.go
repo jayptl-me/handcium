@@ -152,7 +152,7 @@ func isZeroExit(v any) bool {
 
 // ReadFile asks the client for a file, or returns nil to fall back.
 func (n *Native) ReadFile(path string, startLine, maxLines int) map[string]any {
-	return n.readFile(nil, path, startLine, maxLines)
+	return n.readFile(context.TODO(), path, startLine, maxLines)
 }
 
 func (n *Native) readFile(ctx context.Context, path string, startLine, maxLines int) map[string]any {
@@ -217,7 +217,7 @@ func (n *Native) readFile(ctx context.Context, path string, startLine, maxLines 
 
 // WriteFile asks the client to write a file, or returns nil to fall back.
 func (n *Native) WriteFile(path, content string) map[string]any {
-	return n.writeFile(nil, path, content)
+	return n.writeFile(context.TODO(), path, content)
 }
 
 func (n *Native) writeFile(ctx context.Context, path, content string) map[string]any {
@@ -248,7 +248,7 @@ func (n *Native) writeFile(ctx context.Context, path, content string) map[string
 // RunCommand asks the client's terminal to run one command, or nil to fall
 // back. timeoutS is accepted for parity; each ask is bounded by AskTimeout.
 func (n *Native) RunCommand(command string, timeoutS float64) map[string]any {
-	return n.runCommand(nil, command, timeoutS)
+	return n.runCommand(context.TODO(), command, timeoutS)
 }
 
 func (n *Native) runCommand(ctx context.Context, command string, timeoutS float64) map[string]any {
@@ -324,7 +324,7 @@ var RoutedNames = map[string]string{
 // Call routes one tool call to the client, or returns nil so the caller uses
 // the in-process hands.
 func (n *Native) Call(name string, arguments map[string]any) map[string]any {
-	return n.CallContext(nil, name, arguments)
+	return n.CallContext(context.TODO(), name, arguments)
 }
 
 // CallContext routes one tool call to the client using ctx for hands

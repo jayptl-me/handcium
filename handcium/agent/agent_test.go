@@ -1165,3 +1165,57 @@ func TestCurrentModelReadsStoredEntry(t *testing.T) {
 		t.Fatalf("currentModel(nil, claude) = %q, want sonnet-5-5", got)
 	}
 }
+
+type cancelOnFirstWrite struct {
+	buf    *syncBuffer
+	cancel context.CancelFunc
+	once   sync.Once
+}
+
+func (w *cancelOnFirstWrite) Write(p []byte) (int, error) {
+	n, err := w.buf.Write(p)
+	w.once.Do(w.cancel)
+	return n, err
+}
+
+func TestServePreCancelledContext(t *testing.T) {
+	srv, buf := stubServer(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	in := strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}}` + "\n")
+	if err := srv.Serve(ctx, in); err != nil {
+		t.Fatalf("Serve returned error: %v", err)
+	}
+	if msgs := decodeLines(t, buf); len(msgs) != 0 {
+		t.Fatalf("expected no handled lines on pre-cancelled context, got %+v", msgs)
+	}
+}
+
+func TestServeCancelsAfterFirstLine(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("HANDCIUM_STATE_PATH", filepath.Join(dir, "state.json"))
+	t.Setenv("HANDCIUM_RECEIPTS_DIR", filepath.Join(dir, "receipts"))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var buf syncBuffer
+	srv := NewServer(&cancelOnFirstWrite{buf: &buf, cancel: cancel})
+	srv.StatePath = filepath.Join(dir, "state.json")
+
+	in := strings.NewReader(
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}}` + "\n" +
+			`{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}}` + "\n",
+	)
+	if err := srv.Serve(ctx, in); err != nil {
+		t.Fatalf("Serve returned error: %v", err)
+	}
+	msgs := decodeLines(t, &buf)
+	if findID(msgs, 1) == nil {
+		t.Fatalf("expected first line (id=1) to be handled, got %+v", msgs)
+	}
+	if findID(msgs, 2) != nil {
+		t.Fatalf("expected second line (id=2) not to be handled after cancel, got %+v", msgs)
+	}
+}

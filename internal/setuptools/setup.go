@@ -349,7 +349,7 @@ func spliceSetupJSON(text string, parent []string, key string, block map[string]
 	body := marshalNoEscape(block)
 	firstBrace := strings.Index(text, "{")
 	if firstBrace < 0 {
-		return "", errors.New("refusing: the config has no object to insert into; nothing was written.")
+		return "", errors.New("refusing: the config has no object to insert into; nothing was written")
 	}
 	if len(parent) == 0 {
 		return insertAfterBrace(text, firstBrace+1, fmt.Sprintf("%q: %s", key, body), "  "), nil
@@ -731,10 +731,10 @@ func setupPlan(c Config, h Harness) (string, string, string, error) {
 	path, ok := Find(c, h)
 	if !ok {
 		return "", "", "", fmt.Errorf("no config file for %s. Run %s once so it writes its own config, "+
-			"then retry this command.", h.Key, h.Key)
+			"then retry this command", h.Key, h.Key)
 	}
 	if why := unmergeableWhy(path, h.Format, h.Parent); why != "" {
-		return path, "", "", fmt.Errorf("refusing: %s; nothing was written.", why)
+		return path, "", "", fmt.Errorf("refusing: %s; nothing was written", why)
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -766,7 +766,7 @@ func setupReplace(c Config, h Harness) (string, string, string, error) {
 	path, ok := Find(c, h)
 	if !ok {
 		return "", "", "", fmt.Errorf("no config file for %s. Run %s once so it writes its own config, "+
-			"then retry this command.", h.Key, h.Key)
+			"then retry this command", h.Key, h.Key)
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -782,7 +782,7 @@ func setupReplace(c Config, h Harness) (string, string, string, error) {
 	}
 	if !found {
 		return path, old, "", errors.New("refusing: its dia entry is not in a shape this reader can place, so " +
-			"nothing was written; edit that entry by hand.")
+			"nothing was written; edit that entry by hand")
 	}
 	entry := diaEntryAnywhere(path, h.Format)
 	if entry == nil {
@@ -791,7 +791,7 @@ func setupReplace(c Config, h Harness) (string, string, string, error) {
 	body, changed := repointInSpan(c, old[start:end], entry)
 	if !changed {
 		return path, old, "", errors.New("refusing: no interpreter or mcp_server.py path inside the dia entry could " +
-			"be identified, so nothing was written; edit that entry by hand.")
+			"be identified, so nothing was written; edit that entry by hand")
 	}
 	newText := old[:start] + body + old[end:]
 	if err := Validate(h.Format, newText); err != nil {
