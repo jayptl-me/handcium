@@ -425,7 +425,13 @@ func TestEvaluateScriptTool(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read eval file: %v", err)
 	}
-	if !strings.Contains(string(raw), `"sum":3`) {
+	// The result file is MarshalIndent output, so compare the parsed
+	// value rather than a compact-JSON substring.
+	var saved map[string]any
+	if err := json.Unmarshal(raw, &saved); err != nil {
+		t.Fatalf("unmarshal eval file %q: %v", string(raw), err)
+	}
+	if intVal(saved["sum"]) != 3 {
 		t.Fatalf("eval file content = %q, want sum 3", string(raw))
 	}
 }

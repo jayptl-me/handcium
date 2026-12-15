@@ -480,13 +480,21 @@ func TestEmulateRejectsNonFiniteGeolocation(t *testing.T) {
 func TestBridgeMarshalErrorSendsNoRequest(t *testing.T) {
 	mb := newHandlerBridge(t, nil)
 	s := newHandlerTestServer(t, mb)
+	tab := int64(101)
+	s.attachedTab = &tab
 
-	_, err := s.bridge(map[string]any{"type": "cdp", "bad": math.NaN()}, 5)
-	if err == nil {
-		t.Fatalf("bridge with NaN payload succeeded, want marshal error")
+	// An allowed CDP method on the attached tab passes scopedCommand, so
+	// JSON marshaling the NaN param is the step that must fail.
+	_, err := s.bridge(map[string]any{
+		"type":   "cdp",
+		"method": "Page.reload",
+		"params": map[string]any{"x": math.NaN()},
+	}, 5)
+	if err == nil || !strings.Contains(err.Error(), "NaN") {
+		t.Fatalf("bridge with NaN payload err = %v, want marshal error naming NaN", err)
 	}
 	if got := len(mb.recordedCalls()); got != 0 {
-		t.Fatalf("recorded %d HTTP /request calls on marshal error, want 0", got)
+		t.Fatalf("recorded %d scoped calls on marshal error, want 0", got)
 	}
 }
 
