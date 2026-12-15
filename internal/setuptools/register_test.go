@@ -548,3 +548,61 @@ func TestListAndRegisterMainFlags(t *testing.T) {
 		t.Fatalf("unknown flag rc=%d, want 2", rc)
 	}
 }
+
+func TestSpliceJSONEmptyObjectsProduceValidStrictJSON(t *testing.T) {
+	cases := []struct {
+		name   string
+		text   string
+		parent []string
+	}{
+		{"empty root with parent chain", `{}`, []string{"mcpServers"}},
+		{"empty parent object", `{"mcpServers":{}}`, []string{"mcpServers"}},
+		{"empty root with no parent", `{}`, nil},
+		{"empty parent with whitespace", "{\n  \"mcpServers\": {\n  }\n}\n", []string{"mcpServers"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := SpliceJSON(tc.text, tc.parent, "dia", testBlock)
+			if err != nil {
+				t.Fatalf("SpliceJSON failed: %v", err)
+			}
+			if err := Validate("json", out); err != nil {
+				t.Fatalf("Validate(json) rejected spliced output: %v\n%s", err, out)
+			}
+		})
+	}
+}
+
+func TestParseJSONAnyRejectsTrailingTokens(t *testing.T) {
+	badInputs := []struct {
+		name string
+		text string
+	}{
+		{"trailing garbage", `{"a": 1} garbage`},
+		{"second json object", `{"a": 1} {"b": 2}`},
+		{"trailing number", `{"a": 1} 42`},
+	}
+	for _, tc := range badInputs {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := parseJSONAny(tc.text); err == nil {
+				t.Fatalf("parseJSONAny(%q) succeeded, want error", tc.text)
+			}
+			if err := Validate("json", tc.text); err == nil {
+				t.Fatalf("Validate(json, %q) succeeded, want error", tc.text)
+			}
+		})
+	}
+}
+
+func TestVerifyRejectsDirectoryBinary(t *testing.T) {
+	cfg, root, _ := testConfig(t)
+	dirBin := filepath.Join(root, "handcium-dir")
+	if err := os.MkdirAll(dirBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Binary = dirBin
+	problems := Verify(cfg)
+	if len(problems) == 0 {
+		t.Fatalf("Verify accepted directory %s as a binary", dirBin)
+	}
+}

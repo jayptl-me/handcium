@@ -116,6 +116,11 @@ func fileExists(path string) bool {
 	return err == nil
 }
 
+func regularFileExists(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && !info.IsDir()
+}
+
 // Harness is one row of the register table: where it looks, in what format,
 // the parent chain the harness reads, and whether the shape is proved.
 type Harness struct {
@@ -340,6 +345,13 @@ func parseJSONAny(text string) (any, error) {
 	if err := dec.Decode(&v); err != nil {
 		return nil, err
 	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		if err == nil {
+			return nil, errors.New("unexpected trailing JSON token")
+		}
+		return nil, err
+	}
 	return v, nil
 }
 
@@ -374,7 +386,7 @@ func SpliceJSON(text string, parent []string, key string, block map[string]any) 
 		return "", errors.New("refusing: the config has no object to insert into; nothing was written.")
 	}
 	if len(parent) == 0 {
-		return text[:idx+1] + fmt.Sprintf("\n  %q: %s,", key, body) + text[idx+1:], nil
+		return insertAfterBrace(text, idx+1, fmt.Sprintf("%q: %s", key, body), "  "), nil
 	}
 	anchor := regexp.MustCompile(`"` + regexp.QuoteMeta(parent[len(parent)-1]) + `"\s*:\s*\{`).FindStringIndex(text)
 	if anchor == nil {
@@ -392,10 +404,9 @@ func SpliceJSON(text string, parent []string, key string, block map[string]any) 
 			node = map[string]any{parent[i]: node}
 		}
 		rendered := marshalNoEscape(node)
-		return text[:idx+1] + "\n  " + rendered[1:len(rendered)-1] + "," + text[idx+1:], nil
+		return insertAfterBrace(text, idx+1, rendered[1:len(rendered)-1], "  "), nil
 	}
-	end := anchor[1]
-	return text[:end] + fmt.Sprintf("\n    %q: %s,", key, body) + text[end:], nil
+	return insertAfterBrace(text, anchor[1], fmt.Sprintf("%q: %s", key, body), "    "), nil
 }
 
 func jsonStringEnd(text string, i int) (int, error) {
@@ -706,7 +717,7 @@ func Verify(c Config) []string {
 	if !fileExists(marker) && !fileExists(filepath.Join(c.Root, "mcp_server.py")) {
 		problems = append(problems, fmt.Sprintf("%s is missing - this is not a dia-mcp checkout", marker))
 	}
-	if !fileExists(c.Binary) {
+	if !regularFileExists(c.Binary) {
 		problems = append(problems, fmt.Sprintf("the binary %s is missing", c.Binary))
 	}
 	return problems
