@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -82,26 +83,26 @@ func (n *Native) Can(family string) bool {
 	return false
 }
 
-func (n *Native) ask(method string, params map[string]any) any {
+func (n *Native) ask(method string, params map[string]any) (any, bool) {
 	if n.Request == nil {
 		n.Log(fmt.Sprintf("native %s fell back: no client request wired", method))
-		return nil
+		return nil, false
 	}
 	answer, err := n.Request(method, params, AskTimeout)
 	if err != nil {
 		n.Log(fmt.Sprintf("native %s fell back: %v", method, err))
-		return nil
+		return nil, false
 	}
 	if m, isMap := answer.(map[string]any); isMap {
 		if errValue, hasErr := m["error"]; hasErr && errValue != nil {
 			n.Log(fmt.Sprintf("native %s fell back: %v", method, errValue))
-			return nil
+			return nil, false
 		}
 		if result, hasResult := m["result"]; hasResult {
-			return result
+			return result, true
 		}
 	}
-	return answer
+	return answer, true
 }
 
 func (n *Native) resolveCtx(ctx context.Context) (context.Context, error) {
@@ -126,10 +127,27 @@ func intArg(args map[string]any, key string, fallback int) int {
 		return int(v)
 	case int:
 		return v
+	case int64:
+		return int(v)
 	case string:
-		return atoiSafe(v)
+		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil {
+			return n
+		}
 	}
 	return fallback
+}
+
+func isZeroExit(v any) bool {
+	switch n := v.(type) {
+	case int:
+		return n == 0
+	case int64:
+		return n == 0
+	case float64:
+		return n == 0
+	default:
+		return false
+	}
 }
 
 // ReadFile asks the client for a file, or returns nil to fall back.
@@ -149,23 +167,30 @@ func (n *Native) readFile(ctx context.Context, path string, startLine, maxLines 
 	if err != nil {
 		return map[string]any{"ok": false, "error": err.Error()}
 	}
-	got := n.ask(FSRead, map[string]any{
+	got, ok := n.ask(FSRead, map[string]any{
 		"sessionId": n.SessionID, "path": full, "line": 1, "limit": 100000,
 	})
+	if !ok {
+		n.FellBack++
+		return nil
+	}
 	m, isMap := got.(map[string]any)
 	if !isMap {
 		n.FellBack++
 		return nil
 	}
-	content, hasContent := m["content"]
-	if !hasContent {
+	content, isStr := m["content"].(string)
+	if !isStr {
 		n.FellBack++
 		return nil
 	}
-	lines := strings.Split(fmt.Sprint(content), "\n")
-	// Python splitlines drops a trailing empty piece; match line counts.
-	if len(lines) > 0 && lines[len(lines)-1] == "" && strings.HasSuffix(fmt.Sprint(content), "\n") {
-		lines = lines[:len(lines)-1]
+	var lines []string
+	if content != "" {
+		lines = strings.Split(content, "\n")
+		// Python splitlines drops a trailing empty piece; match line counts.
+		if len(lines) > 0 && lines[len(lines)-1] == "" && strings.HasSuffix(content, "\n") {
+			lines = lines[:len(lines)-1]
+		}
 	}
 	first := startLine - 1
 	if first < 0 {
@@ -174,11 +199,14 @@ func (n *Native) readFile(ctx context.Context, path string, startLine, maxLines 
 	if maxLines <= 0 {
 		maxLines = 2000
 	}
-	end := first + maxLines
-	if end > len(lines) {
-		end = len(lines)
+	var chunk []string
+	if first < len(lines) {
+		end := len(lines)
+		if maxLines < len(lines)-first {
+			end = first + maxLines
+		}
+		chunk = lines[first:end]
 	}
-	chunk := lines[first:end]
 	n.Routed++
 	return map[string]any{
 		"ok": true, "path": full, "start_line": first + 1,
@@ -204,10 +232,10 @@ func (n *Native) writeFile(ctx context.Context, path, content string) map[string
 	if err != nil {
 		return map[string]any{"ok": false, "error": err.Error()}
 	}
-	got := n.ask(FSWrite, map[string]any{
+	_, ok := n.ask(FSWrite, map[string]any{
 		"sessionId": n.SessionID, "path": full, "content": content,
 	})
-	if got == nil {
+	if !ok {
 		n.FellBack++
 		return nil
 	}
@@ -239,10 +267,14 @@ func (n *Native) runCommand(ctx context.Context, command string, timeoutS float6
 	if err != nil || cwd == "" {
 		cwd = n.WorkDir
 	}
-	made := n.ask(TermCreate, map[string]any{
+	made, ok := n.ask(TermCreate, map[string]any{
 		"sessionId": n.SessionID, "command": command, "args": []any{},
 		"cwd": cwd, "env": []any{}, "outputByteLimit": 200000,
 	})
+	if !ok {
+		n.FellBack++
+		return nil
+	}
 	madeMap, _ := made.(map[string]any)
 	tid := ""
 	if madeMap != nil {
@@ -256,14 +288,20 @@ func (n *Native) runCommand(ctx context.Context, command string, timeoutS float6
 	}
 	var exitCode any
 	var out any
+	var outOK bool
 	func() {
-		defer func() { n.ask(TermRelease, map[string]any{"sessionId": n.SessionID, "terminalId": tid}) }()
-		done := n.ask(TermWait, map[string]any{"sessionId": n.SessionID, "terminalId": tid})
-		if dm, isMap := done.(map[string]any); isMap {
-			exitCode = dm["exitCode"]
+		defer func() { _, _ = n.ask(TermRelease, map[string]any{"sessionId": n.SessionID, "terminalId": tid}) }()
+		if done, doneOK := n.ask(TermWait, map[string]any{"sessionId": n.SessionID, "terminalId": tid}); doneOK {
+			if dm, isMap := done.(map[string]any); isMap {
+				exitCode = dm["exitCode"]
+			}
 		}
-		out = n.ask(TermOutput, map[string]any{"sessionId": n.SessionID, "terminalId": tid})
+		out, outOK = n.ask(TermOutput, map[string]any{"sessionId": n.SessionID, "terminalId": tid})
 	}()
+	if !outOK {
+		n.FellBack++
+		return nil
+	}
 	outMap, isMap := out.(map[string]any)
 	if !isMap {
 		n.FellBack++
@@ -273,7 +311,7 @@ func (n *Native) runCommand(ctx context.Context, command string, timeoutS float6
 	output, _ := outMap["output"].(string)
 	truncated, _ := outMap["truncated"].(bool)
 	return map[string]any{
-		"ok": exitCode == 0, "command": command, "exit_code": exitCode,
+		"ok": isZeroExit(exitCode), "command": command, "exit_code": exitCode,
 		"stdout": output, "truncated": truncated, "routed": "client terminal",
 	}
 }
