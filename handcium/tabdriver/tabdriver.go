@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jayptl-me/handcium/internal/bridgecommand"
 	"github.com/jayptl-me/handcium/internal/lease"
 )
 
@@ -55,21 +56,7 @@ func defaultTokenPath() string {
 }
 
 func walkUpToken(start string) (string, bool) {
-	dir := start
-	if abs, err := filepath.Abs(dir); err == nil {
-		dir = abs
-	}
-	for {
-		cand := filepath.Join(dir, ".bridge-token")
-		if _, err := os.Stat(cand); err == nil {
-			return cand, true
-		}
-		parent := filepath.Dir(dir)
-		if parent == dir {
-			return "", false
-		}
-		dir = parent
-	}
+	return bridgecommand.WalkUpFile(start, ".bridge-token")
 }
 
 func init() {
@@ -115,11 +102,12 @@ func Token() (string, error) {
 
 // No proxies, ever: a request to 127.0.0.1 carrying the token must not go to
 // a proxy named by the environment.
-var httpClient = &http.Client{
-	Transport: &http.Transport{Proxy: nil},
+var httpClient = func() *http.Client {
+	c := bridgecommand.Client()
 	// Do not replay an authenticated command at a different path or host.
-	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-}
+	c.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return c
+}()
 
 // sendFunc is one authenticated POST. Tests swap it.
 var sendFunc = func(path string, body []byte, timeout time.Duration) (map[string]any, error) {
@@ -167,14 +155,7 @@ var sendFunc = func(path string, body []byte, timeout time.Duration) (map[string
 // NeverStarted is the bridge's proof nobody took the command, so re-sending
 // cannot repeat it: started false and withdrawn true with a timeout error.
 func NeverStarted(response map[string]any) bool {
-	if ok, _ := response["ok"].(bool); ok {
-		return false
-	}
-	errText, _ := response["error"].(string)
-	started, hasStarted := response["started"].(bool)
-	withdrawn, _ := response["withdrawn"].(bool)
-	return strings.Contains(errText, "timeout waiting for extension") &&
-		hasStarted && !started && withdrawn
+	return bridgecommand.NeverStarted(response)
 }
 
 // Only a bare diagnostic status can use the legacy route. Browser operations
@@ -333,32 +314,15 @@ func fetchHealth() any {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/health", nil)
-	if err != nil {
+	res := bridgecommand.ProbeHealth(ctx, httpClient, base+"/health")
+	switch res.Status {
+	case bridgecommand.HealthOK:
+		return res.Data
+	case bridgecommand.HealthUnreadable:
+		return Unreadable
+	default:
 		return NoAnswer
 	}
-	resp, err := httpClient.Do(req)
-	if err != nil {
-		return NoAnswer
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return Unreadable
-	}
-	body, err := io.ReadAll(resp.Body)
-	if err != nil || len(bytes.TrimSpace(body)) == 0 {
-		return Unreadable
-	}
-	dec := json.NewDecoder(bytes.NewReader(body))
-	dec.UseNumber()
-	var parsed any
-	if err := dec.Decode(&parsed); err != nil {
-		return Unreadable
-	}
-	if _, isMap := parsed.(map[string]any); !isMap {
-		return Unreadable
-	}
-	return parsed
 }
 
 // Health is the bridge's own view of the worker, as a parsed dict or marker.

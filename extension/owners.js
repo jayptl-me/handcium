@@ -63,13 +63,12 @@ export function recordOwner(owners, tabId, agent) {
  * explicit opt-in and not part of any default flow: the caller is asking to clear the leftovers
  * in the shared window, and the reply names every id it closed.
  *
- * With no agent: every owned tab, exactly today's behaviour - the flag changes nothing here.
- * LEGACY PATH, kept for offline probe compatibility. Live release rejects unnamed callers.
+ * With no agent: fail closed and return `[]`. An unidentified caller must never release tabs
+ * owned by live agents (or unattributed tabs).
  */
 export function tabsForRelease(ownedTabs, owners, agent, includeRecovered = false) {
-  const all = [...ownedTabs];
-  if (!(typeof agent === 'string' && agent)) return all;   // legacy path, see above
-  return all.filter((id) => owners.get(id) === agent
+  if (!(typeof agent === 'string' && agent)) return [];
+  return [...ownedTabs].filter((id) => owners.get(id) === agent
     || (includeRecovered === true && owners.get(id) === RECOVERED_OWNER));
 }
 

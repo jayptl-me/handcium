@@ -15,6 +15,7 @@ import (
 
 	"github.com/jayptl-me/handcium/internal/bridgecommand"
 	"github.com/jayptl-me/handcium/internal/lease"
+	"github.com/jayptl-me/handcium/internal/sysutil"
 )
 
 // Checks is one name per self-test row, in run order: 18, like the tally.
@@ -101,7 +102,7 @@ func HTTPCall(c Config, cmd map[string]any, timeout time.Duration) (map[string]a
 	if refusal := bridgecommand.BridgeURLRefusal(url); refusal != "" {
 		return nil, &CannotRun{Line: refusal, Reason: "without the bridge"}
 	}
-	client := &http.Client{Transport: &http.Transport{Proxy: nil}, Timeout: timeout + 10*time.Second}
+	client := bridgecommand.ClientWithTimeout(timeout + 10*time.Second)
 	req, err := http.NewRequest(http.MethodPost, url, strings.NewReader(body))
 	if err != nil {
 		return nil, &CannotRun{Line: unreachableLine(c), Reason: "without the bridge"}
@@ -172,11 +173,8 @@ func (c Config) scopedCall(cmd map[string]any, timeout time.Duration) map[string
 	req.Header.Set("content-type", "application/json")
 	bridgecommand.SetTokenHeader(req, token)
 	// Never replay a token-bearing command at a redirect target.
-	client := &http.Client{
-		Transport:     &http.Transport{Proxy: nil},
-		Timeout:       timeout + 10*time.Second,
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	}
+	client := bridgecommand.ClientWithTimeout(timeout + 10*time.Second)
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	resp, err := client.Do(req)
 	if err != nil {
 		return map[string]any{"ok": false, "error": unreachableLine(c)}
@@ -193,14 +191,6 @@ func (c Config) scopedCall(cmd map[string]any, timeout time.Duration) map[string
 	return m
 }
 
-func truncateRunes(s string, n int) string {
-	r := []rune(s)
-	if len(r) > n {
-		return string(r[:n])
-	}
-	return s
-}
-
 func okRow(c Config, name string, res map[string]any, detail string) bool {
 	good := truthyVal(res["ok"])
 	mark := "PASS"
@@ -213,7 +203,7 @@ func okRow(c Config, name string, res map[string]any, detail string) bool {
 		fmt.Fprintf(c.Out, "[%s] %s\n", mark, name)
 	}
 	if !good {
-		fmt.Fprintf(c.Out, "         %s\n", truncateRunes(fmt.Sprint(orEmpty(res["error"])), 200))
+		fmt.Fprintf(c.Out, "         %s\n", sysutil.TruncateRunes(fmt.Sprint(orEmpty(res["error"])), 200))
 	}
 	return good
 }
@@ -319,7 +309,7 @@ func extensionLine(res map[string]any) string {
 	if errText == "" {
 		errText = "no error given"
 	}
-	return "no Dia extension is answering (" + truncateRunes(errText, 120) +
+	return "no Dia extension is answering (" + sysutil.TruncateRunes(errText, 120) +
 		") - load it in Dia at chrome://extensions, Developer mode, Load unpacked, choose the " +
 		"extension folder, then run this again"
 }
@@ -391,13 +381,13 @@ func runChecks(c Config, results *[]bool) (stop *CannotRun) {
 	if !attached && noExtension(res) {
 		panic(&CannotRun{Line: extensionLine(res), Reason: "without Dia"})
 	}
-	appendOK("attach to live tab", res, truncateRunes(marshalNoEscape(res["result"]), 110))
+	appendOK("attach to live tab", res, sysutil.TruncateRunes(marshalNoEscape(res["result"]), 110))
 	if !attached {
 		line := orEmptyStr(res["error"])
 		if line == "" {
 			line = "attach failed"
 		}
-		panic(&CannotRun{Line: truncateRunes(line, 200), Reason: "without an attached tab"})
+		panic(&CannotRun{Line: sysutil.TruncateRunes(line, 200), Reason: "without an attached tab"})
 	}
 
 	res = defaultCall(map[string]any{"type": "cdp", "method": "Page.bringToFront", "params": map[string]any{}})
@@ -413,7 +403,7 @@ func runChecks(c Config, results *[]bool) (stop *CannotRun) {
 
 	res = defaultCall(map[string]any{"type": "eval", "expression": "JSON.stringify({title:document.title," +
 		"url:location.href,w:innerWidth,h:innerHeight,els:document.querySelectorAll('*').length})"})
-	appendOK("eval / read page state", res, truncateRunes(pythonStr(resultValue(res)), 150))
+	appendOK("eval / read page state", res, sysutil.TruncateRunes(pythonStr(resultValue(res)), 150))
 
 	res = defaultCall(map[string]any{"type": "snapshot"})
 	els, _ := resultMap(res)["elements"].([]any)
@@ -436,7 +426,7 @@ func runChecks(c Config, results *[]bool) (stop *CannotRun) {
 	appendOK("fill input via native setter", res, pythonStr(resultValue(res)))
 
 	res = defaultCall(map[string]any{"type": "click", "selector": "#dia-bridge-btn"})
-	appendOK("click element", res, truncateRunes(marshalNoEscape(res["result"]), 100))
+	appendOK("click element", res, sysutil.TruncateRunes(marshalNoEscape(res["result"]), 100))
 
 	res = defaultCall(map[string]any{"type": "eval",
 		"expression": "document.getElementById('dia-bridge-out').textContent"})
@@ -463,9 +453,9 @@ func runChecks(c Config, results *[]bool) (stop *CannotRun) {
 		// answer is the check, and its error text is the useful line.
 		appendOK("fetch completes on focused tab",
 			map[string]any{"ok": false, "error": "the page returned no HTTP status"},
-			truncateRunes(pythonStr(fetchValue), 40))
+			sysutil.TruncateRunes(pythonStr(fetchValue), 40))
 	} else {
-		appendOK("fetch completes on focused tab", res, truncateRunes(pythonStr(fetchValue), 40))
+		appendOK("fetch completes on focused tab", res, sysutil.TruncateRunes(pythonStr(fetchValue), 40))
 	}
 
 	c.Sleep(time.Second)
@@ -499,7 +489,7 @@ func runChecks(c Config, results *[]bool) (stop *CannotRun) {
 			fmt.Sprintf("%d requests; no response was captured", len(reqs)))
 	} else {
 		appendOK("network capture", res, fmt.Sprintf("%d requests; last with status=%s status=%v",
-			len(reqs), truncateRunes(fmt.Sprint(target["url"]), 60), target["status"]))
+			len(reqs), sysutil.TruncateRunes(fmt.Sprint(target["url"]), 60), target["status"]))
 	}
 
 	// Bodies on a page we do not own can be refused, so verify retrieval
@@ -540,7 +530,7 @@ func runChecks(c Config, results *[]bool) (stop *CannotRun) {
 				}
 			}
 			appendOK("read response body (own tab)", res,
-				fmt.Sprintf("%d chars: %s", len(body), truncateRunes(fmt.Sprintf("%q", body), 60)))
+				fmt.Sprintf("%d chars: %s", len(body), sysutil.TruncateRunes(fmt.Sprintf("%q", body), 60)))
 		} else {
 			appendOK("read response body (own tab)",
 				map[string]any{"ok": false, "error": "probe request not captured"}, "")

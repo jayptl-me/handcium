@@ -94,11 +94,21 @@ test("a tab-agnostic command with no tab is not refused", () => {
   }
 });
 
-test("a caller with no identity keeps the last-attached path", () => {
-  const got = pick({ legacyLast: 77 });
-  expect(got.tabId).toBe(77);
-  expect(got.refusal).toBeNull();
-  expect(pick({ legacyLast: null }).tabId).toBeNull();
+test("a caller with no identity fails closed for non-agnostic commands", () => {
+  const got = pick({ legacyLast: 77, tabAgnostic: false });
+  expect(got.tabId).toBeNull();
+  expect(got.record).toBeNull();
+  expect(got.refusal).not.toBeNull();
+  expect(got.refusal).toContain("no agent");
+
+  const emptyAgent = pick({ agent: "", legacyLast: 77, tabAgnostic: false });
+  expect(emptyAgent.tabId).toBeNull();
+  expect(emptyAgent.refusal).not.toBeNull();
+
+  // Tab-agnostic commands without an agent (e.g. status, list_tabs) still proceed without a tab.
+  const agnostic = pick({ legacyLast: 77, tabAgnostic: true });
+  expect(agnostic.tabId).toBeNull();
+  expect(agnostic.refusal).toBeNull();
 });
 
 // ---- the page-create path: an identified caller must be able to open its own tab ----

@@ -178,3 +178,10 @@ func TestToolsListAndListPages(t *testing.T) {
 		t.Fatalf("uid registry = %v, want ref backend ids 22 and 5", s.uids)
 	}
 }
+
+func TestDomActionRefusedByScopedProtocol(t *testing.T) {
+	s := New()
+	if _, err := s.call(map[string]any{"type": "dom_click", "tabId": 42}, 1); err == nil || !strings.Contains(err.Error(), "ERR_SCOPED_CAPABILITY") {
+		t.Fatalf("dom_click err = %v, want ERR_SCOPED_CAPABILITY", err)
+	}
+}

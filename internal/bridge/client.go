@@ -113,11 +113,8 @@ func Call(post Poster, cmd map[string]any, timeout time.Duration) map[string]any
 	}
 	payload := map[string]any{"cmd": cmd, "timeout": timeout.Seconds()}
 	res := post("/request", payload, timeout+10*time.Second)
-	if !truthy(res["ok"]) {
-		if started, ok := res["started"].(bool); ok && !started && truthy(res["withdrawn"]) &&
-			strings.Contains(asString(res["error"]), "timeout waiting for extension") {
-			res = post("/request", payload, timeout+10*time.Second)
-		}
+	if bridgecommand.NeverStarted(res) {
+		res = post("/request", payload, timeout+10*time.Second)
 	}
 	return res
 }
@@ -148,6 +145,8 @@ Run it in the background, then drive it:
     bridge cmd eval '{"expression": "document.title"}'
     bridge shot /tmp/shot.png
 
+Commands understood by the extension: status, list_tabs, attach, detach, eval, cdp,
+navigate, snapshot, click, fill, network, body, console, shot.
 Named commands and cleanup require a scoped worker and a live agent.
 Only unscoped non-cleanup operations retain legacy compatibility.
 

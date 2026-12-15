@@ -89,7 +89,7 @@ func parseForFormat(text, format string) (any, error) {
 	case "json":
 		return parseJSONAny(text)
 	case "jsonc":
-		return parseJSONAny(stripJSONCSetup(text))
+		return parseJSONAny(stripJSONC(text))
 	case "toml", "toml-array":
 		return parseTOML(text)
 	}
@@ -382,20 +382,278 @@ func jsonSpan(text string) (int, int, bool) {
 	return 0, 0, false
 }
 
-var tomlDiaTableRe = regexp.MustCompile(`(?m)^\s*\[mcp_servers\.dia\]\s*$`)
+type tomlSection struct {
+	start     int
+	headerEnd int
+	isArray   bool
+	segs      []string
+}
 
-// tomlSpan returns the [mcp_servers.dia] table's offsets to the next table.
+func parseTOMLHeaderAt(text string, pos int) (segs []string, isArray bool, headerEnd int, ok bool) {
+	p := &tomlParser{s: text, pos: pos}
+	if p.eof() || p.s[p.pos] != '[' {
+		return nil, false, 0, false
+	}
+	p.pos++ // [
+	if !p.eof() && p.s[p.pos] == '[' {
+		isArray = true
+		p.pos++
+	}
+	start := p.pos
+	inBasic, inLiteral, escaped := false, false, false
+	for !p.eof() {
+		c := p.s[p.pos]
+		if c == '\n' {
+			return nil, false, 0, false
+		}
+		if inBasic {
+			if escaped {
+				escaped = false
+			} else if c == '\\' {
+				escaped = true
+			} else if c == '"' {
+				inBasic = false
+			}
+			p.pos++
+			continue
+		}
+		if inLiteral {
+			if c == '\'' {
+				inLiteral = false
+			}
+			p.pos++
+			continue
+		}
+		if c == '"' {
+			inBasic = true
+			p.pos++
+			continue
+		}
+		if c == '\'' {
+			inLiteral = true
+			p.pos++
+			continue
+		}
+		if c == ']' {
+			break
+		}
+		p.pos++
+	}
+	if p.eof() {
+		return nil, false, 0, false
+	}
+	inner := p.s[start:p.pos]
+	p.pos++ // ]
+	if isArray {
+		if p.eof() || p.s[p.pos] != ']' {
+			return nil, false, 0, false
+		}
+		p.pos++
+	}
+	sub := &tomlParser{s: inner}
+	segs, err := sub.parseDottedKey()
+	if err != nil {
+		return nil, false, 0, false
+	}
+	sub.skipInlineWS()
+	if !sub.eof() {
+		return nil, false, 0, false
+	}
+	if err := p.expectLineEnd(); err != nil {
+		return nil, false, 0, false
+	}
+	end := p.pos
+	if end < len(text) && text[end] == '\r' {
+		end++
+	}
+	if end < len(text) && text[end] == '\n' {
+		end++
+	}
+	return segs, isArray, end, true
+}
+
+func tomlSectionHasName(body, want string) bool {
+	if doc, err := parseTOML(body); err == nil {
+		name, _ := doc["name"].(string)
+		return name == want
+	}
+	for _, line := range strings.Split(body, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if !strings.HasPrefix(trimmed, "name") {
+			continue
+		}
+		if doc, err := parseTOML(trimmed); err == nil {
+			if name, _ := doc["name"].(string); name == want {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// tomlSpan returns the [mcp_servers.dia] table's (or matching [[mcp_servers]]
+// entry's) offsets to the next real table header.
 func tomlSpan(text string) (int, int, bool) {
-	loc := tomlDiaTableRe.FindStringIndex(text)
-	if loc == nil {
-		return 0, 0, false
+	var sections []tomlSection
+	atLineStart := true
+	lineStart := 0
+	arrayDepth := 0
+	braceDepth := 0
+	inBasic := false
+	inLiteral := false
+	inMultiBasic := false
+	inMultiLiteral := false
+	escaped := false
+
+	for i := 0; i < len(text); {
+		if inMultiBasic {
+			if escaped {
+				escaped = false
+				i++
+			} else if text[i] == '\\' {
+				escaped = true
+				i++
+			} else if strings.HasPrefix(text[i:], `"""`) {
+				inMultiBasic = false
+				i += 3
+			} else {
+				i++
+			}
+			continue
+		}
+		if inMultiLiteral {
+			if strings.HasPrefix(text[i:], `'''`) {
+				inMultiLiteral = false
+				i += 3
+			} else {
+				i++
+			}
+			continue
+		}
+		if inBasic {
+			if escaped {
+				escaped = false
+				i++
+			} else if text[i] == '\\' {
+				escaped = true
+				i++
+			} else if text[i] == '"' {
+				inBasic = false
+				i++
+			} else if text[i] == '\n' {
+				inBasic = false
+				atLineStart = true
+				lineStart = i + 1
+				i++
+			} else {
+				i++
+			}
+			continue
+		}
+		if inLiteral {
+			if text[i] == '\'' {
+				inLiteral = false
+				i++
+			} else if text[i] == '\n' {
+				inLiteral = false
+				atLineStart = true
+				lineStart = i + 1
+				i++
+			} else {
+				i++
+			}
+			continue
+		}
+
+		c := text[i]
+		if atLineStart {
+			if c == ' ' || c == '\t' || c == '\r' {
+				i++
+				continue
+			}
+			if c == '\n' {
+				i++
+				lineStart = i
+				continue
+			}
+			if c == '[' && arrayDepth == 0 && braceDepth == 0 {
+				if segs, isArray, headerEnd, ok := parseTOMLHeaderAt(text, i); ok {
+					sections = append(sections, tomlSection{
+						start:     lineStart,
+						headerEnd: headerEnd,
+						isArray:   isArray,
+						segs:      segs,
+					})
+					i = headerEnd
+					atLineStart = true
+					lineStart = i
+					continue
+				}
+			}
+			atLineStart = false
+		}
+
+		switch c {
+		case '\n':
+			i++
+			atLineStart = true
+			lineStart = i
+		case '#':
+			for i < len(text) && text[i] != '\n' {
+				i++
+			}
+		case '"':
+			if strings.HasPrefix(text[i:], `"""`) {
+				inMultiBasic = true
+				i += 3
+			} else {
+				inBasic = true
+				i++
+			}
+		case '\'':
+			if strings.HasPrefix(text[i:], `'''`) {
+				inMultiLiteral = true
+				i += 3
+			} else {
+				inLiteral = true
+				i++
+			}
+		case '[':
+			arrayDepth++
+			i++
+		case ']':
+			if arrayDepth > 0 {
+				arrayDepth--
+			}
+			i++
+		case '{':
+			braceDepth++
+			i++
+		case '}':
+			if braceDepth > 0 {
+				braceDepth--
+			}
+			i++
+		default:
+			i++
+		}
 	}
-	following := regexp.MustCompile(`(?m)^\s*\[`).FindStringIndex(text[loc[1]:])
-	end := len(text)
-	if following != nil {
-		end = loc[1] + following[0]
+
+	for idx, sec := range sections {
+		end := len(text)
+		if idx+1 < len(sections) {
+			end = sections[idx+1].start
+		}
+		if !sec.isArray && len(sec.segs) == 2 && sec.segs[0] == "mcp_servers" && sec.segs[1] == "dia" {
+			return sec.start, end, true
+		}
+		if sec.isArray && len(sec.segs) == 1 && sec.segs[0] == "mcp_servers" {
+			if tomlSectionHasName(text[sec.headerEnd:end], "dia") {
+				return sec.start, end, true
+			}
+		}
 	}
-	return loc[0], end, true
+	return 0, 0, false
 }
 
 // repointInSpan swaps the interpreter and server paths inside one entry,

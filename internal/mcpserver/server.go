@@ -30,6 +30,7 @@ import (
 
 	"github.com/jayptl-me/handcium/internal/bridgecommand"
 	"github.com/jayptl-me/handcium/internal/lease"
+	"github.com/jayptl-me/handcium/internal/sysutil"
 )
 
 const serverName = "handcium"
@@ -108,7 +109,7 @@ func (s *Server) defaultSpawnBridge() {
 	cmd.Stdout = io.Discard
 	cmd.Stderr = io.Discard
 	cmd.Stdin = nil
-	detach(cmd)
+	sysutil.DetachProcess(cmd)
 	if err := cmd.Start(); err != nil {
 		return
 	}
@@ -132,12 +133,8 @@ func (s *Server) bridgeAlive() bool {
 	if _, err := lease.ScopedURL(s.bridgeURL); err != nil {
 		return false
 	}
-	resp, err := localClient(3 * time.Second).Get(strings.TrimRight(s.bridgeURL, "/") + "/health")
-	if err != nil {
-		return false
-	}
-	defer resp.Body.Close()
-	return resp.StatusCode == http.StatusOK
+	res := bridgecommand.ProbeHealth(context.Background(), localClient(3*time.Second), strings.TrimRight(s.bridgeURL, "/")+"/health")
+	return res.Status == bridgecommand.HealthOK
 }
 
 func (s *Server) ensureBridge() {
@@ -275,17 +272,20 @@ func (s *Server) bridge(cmd map[string]any, timeout float64) (map[string]any, er
 	return out, nil
 }
 
-func (s *Server) pollerAge() *float64 {
+func (s *Server) health() map[string]any {
 	if _, err := lease.ScopedURL(s.bridgeURL); err != nil {
 		return nil
 	}
-	resp, err := localClient(3 * time.Second).Get(strings.TrimRight(s.bridgeURL, "/") + "/health")
-	if err != nil {
+	res := bridgecommand.ProbeHealth(context.Background(), localClient(3*time.Second), strings.TrimRight(s.bridgeURL, "/")+"/health")
+	if res.Status != bridgecommand.HealthOK {
 		return nil
 	}
-	defer resp.Body.Close()
-	var health map[string]any
-	if resp.StatusCode != http.StatusOK || json.NewDecoder(resp.Body).Decode(&health) != nil {
+	return res.Data
+}
+
+func (s *Server) pollerAge() *float64 {
+	health := s.health()
+	if health == nil {
 		return nil
 	}
 	if age, ok := numVal(health["last_poll_seconds_ago"]); ok {
@@ -693,13 +693,16 @@ func (s *Server) callOnElement(backendNodeID int64, function string, args []any)
 		if desc == "" {
 			desc = strAny(dm["text"])
 		}
+		if desc == "" {
+			desc = "script evaluation failed"
+		}
 		return nil, errors.New(desc)
 	}
 	result, _ := res["result"].(map[string]any)
 	return result["value"], nil
 }
 
-type box struct{ X, Y, Width, Height float64 }
+type box struct{ X, Y, Left, Top, Width, Height float64 }
 
 func (s *Server) elemBox(backendNodeID int64) (box, error) {
 	if err := s.ensureDOM(); err != nil {
@@ -723,11 +726,15 @@ func (s *Server) elemBox(backendNodeID int64) (box, error) {
 	}
 	xs := []float64{quad[0], quad[2], quad[4], quad[6]}
 	ys := []float64{quad[1], quad[3], quad[5], quad[7]}
+	minX, maxX := minF(xs), maxF(xs)
+	minY, maxY := minF(ys), maxF(ys)
 	return box{
-		X:      (minF(xs) + maxF(xs)) / 2,
-		Y:      (minF(ys) + maxF(ys)) / 2,
-		Width:  maxF(xs) - minF(xs),
-		Height: maxF(ys) - minF(ys),
+		X:      (minX + maxX) / 2,
+		Y:      (minY + maxY) / 2,
+		Left:   minX,
+		Top:    minY,
+		Width:  maxX - minX,
+		Height: maxY - minY,
 	}, nil
 }
 

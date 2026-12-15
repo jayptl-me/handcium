@@ -21,11 +21,12 @@ import * as limitOps from "../extension/run-limits.js";
 import { resolveCommandTab } from "../extension/command-tab.js";
 import { batchRefusal } from "../extension/whatsapp-guard.js";
 import { domActBatchRefusal } from "../extension/dom-act-guard.js";
+import * as tabStateOps from "../extension/tab-state.js";
 
 const source = readFileSync(new URL("../extension/background.js", import.meta.url), "utf8");
 const boundary = source.indexOf("// ---------- long-poll loop");
 if (boundary < 0) throw new Error("cannot isolate the dispatcher from the live poller");
-const dispatcher = source.slice(0, boundary).replace(/^import .*;$/gm, "");
+const dispatcher = source.slice(0, boundary).replace(/^import[\s\S]*?from\s+['"][^'"]+['"];\n/gm, "");
 
 const A = "aaaaaaaaaaaa";
 const B = "bbbbbbbbbbbb";
@@ -102,7 +103,7 @@ async function fixture() {
     const polling = false, heartbeat = null;
     ;({ run, dispatchPolled, ownedReady, ownedTabs, ownedWindows, owners, windowOwners, attached, lastTabFor })
   `, { chrome, navigator: { userAgent: "fixture" }, Map, Set, ...ownerOps, ...leaseOps, ...pageOps, resolveCommandTab,
-    URL, TextEncoder, ...limitOps, batchRefusal, domActBatchRefusal });
+    URL, TextEncoder, ...limitOps, batchRefusal, domActBatchRefusal, ...tabStateOps });
   await state.ownedReady;
 
   let sequence = 0;

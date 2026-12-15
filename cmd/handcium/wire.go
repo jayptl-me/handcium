@@ -19,6 +19,7 @@ import (
 	"github.com/jayptl-me/handcium/handcium/models"
 	"github.com/jayptl-me/handcium/handcium/tabdriver"
 	"github.com/jayptl-me/handcium/handcium/turn"
+	"github.com/jayptl-me/handcium/internal/sysutil"
 )
 
 func init() {
@@ -78,6 +79,25 @@ func mapErr(err error) error {
 	return err
 }
 
+func toInt(v any) int {
+	switch t := v.(type) {
+	case int:
+		return t
+	case int64:
+		return int(t)
+	case float64:
+		return int(t)
+	case json.Number:
+		n, _ := t.Int64()
+		return int(n)
+	default:
+		return 0
+	}
+}
+
+// detachProcess keeps the pre-sysutil name working for callers and tests.
+func detachProcess(cmd *exec.Cmd) { sysutil.DetachProcess(cmd) }
+
 // tabWrap adapts tabdriver.Tab to turn.Tab.
 type tabWrap struct{ t *tabdriver.Tab }
 
@@ -110,11 +130,14 @@ func (w *tabWrap) CDP(ctx context.Context, method string, params map[string]any)
 }
 
 func (w *tabWrap) Reload(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	_, err := w.t.Reload(20)
 	return mapErr(err)
 }
 
-func (w *tabWrap) Close() error { return w.t.Close() }
+func (w *tabWrap) Close() error { return mapErr(w.t.Close()) }
 
 // Each logical ACP session gets its own immutable driver, including when
 // several sessions share a server process.
@@ -180,10 +203,16 @@ func (d driverWrap) Attach(ctx context.Context, tabID int) (turn.Tab, error) {
 }
 
 func (d driverWrap) CloseTab(ctx context.Context, tabID int) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	return mapErr((&tabdriver.Tab{ID: tabID, Owner: d.owner}).CloseOwned())
 }
 
 func (driverWrap) TidyWindows(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	// close_tab handles the last owned tab. A global sweep is not scoped
 	// to this conversation, even when it carries our owner ID.
 	return nil
@@ -196,15 +225,16 @@ type modelsTab struct {
 }
 
 func (a modelsTab) JS(script string) (any, error) {
-	s, err := a.tab.Eval(a.ctx, script)
-	if err != nil {
-		return nil, err
+	if tw, ok := a.tab.(*tabWrap); ok {
+		if a.ctx != nil {
+			if err := a.ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		v, err := tw.t.JS(script)
+		return v, mapErr(err)
 	}
-	var v any
-	if err := json.Unmarshal([]byte(s), &v); err == nil {
-		return v, nil
-	}
-	return s, nil
+	return a.tab.Eval(a.ctx, script)
 }
 
 func (a modelsTab) CDP(method string, params map[string]any) (any, error) {
@@ -215,7 +245,7 @@ func (a modelsTab) CDP(method string, params map[string]any) (any, error) {
 type routerWrap struct{ n *core.Native }
 
 func (r routerWrap) CallTool(ctx context.Context, name string, args map[string]any) map[string]any {
-	return r.n.Call(name, args)
+	return r.n.CallContext(ctx, name, args)
 }
 
 // poolWrap adapts mcpclient.Pool to agent.PoolIface.
@@ -260,7 +290,7 @@ func ensureBridge() {
 	cmd.Stdout = nil
 	cmd.Stderr = nil
 	cmd.Stdin = nil
-	detachProcess(cmd)
+	sysutil.DetachProcess(cmd)
 	if err := cmd.Start(); err != nil {
 		return
 	}

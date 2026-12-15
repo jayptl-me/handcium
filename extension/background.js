@@ -17,7 +17,7 @@ const scopedSnapshots = new Map(); // tabId -> latest live, caller-visible node 
 // live Dia tab through chrome.debugger (CDP 1.3). No launch flag, no restart.
 //
 // Commands: status, list_tabs, attach, detach, eval, cdp, navigate, snapshot,
-//           click, click_text, fill, network, body, console, shot,
+//           click, fill, network, body, console, shot,
 //           batch, wait_for, type, editor_set, press, reload_extension
 //           act, find, scroll, drag, mouse  (real input; 2026-11-26)
 //           claim, release  (work in our own tab, never Jay's; 2026-11-26)
@@ -38,6 +38,13 @@ import { isEmptyShell, isWebPage, pageKind, isClosableOrphan, sweepableEmpty, ti
 import { loadClaimedWindows, planAgentWindow, planWindowReuse, releaseWindow } from './window-lease.js';
 import { adoptUnattributed, forgetTab, ownsLiveTab, recordOwner, RECOVERED_OWNER, requireCleanupAgent, tabsForRelease, unattributedFor } from './owners.js';
 import { resolveCommandTab } from './command-tab.js';
+import {
+  buildInterceptCommand,
+  clearTabCapture,
+  deleteTabState,
+  getTabState,
+  recordDebuggerEvent,
+} from './tab-state.js';
 
 const BRIDGE = 'http://127.0.0.1:9777';
 // Our own pages, so a window holding one of them can be told from a person's window.
@@ -68,8 +75,6 @@ let lastTabId = null;        // the most recently attached, for a command that n
 // B had just attached. An identified caller now resolves to its own tab, or to a refusal
 // (extension/command-tab.js). Callers with no identity keep `lastTabId`, for the probes.
 const lastTabFor = new Map();  // agent id -> tab id
-let lastDialog = null;
-let lastDrag = null;         // drag data captured from Input.dragIntercepted
 // Tabs this extension opened. Driving a tab Jay opened himself is a different
 // act: it moves under him and keystrokes land where he is typing. So the rules
 // are his: work in our own tab, refuse his unless it is named (force), and only
@@ -152,13 +157,12 @@ function saveOwned() {
     .set({ ownedTabs: [...ownedTabs], ownedWindows: [...ownedWindows] })
     .catch(() => {});
 }
-const net = new Map();       // requestId -> record
-const consoleLog = [];       // {level, text, ts, stack?}
-const MAX_LOG = 500;
-let mockRules = [];          // [{urlPattern, status, body, headers, contentType}]
+// Per-tab CDP capture and interception state keyed by tabId so concurrent
+// attached sessions cannot read or clear each other's network, console,
+// dialog, drag, init-script, or mock-rule state.
+const tabStates = new Map(); // tabId -> {net, consoleLog, mockRules, lastDialog, lastDrag, initScripts}
 let screencast = null;       // {frames: [{ts, data}], format, quality, maxWidth}
 let videoActive = false;     // frames go to the offscreen muxer instead of the caller
-let initScripts = [];        // ids from Page.addScriptToEvaluateOnNewDocument
 
 async function post(path, payload) {
   return fetch(BRIDGE + path, {
@@ -169,9 +173,13 @@ async function post(path, payload) {
 }
 
 // ---------- CDP send ----------
+async function sendTo(tabId, method, params = {}) {
+  if (tabId == null) throw new Error('not attached to a tab');
+  return chrome.debugger.sendCommand({ tabId }, method, params);
+}
+
 async function send(method, params = {}) {
-  if (attachedTabId == null) throw new Error('not attached to a tab');
-  return chrome.debugger.sendCommand({ tabId: attachedTabId }, method, params);
+  return sendTo(attachedTabId, method, params);
 }
 
 async function attach(tabId, requiredOwner = null) {
@@ -240,6 +248,7 @@ async function attach(tabId, requiredOwner = null) {
 function clearAttachment(tabId) {
   scopedSnapshots.delete(tabId);
   attached.delete(tabId);
+  deleteTabState(tabStates, tabId);
   forgetLastTab(tabId);
   if (lastTabId === tabId) lastTabId = attached.keys().next().value ?? null;
   if (attachedTabId === tabId) attachedTabId = lastTabId;
@@ -308,66 +317,15 @@ async function closeOwned(agent, tabId, receipt) {
 
 // ---------- event capture ----------
 chrome.debugger.onEvent.addListener((source, method, params) => {
-  if (!attached.has(source.tabId)) return;
+  const tabId = source && source.tabId;
+  if (!attached.has(tabId)) return;
   if (['Page.frameNavigated', 'Page.navigatedWithinDocument', 'DOM.documentUpdated',
-    'Runtime.executionContextsCleared'].includes(method)) scopedSnapshots.delete(source.tabId);
+    'Runtime.executionContextsCleared'].includes(method)) scopedSnapshots.delete(tabId);
   try {
-    if (method === 'Network.requestWillBeSent') {
-      const r = net.get(params.requestId) || { requestId: params.requestId };
-      r.url = params.request.url;
-      r.method = params.request.method;
-      r.type = params.type;
-      r.reqHeaders = params.request.headers;
-      net.set(params.requestId, r);
-    } else if (method === 'Network.responseReceived') {
-      const r = net.get(params.requestId) || { requestId: params.requestId };
-      r.status = params.response.status;
-      r.statusText = params.response.statusText;
-      r.mimeType = params.response.mimeType;
-      r.respHeaders = params.response.headers;
-      if (!r.url) r.url = params.response.url;
-      net.set(params.requestId, r);
-    } else if (method === 'Network.loadingFinished') {
-      const r = net.get(params.requestId);
-      if (r) { r.finished = true; r.encodedBytes = params.encodedDataLength; }
-    } else if (method === 'Network.loadingFailed') {
-      const r = net.get(params.requestId);
-      if (r) { r.failed = params.errorText; }
-    } else if (method === 'Runtime.consoleAPICalled') {
-      const text = (params.args || [])
-        .map((a) => (a.value !== undefined ? String(a.value) : (a.description || a.type)))
-        .join(' ');
-      // A console line without its stack is half a diagnostic: "TypeError" alone
-      // never says which line threw. CDP hands the stack with the event, so it is
-      // kept rather than fetched later (by then it is gone).
-      const stack = (params.stackTrace && params.stackTrace.callFrames || [])
-        .map((f) => `${f.functionName || '(anonymous)'} ${f.url}:${f.lineNumber + 1}:${f.columnNumber + 1}`);
-      push({ level: params.type, text, ts: Date.now(), ...(stack.length ? { stack } : {}) });
-    } else if (method === 'Log.entryAdded') {
-      push({ level: params.entry.level || 'log', text: params.entry.text, url: params.entry.url, ts: Date.now() });
-    } else if (method === 'Runtime.exceptionThrown') {
-      const d = params.exceptionDetails;
-      const desc = d.exception?.description || d.text || 'exception';
-      push({
-        level: 'error',
-        text: desc.slice(0, 400),
-        ts: Date.now(),
-        url: d.url,
-        line: d.lineNumber != null ? d.lineNumber + 1 : null,
-        stack: (d.stackTrace?.callFrames || []).map((f) => `${f.functionName || '(anonymous)'} ${f.url}:${f.lineNumber + 1}:${f.columnNumber + 1}`),
-      });
-    } else if (method === 'Page.javascriptDialogOpening') {
-      lastDialog = {
-        type: params.type,
-        message: params.message,
-        defaultPrompt: params.defaultPrompt || '',
-        url: params.url,
-      };
-    } else if (method === 'Input.dragIntercepted') {
-      // HTML5 draggable elements never fire 'drop' from plain mouse events:
-      // the browser hands the drag data here instead, and only we can finish it.
-      lastDrag = params.data;
-    } else if (method === 'Page.screencastFrame') {
+    if (recordDebuggerEvent(tabStates, tabId, method, params)) {
+      return;
+    }
+    if (method === 'Page.screencastFrame') {
       if (screencast) {
         screencast.frames.push({ ts: Date.now(), data: params.data, sessionId: params.sessionId });
         if (screencast.frames.length > (screencast.maxFrames || 600)) screencast.frames.shift();
@@ -377,9 +335,9 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
       if (videoActive) {
         chrome.runtime.sendMessage({ target: 'offscreen', type: 'frame', data: params.data }).catch(() => {});
       }
-      send('Page.screencastFrameAck', { sessionId: params.sessionId }).catch(() => {});
+      sendTo(tabId, 'Page.screencastFrameAck', { sessionId: params.sessionId }).catch(() => {});
     } else if (method === 'Fetch.requestPaused') {
-      handleIntercept(params).catch(() => {});
+      handleIntercept(tabId, params).catch(() => {});
     }
   } catch (e) {}
 });
@@ -387,27 +345,11 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
 // Mocking a response means holding the browser's request open until we answer it.
 // Nothing else can bend the network from inside an extension: the request has to
 // be paused at the browser, then either fulfilled with our own body or let through.
-async function handleIntercept(p) {
-  const rule = mockRules.find((r) => {
-    if (!r.urlPattern) return false;
-    if (r.urlPattern.startsWith('*') || r.urlPattern.includes('*')) {
-      const rx = new RegExp('^' + r.urlPattern.split('*').map(escapeRx).join('.*') + '$');
-      return rx.test(p.request.url);
-    }
-    return p.request.url.includes(r.urlPattern);
-  });
-  if (!rule) return send('Fetch.continueRequest', { requestId: p.requestId });
-  const body = rule.body == null ? '' : String(rule.body);
-  return send('Fetch.fulfillRequest', {
-    requestId: p.requestId,
-    responseCode: Number(rule.status || 200),
-    responseHeaders: Object.entries(rule.headers || { 'content-type': rule.contentType || 'application/json' })
-      .map(([name, value]) => ({ name, value: String(value) })),
-    body: btoa(unescape(encodeURIComponent(body))),
-  });
+async function handleIntercept(tabId, p) {
+  const st = tabStates.get(tabId);
+  const reply = buildInterceptCommand(st ? st.mockRules : [], p);
+  return sendTo(tabId, reply.method, reply.params);
 }
-
-function escapeRx(s) { return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }
 
 // chrome.runtime.sendMessage has no timeout: if the offscreen page is not
 // listening the promise simply never settles, and a one-line command hangs the
@@ -420,15 +362,11 @@ function toOffscreen(msg, ms = 5000) {
   ]);
 }
 
-function push(entry) {
-  consoleLog.push(entry);
-  if (consoleLog.length > MAX_LOG) consoleLog.splice(0, consoleLog.length - MAX_LOG);
-}
-
 chrome.debugger.onDetach.addListener((source, reason) => {
   scopedSnapshots.delete(source.tabId);
   if (!attached.has(source.tabId)) return;
   attached.delete(source.tabId);
+  deleteTabState(tabStates, source.tabId);
   forgetLastTab(source.tabId);
   if (lastTabId === source.tabId) lastTabId = attached.keys().next().value ?? null;
   if (attachedTabId === source.tabId) attachedTabId = lastTabId;
@@ -437,6 +375,7 @@ chrome.debugger.onDetach.addListener((source, reason) => {
 
 chrome.tabs.onRemoved.addListener(async (tabId) => {
   scopedSnapshots.delete(tabId);
+  deleteTabState(tabStates, tabId);
   await ownedReady; // a wake restore must not re-add a tab that just closed
   forgetTab(ownedTabs, owners, tabId);
   if (attached.has(tabId)) clearAttachment(tabId);
@@ -811,16 +750,17 @@ async function run(cmd) {
     scopedSnapshots.delete(cmd.tabId);
   }
   switch (cmd.type) {
-    case 'status':
+    case 'status': {
       if (cmd.requireOwner) return { build: BUILD, scopedBrowserCommands: true, scopedProtocol: SCOPED_PROTOCOL };
       // `browser` is diagnostics only. It used to be described as how a Dia-only rule stays
       // Dia-only; measured 3 Dec 2026, Dia reports a stock Chrome UA (UA-CH brand `Chromium`),
       // so `browser` can never be 'dia' there and no guard may depend on it. The evidence for
       // a start-page shell is the URL (page-kind.js; measured 3 Dec 2026).
+      const st = attachedTabId != null ? tabStates.get(attachedTabId) : null;
       return { build: BUILD, scopedBrowserCommands: true, scopedProtocol: SCOPED_PROTOCOL,
                attachedTabId, attached: [...attached.keys()],
                browser: /\bDia\//i.test(navigator.userAgent || '') ? 'dia' : 'chromium',
-               network: net.size, console: consoleLog.length,
+               network: st ? st.net.size : 0, console: st ? st.consoleLog.length : 0,
                // Lifecycle, so a reload that loses the poller can be read instead of guessed:
                // how long THIS worker has been alive, what last woke it, and which alarms the
                // browser still holds. Diagnostic only (row 16, 4 Dec 2026).
@@ -831,6 +771,7 @@ async function run(cmd) {
                  (list) => (list || []).map((a) => ({
                    name: a.name, scheduledTime: a.scheduledTime, periodInMinutes: a.periodInMinutes ?? null,
                  }))).catch(() => null) };
+    }
 
     case 'list_tabs': {
       const tabs = await chrome.tabs.query({});
@@ -1196,11 +1137,10 @@ async function run(cmd) {
         const t = await chrome.tabs.get(tabId).catch(() => null);
         throw new Error('refusing to drive a tab we did not open: ' + JSON.stringify((t && (t.title || t.url)) || tabId) + ' — pass force:true only once Jay has named this tab');
       }
-      // These diagnostics are worker-global. A scoped attach must not clear another tab's data.
+      // These diagnostics are per-tab (tab-state.js). A scoped attach must not clear
+      // this tab's capture on every re-attach; only a legacy attach starts it fresh.
       if (!verifyOwner) {
-        net.clear();
-        consoleLog.length = 0;
-        lastDialog = null;
+        clearTabCapture(tabStates, tabId);
       }
       const attachedNow = await attach(tabId, verifyOwner ? cmd.agent : null);
       if (verifyOwner && (!owns(cmd.agent, tabId) || !attached.has(tabId))) {
@@ -1338,12 +1278,15 @@ async function run(cmd) {
         accept: cmd.accept !== false,
         ...(cmd.promptText != null ? { promptText: cmd.promptText } : {}),
       });
-      lastDialog = null;
+      const st = attachedTabId != null ? tabStates.get(attachedTabId) : null;
+      if (st) st.lastDialog = null;
       return { handled: true };
     }
 
-    case 'last_dialog':
-      return { dialog: lastDialog };
+    case 'last_dialog': {
+      const st = attachedTabId != null ? tabStates.get(attachedTabId) : null;
+      return { dialog: st ? st.lastDialog : null };
+    }
 
     case 'detach': {
       const receipt = { detached: [], failedToDetach: [] };
@@ -1462,16 +1405,17 @@ async function run(cmd) {
       // intercepted the browser reports the drag data, and the drop is ours to
       // dispatch; without interception only plain mouse-mail UI moves.
       if (cmd.html5 || cmd.mode === 'html5') {
-        lastDrag = null;
+        const st = getTabState(tabStates, attachedTabId);
+        st.lastDrag = null;
         await send('Input.setInterceptDrags', { enabled: true });
         try {
           await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: a.x, y: a.y, buttons: 0 });
           await send('Input.dispatchMouseEvent', { type: 'mousePressed', x: a.x, y: a.y, button: 'left', buttons: 1, clickCount: 1 });
           await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: a.x + 8, y: a.y + 8, button: 'left', buttons: 1 });
           const deadline = Date.now() + 1500;
-          while (!lastDrag && Date.now() < deadline) await new Promise((r) => setTimeout(r, 40));
-          if (!lastDrag) throw new Error('the browser reported no drag — element may not be draggable');
-          const data = lastDrag;
+          while (!st.lastDrag && Date.now() < deadline) await new Promise((r) => setTimeout(r, 40));
+          if (!st.lastDrag) throw new Error('the browser reported no drag — element may not be draggable');
+          const data = st.lastDrag;
           const over = { x: b.x, y: b.y, data, modifiers: 0 };
           await send('Input.dispatchDragEvent', { type: 'dragEnter', ...over });
           await send('Input.dispatchDragEvent', { type: 'dragOver', ...over });
@@ -1538,12 +1482,6 @@ async function run(cmd) {
       return { clicked: r, target };
     }
 
-    case 'click_text': {
-      const target = await resolveTarget({ text: cmd.text });
-      const r = await perform('click', target, cmd);
-      return { clicked: r, target };
-    }
-
     // A <select> is not an input: calling an input's value setter on one throws
     // "Illegal invocation" (proved 2026-11-26), so it takes its own path.
     case 'fill': {
@@ -1569,7 +1507,8 @@ async function run(cmd) {
 
     case 'network': {
       const limit = cmd.limit || 50;
-      const rows = [...net.values()]
+      const st = attachedTabId != null ? tabStates.get(attachedTabId) : null;
+      const rows = [...(st ? st.net.values() : [])]
         .filter((r) => (cmd.filter ? (r.url || '').includes(cmd.filter) : true))
         .filter((r) => (cmd.failedOnly ? !!r.failed : true))
         .slice(-limit)
@@ -1595,14 +1534,19 @@ async function run(cmd) {
     // Console with the things that make an error actionable: level filter, the
     // throwing frame, and an explicit clear instead of guessing at the buffer.
     case 'console': {
-      if (cmd.clear) { consoleLog.length = 0; return { cleared: true }; }
-      let rows = consoleLog.slice();
+      const st = attachedTabId != null ? getTabState(tabStates, attachedTabId) : null;
+      if (cmd.clear) {
+        if (st) st.consoleLog.length = 0;
+        return { cleared: true };
+      }
+      const log = st ? st.consoleLog : [];
+      let rows = log.slice();
       if (cmd.level) {
         const want = Array.isArray(cmd.level) ? cmd.level : String(cmd.level).split(',');
         rows = rows.filter((e) => want.includes(e.level));
       }
       if (cmd.grep) rows = rows.filter((e) => (e.text || '').includes(cmd.grep));
-      return { total: consoleLog.length, entries: rows.slice(-(cmd.limit || 100)) };
+      return { total: log.length, entries: rows.slice(-(cmd.limit || 100)) };
     }
 
     // ---------- proof kit ----------
@@ -1733,12 +1677,14 @@ async function run(cmd) {
     // Serve our own reply instead of the real one, so a broken API is testable
     // without unplugging anything. Rules are matched against the request URL.
     case 'mock': {
+      if (attachedTabId == null) throw new Error('not attached to a tab');
+      const st = getTabState(tabStates, attachedTabId);
       if (cmd.clear || (Array.isArray(cmd.rules) && !cmd.rules.length)) {
-        mockRules = [];
+        st.mockRules = [];
         await send('Fetch.disable').catch(() => {});
         return { cleared: true, rules: 0 };
       }
-      mockRules = (cmd.rules || []).map((r) => ({
+      st.mockRules = (cmd.rules || []).map((r) => ({
         urlPattern: r.urlPattern || r.url || r.contains,
         status: r.status || 200,
         body: r.body,
@@ -1746,22 +1692,24 @@ async function run(cmd) {
         headers: r.headers,
       }));
       await send('Fetch.enable', { patterns: [{ urlPattern: '*' }] });
-      return { rules: mockRules.length, patterns: mockRules.map((r) => r.urlPattern) };
+      return { rules: st.mockRules.length, patterns: st.mockRules.map((r) => r.urlPattern) };
     }
 
     // A script that runs before any page script on every load — the only way to
     // stub something the page reads at parse time.
     case 'inject': {
+      if (attachedTabId == null) throw new Error('not attached to a tab');
+      const st = getTabState(tabStates, attachedTabId);
       if (cmd.clear) {
-        for (const id of initScripts) await send('Page.removeScriptToEvaluateOnNewDocument', { identifier: id }).catch(() => {});
-        initScripts = [];
+        for (const id of st.initScripts) await send('Page.removeScriptToEvaluateOnNewDocument', { identifier: id }).catch(() => {});
+        st.initScripts = [];
         return { cleared: true };
       }
       if (!cmd.code) throw new Error('inject needs code');
       const r = await send('Page.addScriptToEvaluateOnNewDocument', { source: String(cmd.code) });
-      initScripts.push(r.identifier);
+      st.initScripts.push(r.identifier);
       if (cmd.run) await evaluate(String(cmd.code));
-      return { installed: initScripts.length, identifier: r.identifier, ranNow: !!cmd.run };
+      return { installed: st.initScripts.length, identifier: r.identifier, ranNow: !!cmd.run };
     }
 
     // Page recording, two ways. `mode:"frames"` (default) hands the caller the
@@ -1787,7 +1735,19 @@ async function run(cmd) {
           startedAt: Date.now(),
         };
         if (mode === 'video') {
-          if (!(await chrome.offscreen.hasDocument().catch(() => false))) {
+          const offscreenUrl = chrome.runtime.getURL('offscreen.html');
+          let hasOffscreen = false;
+          if (typeof chrome.runtime.getContexts === 'function') {
+            const contexts = await chrome.runtime.getContexts({
+              contextTypes: ['OFFSCREEN_DOCUMENT'],
+              documentUrls: [offscreenUrl],
+            });
+            hasOffscreen = contexts.length > 0;
+          } else {
+            const matchedClients = await clients.matchAll();
+            hasOffscreen = matchedClients.some((c) => c.url === offscreenUrl);
+          }
+          if (!hasOffscreen) {
             await chrome.offscreen.createDocument({
               url: 'offscreen.html',
               reasons: ['BLOBS'],
@@ -2070,8 +2030,8 @@ async function run(cmd) {
       const tabId = cmd.tabId != null ? cmd.tabId : attachedTabId;
       if (tabId == null) throw new Error(`${cmd.type} needs tabId`);
       const tab = await chrome.tabs.get(tabId);
-      // Ours means this agent's own tab when the caller says who it is (pagehands, 4 Dec 2026).
-      const ours = cmd.agent ? owners.get(tabId) === cmd.agent : ownedTabs.has(tabId);
+      // Ours means this agent's own tab; fail closed without a matching agent.
+      const ours = typeof cmd.agent === 'string' && cmd.agent !== '' && owners.get(tabId) === cmd.agent;
       const refusal = domActRefusal(cmd.type, tab && tab.url, { ours, force: cmd.force === true });
       if (refusal) throw new Error(refusal);
       if (cmd.type === 'dom_key' && !cmd.key) throw new Error('dom_key needs key');
