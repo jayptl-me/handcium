@@ -172,11 +172,11 @@ test("wiring: background.js enforces cdp allowlist, scopes cookies, adds upload_
   expect(BACKGROUND).not.toContain("const BUILD = '2026-12-06-create-tab-agnostic'");
   expect(BACKGROUND).toContain("from './cdp-guard.js'");
 
-  // case 'cdp' must guard before send()
+  // case 'cdp' must guard before sendTo()
   const cdpCase = BACKGROUND.match(/case 'cdp':\s*\{([\s\S]*?)\n\s*\}/);
   expect(cdpCase).not.toBe(null);
   expect(cdpCase![1]).toContain("cdpMethodRefusal(cmd.method)");
-  expect(cdpCase![1].indexOf("cdpMethodRefusal")).toBeLessThan(cdpCase![1].indexOf("send("));
+  expect(cdpCase![1].indexOf("cdpMethodRefusal")).toBeLessThan(cdpCase![1].indexOf("sendTo("));
 
   // case 'upload_file' exists and calls DOM.setFileInputFiles internally
   const uploadCase = BACKGROUND.match(/case 'upload_file':\s*\{([\s\S]*?)\n    \}/);

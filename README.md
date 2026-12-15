@@ -32,7 +32,7 @@ The browser is never launched or restarted. Dia stays exactly as it is.
 |---|---|
 | System | macOS, Windows, or Linux |
 | Browser | Dia 1.56 or newer, already open, with the extension loaded |
-| Go | 1.26 or newer, only to build |
+| Go | 1.27.5 or newer, only to build |
 | Agent | any MCP client (OpenCode/T3, Codex, Claude Code, Hermes, Cursor, Zed, …), or T3 Code for the ACP face |
 
 ## Build and run
@@ -65,6 +65,10 @@ because Dia freezes background tabs. Claim a page with `dia_claim`; call
 `dia_close_session` when finished. Name your tab on every command that is about a tab:
 Dia runs more than one extension service worker, and an unnamed command is driven by
 whichever worker touched a tab last. Open your own tab, never assume "page 1".
+
+## Dia bridge operations and isolation
+
+Run one loopback bridge for all MCP/ACP clients. A listening Handcium process is expected, not a collision. **Each scoped client leases its own helper window (cap 2 per worker); a third helper waits for a release.** See [Dia bridge operations](DIA-BRIDGE-OPERATIONS.md) for checks, isolation limits, and the fixture plan.
 
 ## HANDCIUM in T3 Code
 

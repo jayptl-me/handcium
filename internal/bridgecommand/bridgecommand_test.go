@@ -1,12 +1,17 @@
 package bridgecommand
 
 import (
+	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestBuildCommand(t *testing.T) {
@@ -238,4 +243,215 @@ func TestClientIgnoresProxyAndCarriesToken(t *testing.T) {
 	if tr, ok := Client().Transport.(*http.Transport); !ok || tr.Proxy != nil {
 		t.Fatal("client transport must have Proxy nil")
 	}
+}
+
+func TestClientWithTimeout(t *testing.T) {
+	c := ClientWithTimeout(4 * time.Second)
+	if c.Timeout != 4*time.Second {
+		t.Fatalf("Timeout = %v, want 4s", c.Timeout)
+	}
+	if tr, ok := c.Transport.(*http.Transport); !ok || tr.Proxy != nil {
+		t.Fatal("ClientWithTimeout transport must have Proxy nil")
+	}
+}
+
+func TestIsLoopbackHTTP(t *testing.T) {
+	for _, good := range []string{
+		"http://127.0.0.1:9777",
+		"http://[::1]:9777",
+		"http://::1",
+		"http://localhost:9777/",
+		"HTTP://LOCALHOST:9777",
+	} {
+		if !IsLoopbackHTTP(good) {
+			t.Errorf("IsLoopbackHTTP(%q) = false, want true", good)
+		}
+	}
+	for _, bad := range []string{
+		"",
+		"https://127.0.0.1:9777",
+		"https://example.com",
+		"http://192.168.1.9:9777",
+		"http://127.0.0.1.evil.example:9777",
+		"/health",
+	} {
+		if IsLoopbackHTTP(bad) {
+			t.Errorf("IsLoopbackHTTP(%q) = true, want false", bad)
+		}
+	}
+}
+
+func TestNeverStarted(t *testing.T) {
+	cases := []struct {
+		name string
+		resp map[string]any
+		want bool
+	}{
+		{
+			name: "timed out before starting and withdrawn",
+			resp: map[string]any{
+				"ok": false, "error": "timeout waiting for extension",
+				"started": false, "withdrawn": true,
+			},
+			want: true,
+		},
+		{
+			name: "nil response",
+			resp: nil,
+			want: false,
+		},
+		{
+			name: "ok response never retried",
+			resp: map[string]any{
+				"ok": true, "error": "timeout waiting for extension",
+				"started": false, "withdrawn": true,
+			},
+			want: false,
+		},
+		{
+			name: "already started must not retry",
+			resp: map[string]any{
+				"ok": false, "error": "timeout waiting for extension",
+				"started": true, "withdrawn": true,
+			},
+			want: false,
+		},
+		{
+			name: "missing started field must not retry",
+			resp: map[string]any{
+				"ok": false, "error": "timeout waiting for extension",
+				"withdrawn": true,
+			},
+			want: false,
+		},
+		{
+			name: "not withdrawn must not retry",
+			resp: map[string]any{
+				"ok": false, "error": "timeout waiting for extension",
+				"started": false, "withdrawn": false,
+			},
+			want: false,
+		},
+		{
+			name: "different error must not retry",
+			resp: map[string]any{
+				"ok": false, "error": "boom",
+				"started": false, "withdrawn": true,
+			},
+			want: false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := NeverStarted(tc.resp); got != tc.want {
+				t.Fatalf("NeverStarted(%v) = %v, want %v", tc.resp, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestWalkUp(t *testing.T) {
+	root := t.TempDir()
+	marker := filepath.Join(root, ".bridge-token")
+	if err := os.WriteFile(marker, []byte("tok\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	nested := filepath.Join(root, "a", "b", "c")
+	if err := os.MkdirAll(nested, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	dir, filePath, ok := WalkUp(nested, ".bridge-token")
+	if !ok || dir != root || filePath != marker {
+		t.Fatalf("WalkUp = (%q, %q, %v), want (%q, %q, true)", dir, filePath, ok, root, marker)
+	}
+	if gotFile, ok := WalkUpFile(nested, ".bridge-token"); !ok || gotFile != marker {
+		t.Fatalf("WalkUpFile = (%q, %v), want (%q, true)", gotFile, ok, marker)
+	}
+	if gotDir, ok := WalkUpDir(nested, ".bridge-token"); !ok || gotDir != root {
+		t.Fatalf("WalkUpDir = (%q, %v), want (%q, true)", gotDir, ok, root)
+	}
+
+	lone := t.TempDir()
+	if dir, filePath, ok := WalkUp(lone, "definitely-not-a-real-marker-file"); ok || dir != "" || filePath != "" {
+		t.Fatalf("WalkUp missing = (%q, %q, %v), want (\"\", \"\", false)", dir, filePath, ok)
+	}
+}
+
+func TestProbeHealth(t *testing.T) {
+	t.Run("ok decodes with json.Number", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.WriteString(w, `{"ok":true,"pollers":2,"last_poll_seconds_ago":1.5}`)
+		}))
+		defer srv.Close()
+
+		res := ProbeHealth(context.Background(), nil, srv.URL+"/health")
+		if res.Status != HealthOK || res.Err != nil || res.StatusCode != http.StatusOK {
+			t.Fatalf("got %+v, want HealthOK", res)
+		}
+		n, isNum := res.Data["pollers"].(json.Number)
+		if !isNum || n.String() != "2" {
+			t.Fatalf("pollers = %T(%v), want json.Number(2)", res.Data["pollers"], res.Data["pollers"])
+		}
+	})
+
+	t.Run("non-200 is unreadable", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = io.WriteString(w, `{"ok":true}`)
+		}))
+		defer srv.Close()
+
+		res := ProbeHealth(context.Background(), Client(), srv.URL+"/health")
+		if res.Status != HealthUnreadable || res.StatusCode != http.StatusNotFound || res.Err == nil {
+			t.Fatalf("got %+v, want HealthUnreadable with 404", res)
+		}
+	})
+
+	for name, body := range map[string]string{
+		"empty body":   "",
+		"whitespace":   "   \n\t ",
+		"invalid json": "{nope",
+		"json array":   "[1,2]",
+		"json null":    "null",
+		"json string":  `"ok"`,
+	} {
+		t.Run(name+" is unreadable", func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.WriteString(w, body)
+			}))
+			defer srv.Close()
+
+			res := ProbeHealth(context.Background(), Client(), srv.URL+"/health")
+			if res.Status != HealthUnreadable || res.Err == nil {
+				t.Fatalf("%s: got %+v, want HealthUnreadable", name, res)
+			}
+		})
+	}
+
+	t.Run("transport error is unreachable", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+		url := srv.URL + "/health"
+		srv.Close()
+
+		res := ProbeHealth(context.Background(), ClientWithTimeout(time.Second), url)
+		if res.Status != HealthUnreachable || res.Err == nil {
+			t.Fatalf("got %+v, want HealthUnreachable with err", res)
+		}
+	})
+
+	t.Run("PollDiagnosis works with ProbeHealth json.Number values", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.WriteString(w, `{"refused_polls":3,"last_refused_seconds_ago":5,"refused_since_poll":true,"pollers":0}`)
+		}))
+		defer srv.Close()
+
+		res := ProbeHealth(context.Background(), Client(), srv.URL+"/health")
+		if res.Status != HealthOK {
+			t.Fatalf("got %+v", res)
+		}
+		if said := PollDiagnosis(res.Data); !strings.Contains(said, "token the bridge refuses (3 poll(s), last 5s ago)") {
+			t.Fatalf("PollDiagnosis = %q", said)
+		}
+	})
 }

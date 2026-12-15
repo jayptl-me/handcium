@@ -67,7 +67,7 @@ var Tools = map[string]ToolInfo{
 	"ask_t3":              {"other", "Ask T3: {what}", "Hand a job to the T3 session"},
 	"why_stuck":           {"read", "Why is it stuck", "Read the recovery row for this thread"},
 	"notify_phone":        {"other", "Phone: {text}", "Send one line to Jay's phone"},
-	"add_related_folder":  {"read", "Add a folder to read: {path}", "Read a folder outside the project"},
+	"add_related_folder":  {"other", "Add a folder to read: {path}", "Read a folder outside the project"},
 	"related":             {"read", "List related folders", "See the folders you may read outside the project"},
 	"drop_related_folder": {"read", "Drop a related folder: {path}", "Stop reading a folder"},
 	"step_for_you":        {"other", "Step for you: {command}", "Hand a human-only step to Jay"},
@@ -637,6 +637,43 @@ func errTypeName(err error) string {
 	return t
 }
 
+func preRouteCheck(ctx context.Context, name string, args map[string]any) (refusal map[string]any, routedArgs map[string]any) {
+	switch name {
+	case "read_file":
+		path, _ := args["path"].(string)
+		full, err := hands.ResolveRead(ctx, path)
+		if err != nil {
+			return map[string]any{"ok": false, "error": err.Error()}, nil
+		}
+		cp := make(map[string]any, len(args)+1)
+		for k, v := range args {
+			cp[k] = v
+		}
+		cp["path"] = full
+		return nil, cp
+	case "write_file":
+		path, _ := args["path"].(string)
+		full, err := hands.Resolve(ctx, path)
+		if err != nil {
+			return map[string]any{"ok": false, "error": err.Error()}, nil
+		}
+		cp := make(map[string]any, len(args)+1)
+		for k, v := range args {
+			cp[k] = v
+		}
+		cp["path"] = full
+		return nil, cp
+	case "run_command":
+		command, _ := args["command"].(string)
+		if refused := hands.CheckCommand(ctx, command); refused != nil {
+			return refused, nil
+		}
+		return nil, args
+	default:
+		return nil, args
+	}
+}
+
 func doTool(ctx context.Context, router Router, name string, args map[string]any, extra []ExtraTool, extraCall func(string, map[string]any) (string, error)) (result map[string]any) {
 	defer func() {
 		if r := recover(); r != nil {
@@ -644,7 +681,9 @@ func doTool(ctx context.Context, router Router, name string, args map[string]any
 		}
 	}()
 	if router != nil {
-		if got := router.CallTool(ctx, name, args); got != nil {
+		if refused, routedArgs := preRouteCheck(ctx, name, args); refused != nil {
+			return refused
+		} else if got := router.CallTool(ctx, name, routedArgs); got != nil {
 			return got
 		}
 	}
@@ -778,7 +817,7 @@ func Run(ctx context.Context, conv Conv, task string, opts Options) (Result, err
 			}
 
 			allowed := Permission{Allowed: true}
-			if kind == "edit" || kind == "execute" {
+			if kind == "edit" || kind == "execute" || name == "add_related_folder" {
 				if opts.RequestPermission == nil {
 					allowed = Permission{Allowed: false}
 				} else {
