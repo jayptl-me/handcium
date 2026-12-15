@@ -153,11 +153,14 @@ func (s *Server) ensureBridge() {
 // bridgeToken reads the token per call so a rotation takes effect without a
 // restart; the value is never logged.
 func bridgeToken() string {
-	candidates := []string{}
-	if v := os.Getenv("DIA_BRIDGE_TOKEN"); v != "" {
+	if v := strings.TrimSpace(os.Getenv("DIA_BRIDGE_TOKEN")); v != "" {
 		return v
 	}
-	if v := os.Getenv("DIA_BRIDGE_TOKEN_FILE"); v != "" {
+	candidates := []string{}
+	if v := strings.TrimSpace(os.Getenv("DIA_BRIDGE_TOKEN_PATH")); v != "" {
+		candidates = append(candidates, v)
+	}
+	if v := strings.TrimSpace(os.Getenv("DIA_BRIDGE_TOKEN_FILE")); v != "" {
 		candidates = append(candidates, v)
 	}
 	candidates = append(candidates, ".bridge-token")
@@ -170,12 +173,24 @@ func bridgeToken() string {
 		)
 	}
 	for _, p := range candidates {
-		b, err := os.ReadFile(p)
-		if err == nil {
-			return strings.TrimSpace(string(b))
+		if tok, ok := readTokenFile(p); ok {
+			return tok
 		}
 	}
 	return ""
+}
+
+func readTokenFile(p string) (string, bool) {
+	root, err := os.OpenRoot(filepath.Dir(p))
+	if err != nil {
+		return "", false
+	}
+	defer func() { _ = root.Close() }()
+	b, err := root.ReadFile(filepath.Base(p))
+	if err != nil {
+		return "", false
+	}
+	return strings.TrimSpace(string(b)), true
 }
 
 // closeOnExit is per client, not the process-global lease exit hook. Do
@@ -771,12 +786,24 @@ var keyCodes = map[string]struct {
 var modifiers = map[string]int{"Alt": 1, "Control": 2, "Meta": 4, "Shift": 8}
 
 func (s *Server) pressKey(key string) error {
-	parts := strings.Split(key, "+")
 	mods := 0
-	for _, p := range parts[:len(parts)-1] {
-		mods |= modifiers[p]
+	var base string
+	if key == "+" {
+		base = "+"
+	} else if strings.HasSuffix(key, "++") {
+		base = "+"
+		if prefix := key[:len(key)-2]; prefix != "" {
+			for _, p := range strings.Split(prefix, "+") {
+				mods |= modifiers[p]
+			}
+		}
+	} else {
+		parts := strings.Split(key, "+")
+		for _, p := range parts[:len(parts)-1] {
+			mods |= modifiers[p]
+		}
+		base = parts[len(parts)-1]
 	}
-	base := parts[len(parts)-1]
 	kc, has := keyCodes[base]
 	code, text := 0, ""
 	if has {
@@ -784,13 +811,16 @@ func (s *Server) pressKey(key string) error {
 	} else if len([]rune(base)) == 1 {
 		r := []rune(base)[0]
 		code, text = int(r), base
+		if r >= 'a' && r <= 'z' {
+			code = int(r - 'a' + 'A')
+		}
 	}
 	common := map[string]any{
 		"key": base, "code": base,
 		"windowsVirtualKeyCode": code, "nativeVirtualKeyCode": code,
 		"modifiers": mods,
 	}
-	if text != "" && mods == 0 {
+	if text != "" && mods&^modifiers["Shift"] == 0 {
 		common["text"] = text
 	}
 	down := cloneMap(common)
