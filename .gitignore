@@ -13,9 +13,6 @@ shot*.png
 .bridge-token
 extension/bridge-token.txt
 
-# learned element matches, per site (never commit, never share)
-.plainenglish-cache.json*
-
 # editor
 .idea/
 .vscode/

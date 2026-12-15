@@ -21,6 +21,7 @@ import (
 	"github.com/jayptl-me/handcium/handcium/tabdriver"
 	"github.com/jayptl-me/handcium/handcium/turn"
 	"github.com/jayptl-me/handcium/internal/lease"
+	"github.com/jayptl-me/handcium/internal/sysutil"
 )
 
 type bridgeRequest struct {
@@ -558,10 +559,10 @@ func TestStatePathOfAndDetachProcess(t *testing.T) {
 	}
 
 	cmd := exec.Command("true")
-	detachProcess(cmd)
+	sysutil.DetachProcess(cmd)
 	if runtime.GOOS != "windows" {
 		if cmd.SysProcAttr == nil || !cmd.SysProcAttr.Setsid {
-			t.Fatalf("detachProcess did not set SysProcAttr.Setsid = true")
+			t.Fatalf("sysutil.DetachProcess did not set SysProcAttr.Setsid = true")
 		}
 	}
 }

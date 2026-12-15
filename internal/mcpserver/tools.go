@@ -11,18 +11,23 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jayptl-me/handcium/internal/lease"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 // Run serves the MCP server over stdio until the client disconnects.
 // No banner: anything extra on stdout pollutes JSON-RPC for CLI clients.
 func Run(ctx context.Context) error {
-	s := New()
+	return runWithTransport(ctx, New(), &mcp.StdioTransport{})
+}
+
+func runWithTransport(ctx context.Context, s *Server, transport mcp.Transport) error {
+	defer lease.RunExit()
 	defer s.closeOnExit()
 	srv := mcp.NewServer(&mcp.Implementation{Name: serverName, Version: serverVersion},
 		&mcp.ServerOptions{Instructions: instructions})
 	s.register(srv)
-	return srv.Run(ctx, &mcp.StdioTransport{})
+	return srv.Run(ctx, transport)
 }
 
 func textResult(text string) *mcp.CallToolResult {
@@ -320,10 +325,10 @@ type typeTextIn struct {
 }
 
 type evaluateIn struct {
-	PageID   *int64            `json:"pageId,omitempty" jsonschema:"Page to evaluate in"`
-	Function string            `json:"function,omitempty" jsonschema:"Function to call, for example () => document.title"`
-	Args     []any             `json:"args,omitempty" jsonschema:"Arguments as plain JSON values"`
-	FilePath *string           `json:"filePath,omitempty" jsonschema:"Write the JSON result here instead of returning it"`
+	PageID   *int64  `json:"pageId,omitempty" jsonschema:"Page to evaluate in"`
+	Function string  `json:"function,omitempty" jsonschema:"Function to call, for example () => document.title"`
+	Args     []any   `json:"args,omitempty" jsonschema:"Arguments as plain JSON values"`
+	FilePath *string `json:"filePath,omitempty" jsonschema:"Write the JSON result here instead of returning it"`
 }
 
 type screenshotIn struct {
@@ -383,8 +388,18 @@ func (s *Server) closePage(pageID int64) (string, error) {
 	}
 	if s.attachedTab != nil && *s.attachedTab == tabID {
 		s.attachedTab = nil
+	}
+	if s.current != nil && *s.current == pageID {
 		s.current = nil
 	}
+	prefix := fmt.Sprintf("%d_", pageID)
+	for k := range s.uids {
+		if strings.HasPrefix(k, prefix) {
+			delete(s.uids, k)
+		}
+	}
+	delete(s.netIDs, pageID)
+	delete(s.consoleIDs, pageID)
 	delete(s.tabToPage, tabID)
 	delete(s.pages, pageID)
 	s.forgetSnapshot(pageID)
@@ -547,6 +562,15 @@ func (s *Server) hover(in hoverIn) (string, error) {
 	return "hover dispatched to uid=" + in.UID + nl2(suffix), nil
 }
 
+func unwrapEvalArg(a any) any {
+	if m, ok := a.(map[string]any); ok && len(m) == 1 {
+		if v, has := m["value"]; has {
+			return v
+		}
+	}
+	return a
+}
+
 func (s *Server) evaluate(in evaluateIn) (string, error) {
 	if in.Function == "" {
 		return "", errors.New("function is required")
@@ -567,11 +591,7 @@ func (s *Server) evaluate(in evaluateIn) (string, error) {
 	var value any
 	plain := make([]any, len(args))
 	for i, a := range args {
-		if m, ok := a.(map[string]any); ok {
-			plain[i] = m["value"]
-		} else {
-			plain[i] = a
-		}
+		plain[i] = unwrapEvalArg(a)
 	}
 	plainJSON, _ := json.Marshal(plain)
 	expr := fmt.Sprintf("(%s)(...%s)", in.Function, plainJSON)

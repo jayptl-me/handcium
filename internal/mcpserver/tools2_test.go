@@ -121,9 +121,9 @@ func toolText(t *testing.T, res *mcp.CallToolResult) string {
 	return tc.Text
 }
 
-func int64Ptr(v int64) *int64      { return &v }
+func int64Ptr(v int64) *int64       { return &v }
 func float64Ptr(v float64) *float64 { return &v }
-func strPtrVal(v string) *string   { return &v }
+func strPtrVal(v string) *string    { return &v }
 
 func refusedByScoped(t *testing.T, err error) {
 	t.Helper()
@@ -214,7 +214,6 @@ func TestGetConsoleRefusedByScopedProtocol(t *testing.T) {
 		}
 	}
 }
-
 
 func TestDiaDomRefusedByScopedProtocol(t *testing.T) {
 	s := New()
@@ -350,6 +349,59 @@ func TestClaimReleaseAndDetach(t *testing.T) {
 		}
 		if s.attachedTab == nil || *s.attachedTab != 101 {
 			t.Fatalf("failed detach must retain selection, got %v", s.attachedTab)
+		}
+	})
+
+	t.Run("dia_detach preserves state on bridge error and clears on success", func(t *testing.T) {
+		failDetach := true
+		mb := newHandlerBridge(t, func(cmd map[string]any, _ float64) map[string]any {
+			if cmd["type"] == "detach" && failDetach {
+				return map[string]any{"ok": false, "error": "detach failed"}
+			}
+			return nil
+		})
+		s := newHandlerTestServer(t, mb)
+		cs := newTestClientSession(t, s)
+		s.attachedTab = int64Ptr(101)
+		s.current = int64Ptr(1)
+		s.uids["1_1"] = 42
+
+		res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "dia_detach"})
+		if err == nil && !res.IsError {
+			t.Fatalf("expected dia_detach error")
+		}
+		if s.attachedTab == nil || *s.attachedTab != 101 || s.current == nil || *s.current != 1 || s.uids["1_1"] != 42 {
+			t.Fatalf("expected state preserved on dia_detach error, got attached=%v current=%v uids=%v", s.attachedTab, s.current, s.uids)
+		}
+
+		failDetach = false
+		res, err = cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "dia_detach"})
+		if err != nil || res.IsError {
+			t.Fatalf("dia_detach failed: err=%v res=%+v", err, res)
+		}
+		if s.attachedTab != nil || s.current != nil || len(s.uids) != 0 {
+			t.Fatalf("expected state cleared after dia_detach success, got attached=%v current=%v uids=%v", s.attachedTab, s.current, s.uids)
+		}
+	})
+
+	t.Run("release preserves state on bridge error", func(t *testing.T) {
+		mb := newHandlerBridge(t, func(cmd map[string]any, _ float64) map[string]any {
+			if cmd["type"] == "release" {
+				return map[string]any{"ok": false, "error": "release failed"}
+			}
+			return nil
+		})
+		s := newHandlerTestServer(t, mb)
+		s.attachedTab = int64Ptr(202)
+		s.current = int64Ptr(2)
+		s.window = int64Ptr(55)
+		s.uids["2_1"] = 99
+
+		if _, err := s.release(false); err == nil {
+			t.Fatalf("expected release error")
+		}
+		if s.attachedTab == nil || *s.attachedTab != 202 || s.current == nil || *s.current != 2 || s.window == nil || *s.window != 55 || s.uids["2_1"] != 99 {
+			t.Fatalf("expected state preserved on release error, got attached=%v current=%v window=%v uids=%v", s.attachedTab, s.current, s.window, s.uids)
 		}
 	})
 }

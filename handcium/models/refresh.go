@@ -107,7 +107,7 @@ func SaveCache(c Cache) error {
 func CacheEntries(entries []Entry) []CachedEntry {
 	out := make([]CachedEntry, len(entries))
 	for i, e := range entries {
-		out[i] = CachedEntry{Value: e.Value, Name: e.Name, Description: e.Description}
+		out[i] = CachedEntry(e)
 	}
 	return out
 }
@@ -678,7 +678,7 @@ func mergeCatalog(site string, static []Entry, c SiteCache) []Entry {
 			out = append(out, st)
 			continue
 		}
-		out = append(out, Entry{Value: ce.Value, Name: ce.Name, Description: ce.Description})
+		out = append(out, Entry(ce))
 	}
 	for _, st := range static {
 		if !seen[st.Value] {

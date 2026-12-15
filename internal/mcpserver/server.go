@@ -12,7 +12,6 @@ package mcpserver
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -154,11 +153,14 @@ func (s *Server) ensureBridge() {
 // bridgeToken reads the token per call so a rotation takes effect without a
 // restart; the value is never logged.
 func bridgeToken() string {
-	candidates := []string{}
-	if v := os.Getenv("DIA_BRIDGE_TOKEN"); v != "" {
+	if v := strings.TrimSpace(os.Getenv("DIA_BRIDGE_TOKEN")); v != "" {
 		return v
 	}
-	if v := os.Getenv("DIA_BRIDGE_TOKEN_FILE"); v != "" {
+	candidates := []string{}
+	if v := strings.TrimSpace(os.Getenv("DIA_BRIDGE_TOKEN_PATH")); v != "" {
+		candidates = append(candidates, v)
+	}
+	if v := strings.TrimSpace(os.Getenv("DIA_BRIDGE_TOKEN_FILE")); v != "" {
 		candidates = append(candidates, v)
 	}
 	candidates = append(candidates, ".bridge-token")
@@ -171,12 +173,24 @@ func bridgeToken() string {
 		)
 	}
 	for _, p := range candidates {
-		b, err := os.ReadFile(p)
-		if err == nil {
-			return strings.TrimSpace(string(b))
+		if tok, ok := readTokenFile(p); ok {
+			return tok
 		}
 	}
 	return ""
+}
+
+func readTokenFile(p string) (string, bool) {
+	root, err := os.OpenRoot(filepath.Dir(p))
+	if err != nil {
+		return "", false
+	}
+	defer func() { _ = root.Close() }()
+	b, err := root.ReadFile(filepath.Base(p))
+	if err != nil {
+		return "", false
+	}
+	return strings.TrimSpace(string(b)), true
 }
 
 // closeOnExit is per client, not the process-global lease exit hook. Do
@@ -428,6 +442,9 @@ func (s *Server) call(cmd map[string]any, timeout float64) (any, error) {
 }
 
 func (s *Server) cdp(method string, params map[string]any, timeout float64) (map[string]any, error) {
+	if err := cdpMethodRefusal(method); err != nil {
+		return nil, err
+	}
 	if params == nil {
 		params = map[string]any{}
 	}
@@ -521,7 +538,7 @@ func (s *Server) usePage(pageID *int64) (int64, error) {
 	if pageID != nil {
 		if _, has := pages[*pageID]; !has {
 			return 0, fmt.Errorf("unknown pageId %d: that page is closed or was never opened. "+
-				"Call list_pages for the current ids.", *pageID)
+				"Call list_pages for the current ids", *pageID)
 		}
 	}
 	var pid int64
@@ -644,7 +661,7 @@ func (s *Server) useUIDPage(requested *int64, uid string) (int64, int64, error) 
 func (s *Server) uidNode(uid string) (int64, error) {
 	backend, has := s.uids[uid]
 	if !has {
-		return 0, fmt.Errorf("unknown uid %q. Call take_snapshot first and use a uid from it.", uid)
+		return 0, fmt.Errorf("unknown uid %q. Call take_snapshot first and use a uid from it", uid)
 	}
 	return backend, nil
 }
@@ -769,12 +786,24 @@ var keyCodes = map[string]struct {
 var modifiers = map[string]int{"Alt": 1, "Control": 2, "Meta": 4, "Shift": 8}
 
 func (s *Server) pressKey(key string) error {
-	parts := strings.Split(key, "+")
 	mods := 0
-	for _, p := range parts[:len(parts)-1] {
-		mods |= modifiers[p]
+	var base string
+	if key == "+" {
+		base = "+"
+	} else if strings.HasSuffix(key, "++") {
+		base = "+"
+		if prefix := key[:len(key)-2]; prefix != "" {
+			for _, p := range strings.Split(prefix, "+") {
+				mods |= modifiers[p]
+			}
+		}
+	} else {
+		parts := strings.Split(key, "+")
+		for _, p := range parts[:len(parts)-1] {
+			mods |= modifiers[p]
+		}
+		base = parts[len(parts)-1]
 	}
-	base := parts[len(parts)-1]
 	kc, has := keyCodes[base]
 	code, text := 0, ""
 	if has {
@@ -782,13 +811,16 @@ func (s *Server) pressKey(key string) error {
 	} else if len([]rune(base)) == 1 {
 		r := []rune(base)[0]
 		code, text = int(r), base
+		if r >= 'a' && r <= 'z' {
+			code = int(r - 'a' + 'A')
+		}
 	}
 	common := map[string]any{
 		"key": base, "code": base,
 		"windowsVirtualKeyCode": code, "nativeVirtualKeyCode": code,
 		"modifiers": mods,
 	}
-	if text != "" && mods == 0 {
+	if text != "" && mods&^modifiers["Shift"] == 0 {
 		common["text"] = text
 	}
 	down := cloneMap(common)
@@ -852,7 +884,7 @@ func (s *Server) snapshotText(pageID int64) (string, error) {
 }
 
 func unsupported(what, why, alternative string) error {
-	return fmt.Errorf("%s is not available when driving Dia. %s Use %s instead.", what, why, alternative)
+	return fmt.Errorf("%s is not available when driving Dia. %s Use %s instead", what, why, alternative)
 }
 
 // num clamps a caller number like run-limits.js; non-numbers take the default.
@@ -953,6 +985,3 @@ func maxF(xs []float64) float64 {
 	}
 	return m
 }
-
-var _ = base64.StdEncoding
-var _ = context.Background

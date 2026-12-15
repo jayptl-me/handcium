@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/jayptl-me/handcium/internal/lease"
@@ -176,6 +177,89 @@ func TestToolsListAndListPages(t *testing.T) {
 	}
 	if s.uids["1_1"] != 22 || s.uids["1_2"] != 5 {
 		t.Fatalf("uid registry = %v, want ref backend ids 22 and 5", s.uids)
+	}
+}
+
+func TestDiaCDPAllowlist(t *testing.T) {
+	var mu sync.Mutex
+	var cmds []map[string]any
+	s := newScopedFixture(t, func(w http.ResponseWriter, op map[string]any) {
+		mu.Lock()
+		cmds = append(cmds, op)
+		mu.Unlock()
+		switch op["type"] {
+		case "list_tabs":
+			scopedSuccess(w, []any{
+				map[string]any{"tabId": 101, "title": "Example", "url": "https://example.com", "ours": true, "ownerVerified": true},
+			})
+		case "attach", "activate_tab":
+			scopedSuccess(w, map[string]any{"tabId": 101, "ownerVerified": true})
+		case "cdp":
+			scopedSuccess(w, map[string]any{"result": map[string]any{"reloaded": true}})
+		default:
+			scopedSuccess(w, map[string]any{})
+		}
+	})
+	cs := connectTestClient(t, s)
+	ctx := context.Background()
+
+	blocked := []string{
+		"Storage.getCookies",
+		"Network.clearBrowserCookies",
+		"Network.getAllCookies",
+		"DOM.setFileInputFiles",
+		"Browser.getVersion",
+		"Target.createTarget",
+		"Fetch.enable",
+		"",
+	}
+	for _, method := range blocked {
+		res, err := cs.CallTool(ctx, &mcp.CallToolParams{
+			Name:      "dia_cdp",
+			Arguments: map[string]any{"method": method},
+		})
+		if err != nil {
+			t.Fatalf("dia_cdp(%q) transport error: %v", method, err)
+		}
+		if !res.IsError {
+			t.Fatalf("dia_cdp(%q) succeeded, want refusal error", method)
+		}
+		tc, ok := res.Content[0].(*mcp.TextContent)
+		if !ok {
+			t.Fatalf("dia_cdp(%q) content = %T, want TextContent", method, res.Content[0])
+		}
+		if !strings.Contains(tc.Text, "not allowed") || !strings.Contains(tc.Text, method) {
+			t.Fatalf("dia_cdp(%q) error = %q, want refusal naming method", method, tc.Text)
+		}
+	}
+	mu.Lock()
+	gotBlocked := len(cmds)
+	mu.Unlock()
+	if gotBlocked != 0 {
+		t.Fatalf("blocked dia_cdp calls reached bridge: %+v", cmds)
+	}
+
+	// Allowlisted method succeeds and forwards to the bridge.
+	res, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "dia_cdp",
+		Arguments: map[string]any{"method": "Page.reload", "params": map[string]any{"ignoreCache": true}},
+	})
+	if err != nil {
+		t.Fatalf("dia_cdp(Page.reload) transport error: %v", err)
+	}
+	if res.IsError {
+		t.Fatalf("dia_cdp(Page.reload) returned error: %+v", res.Content)
+	}
+	var sawReload bool
+	mu.Lock()
+	for _, cmd := range cmds {
+		if cmd["type"] == "cdp" && cmd["method"] == "Page.reload" {
+			sawReload = true
+		}
+	}
+	mu.Unlock()
+	if !sawReload {
+		t.Fatalf("expected bridge to receive cdp Page.reload, got %+v", cmds)
 	}
 }
 

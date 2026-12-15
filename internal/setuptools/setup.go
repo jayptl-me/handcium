@@ -41,7 +41,7 @@ func TokenState(c Config) string {
 }
 
 func binaryStep(c Config, dry bool) bool {
-	if fileExists(c.Binary) {
+	if regularFileExists(c.Binary) {
 		say(c, 1, fmt.Sprintf("binary          already there: %s", c.Binary))
 		return true
 	}
@@ -131,9 +131,23 @@ func unmergeableWhy(path, format string, parent []string) string {
 	if !isMap {
 		return fmt.Sprintf("its top level is a %s, not an object", pythonTypeName(obj))
 	}
-	for _, key := range parent {
+	for i, key := range parent {
 		next, present := node[key]
 		if !present {
+			return ""
+		}
+		if format == "toml-array" && i == len(parent)-1 {
+			arr, isArr := next.([]any)
+			if !isArr || len(arr) == 0 {
+				return fmt.Sprintf("%q holds a %s, not an array of tables, so there is nothing "+
+					"safe to merge into", key, pythonTypeName(next))
+			}
+			for _, elem := range arr {
+				if _, ok := elem.(map[string]any); !ok {
+					return fmt.Sprintf("%q holds a %s element, not a table, so there is nothing "+
+						"safe to merge into", key, pythonTypeName(elem))
+				}
+			}
 			return ""
 		}
 		nextMap, isMap := next.(map[string]any)
@@ -210,6 +224,25 @@ func entryAt(path, format string, parent []string) map[string]any {
 			return nil
 		}
 		node = m[key]
+	}
+	if format == "toml-array" {
+		arr, ok := node.([]any)
+		if !ok {
+			return nil
+		}
+		for _, elem := range arr {
+			m, ok := elem.(map[string]any)
+			if !ok || m["name"] != "dia" {
+				continue
+			}
+			if _, has := m["command"]; has {
+				return m
+			}
+			if _, has := m["type"]; has {
+				return m
+			}
+		}
+		return nil
 	}
 	m, ok := node.(map[string]any)
 	if !ok {
@@ -316,7 +349,7 @@ func spliceSetupJSON(text string, parent []string, key string, block map[string]
 	body := marshalNoEscape(block)
 	firstBrace := strings.Index(text, "{")
 	if firstBrace < 0 {
-		return "", errors.New("refusing: the config has no object to insert into; nothing was written.")
+		return "", errors.New("refusing: the config has no object to insert into; nothing was written")
 	}
 	if len(parent) == 0 {
 		return insertAfterBrace(text, firstBrace+1, fmt.Sprintf("%q: %s", key, body), "  "), nil
@@ -664,7 +697,7 @@ func repointInSpan(c Config, span string, entry map[string]any) (string, bool) {
 	for _, old := range pathsIn(entry) {
 		var repl string
 		switch baseName(old) {
-		case "python", "python.exe", "python3":
+		case "python", "python.exe", "python3", "handcium", "handcium.exe":
 			repl = c.Binary
 		case "mcp_server.py":
 			repl = "serve"
@@ -679,6 +712,17 @@ func repointInSpan(c Config, span string, entry map[string]any) (string, bool) {
 			span = strings.ReplaceAll(span, quotedOld, marshalNoEscape(repl))
 			changed = true
 		}
+		if !strings.ContainsAny(old, "'\r\n") {
+			litOld := "'" + old + "'"
+			if strings.Contains(span, litOld) {
+				litRepl := "'" + repl + "'"
+				if strings.ContainsAny(repl, "'\r\n") {
+					litRepl = marshalNoEscape(repl)
+				}
+				span = strings.ReplaceAll(span, litOld, litRepl)
+				changed = true
+			}
+		}
 	}
 	return span, changed
 }
@@ -687,10 +731,10 @@ func setupPlan(c Config, h Harness) (string, string, string, error) {
 	path, ok := Find(c, h)
 	if !ok {
 		return "", "", "", fmt.Errorf("no config file for %s. Run %s once so it writes its own config, "+
-			"then retry this command.", h.Key, h.Key)
+			"then retry this command", h.Key, h.Key)
 	}
 	if why := unmergeableWhy(path, h.Format, h.Parent); why != "" {
-		return path, "", "", fmt.Errorf("refusing: %s; nothing was written.", why)
+		return path, "", "", fmt.Errorf("refusing: %s; nothing was written", why)
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -722,7 +766,7 @@ func setupReplace(c Config, h Harness) (string, string, string, error) {
 	path, ok := Find(c, h)
 	if !ok {
 		return "", "", "", fmt.Errorf("no config file for %s. Run %s once so it writes its own config, "+
-			"then retry this command.", h.Key, h.Key)
+			"then retry this command", h.Key, h.Key)
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -738,7 +782,7 @@ func setupReplace(c Config, h Harness) (string, string, string, error) {
 	}
 	if !found {
 		return path, old, "", errors.New("refusing: its dia entry is not in a shape this reader can place, so " +
-			"nothing was written; edit that entry by hand.")
+			"nothing was written; edit that entry by hand")
 	}
 	entry := diaEntryAnywhere(path, h.Format)
 	if entry == nil {
@@ -747,7 +791,7 @@ func setupReplace(c Config, h Harness) (string, string, string, error) {
 	body, changed := repointInSpan(c, old[start:end], entry)
 	if !changed {
 		return path, old, "", errors.New("refusing: no interpreter or mcp_server.py path inside the dia entry could " +
-			"be identified, so nothing was written; edit that entry by hand.")
+			"be identified, so nothing was written; edit that entry by hand")
 	}
 	newText := old[:start] + body + old[end:]
 	if err := Validate(h.Format, newText); err != nil {
