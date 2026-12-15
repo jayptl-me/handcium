@@ -79,7 +79,7 @@ func withSend(t *testing.T, answers []map[string]any) *int {
 	t.Helper()
 	calls := new(int)
 	old := sendFunc
-	sendFunc = func(body []byte, timeout time.Duration) (map[string]any, error) {
+	sendFunc = func(path string, body []byte, timeout time.Duration) (map[string]any, error) {
 		i := *calls
 		*calls += 1
 		if i >= len(answers) {
@@ -93,12 +93,12 @@ func withSend(t *testing.T, answers []map[string]any) *int {
 	return calls
 }
 
-func TestNeverStartedIsResentOnce(t *testing.T) {
+func TestDiagnosticNeverStartedIsResentOnce(t *testing.T) {
 	calls := withSend(t, []map[string]any{
 		notStarted(),
 		{"ok": true, "result": map[string]any{"value": 7}},
 	})
-	result, err := Call("eval", map[string]any{"expression": "1"})
+	result, err := Call("status", nil)
 	if err != nil {
 		t.Fatalf("call: %v", err)
 	}
@@ -112,9 +112,9 @@ func TestNeverStartedIsResentOnce(t *testing.T) {
 
 func TestMayHaveRunIsNeverResent(t *testing.T) {
 	calls := withSend(t, []map[string]any{mayHaveRun()})
-	_, err := Call("click", nil)
+	_, err := Call("status", nil)
 	if *calls != 1 {
-		t.Fatalf("send calls = %d want exactly 1 (a second click is a second click)", *calls)
+		t.Fatalf("send calls = %d want exactly 1", *calls)
 	}
 	bu, isBU := err.(*BridgeUnavailable)
 	if !isBU {
@@ -130,9 +130,89 @@ func TestPlainFailureIsNotRetried(t *testing.T) {
 		{"ok": false, "error": "boom"},
 		{"ok": true, "result": map[string]any{}},
 	})
-	_, err := Call("eval", nil)
+	_, err := Call("status", nil)
 	if err == nil || *calls != 1 {
 		t.Fatalf("err=%v calls=%d want 1 call and an error", err, *calls)
+	}
+}
+
+func TestScopedClaimRequiresExactProofAndNeverReplays(t *testing.T) {
+	const owner = "fixture-owner"
+	for name, reply := range map[string]map[string]any{
+		"no worker": {"ok": false, "scopedProtocol": lease.ScopedProtocol, "code": "ERR_SCOPED_CAPABILITY",
+			"error": timeoutText, "started": false, "withdrawn": true},
+		"lost result": {"ok": false, "scopedProtocol": lease.ScopedProtocol, "code": "ERR_SCOPED_UNCONFIRMED", "error": "unknown"},
+		"unmarked":    {"ok": true, "result": map[string]any{"windowId": 9, "tabId": 7, "ours": true, "ownerVerified": true}},
+		"wrong window": {"ok": true, "scopedProtocol": lease.ScopedProtocol,
+			"result": map[string]any{"windowId": 8, "tabId": 7, "ours": true, "ownerVerified": true}},
+		"missing window": {"ok": true, "scopedProtocol": lease.ScopedProtocol,
+			"result": map[string]any{"tabId": 7, "ours": true, "ownerVerified": true}},
+		"missing proof": {"ok": true, "scopedProtocol": lease.ScopedProtocol,
+			"result": map[string]any{"windowId": 9, "tabId": 7, "ours": true}},
+		"invalid tab": {"ok": true, "scopedProtocol": lease.ScopedProtocol,
+			"result": map[string]any{"windowId": 9, "tabId": 7.5, "ours": true, "ownerVerified": true}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			calls := withSend(t, []map[string]any{reply})
+			if tab, err := ClaimFor(owner, "about:blank", false, 9); tab != nil || err == nil || *calls != 1 {
+				t.Fatalf("tab=%v err=%v sends=%d", tab, err, *calls)
+			}
+		})
+	}
+}
+
+func TestScopedInvalidTargetsNeverReachBridge(t *testing.T) {
+	calls := withSend(t, []map[string]any{{"ok": true}})
+	for _, cmd := range []map[string]any{
+		{"type": "claim", "agent": "owner"},
+		{"type": "claim", "agent": "owner", "windowId": 0},
+		{"type": "claim", "agent": "owner", "windowId": 9, "requireOwner": false},
+		{"type": "claim", "agent": "owner", "windowId": 9, "lease": "client"},
+		{"type": "ensure_window", "agent": "owner", "tabId": 7},
+		{"type": "release", "agent": "recovered"},
+		{"type": "detach", "agent": " a "},
+		{"type": "status", "tabId": 7},
+		{"type": "eval", "tabId": 7, "requireOwner": true},
+		{"type": "eval", "agent": "owner", "tabId": 7},
+		{"type": "attach", "agent": "owner", "tabId": 0, "requireOwner": true},
+		{"type": "cdp", "agent": "owner", "tabId": 7, "requireOwner": true, "method": "Page.navigate"},
+		{"type": "network", "agent": "owner", "tabId": 7, "requireOwner": true},
+	} {
+		if _, err := Post(cmd, TabWait); err == nil {
+			t.Errorf("accepted command %v", cmd)
+		}
+	}
+	if _, err := (&Tab{ID: 7}).JS("1"); err == nil {
+		t.Error("ownerless tab permitted evaluation")
+	}
+	if *calls != 0 {
+		t.Fatalf("sent %d invalid commands", *calls)
+	}
+}
+
+func TestNoRedirectOrDowngrade(t *testing.T) {
+	old := TokenPath
+	t.Cleanup(func() { TokenPath = old })
+	TokenPath = filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(TokenPath, []byte("fixture"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, code := range []int{http.StatusTemporaryRedirect, http.StatusNotFound} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != lease.ScopedPath {
+				t.Error("replayed request on an unscoped path")
+				return
+			}
+			w.Header().Set("Location", "/request")
+			w.WriteHeader(code)
+			fmt.Fprint(w, `{"ok":true,"scopedProtocol":"handcium.scoped.v1","result":{"windowId":9}}`)
+		}))
+		t.Setenv("DIA_BRIDGE", server.URL)
+		_, err := EnsureWindow("fixture-owner")
+		server.Close()
+		if err == nil {
+			t.Fatalf("accepted HTTP %d", code)
+		}
 	}
 }
 
@@ -206,6 +286,12 @@ func TestHealthStateRows(t *testing.T) {
 }
 
 func TestBridgeURLLoopbackOnly(t *testing.T) {
+	for _, suffix := range []string{"/request", "/?x=", "/#x", "/%2frequest"} {
+		t.Setenv("DIA_BRIDGE", "http://localhost:9777"+suffix)
+		if _, err := BridgeURL(); err == nil {
+			t.Errorf("accepted route override %q", suffix)
+		}
+	}
 	t.Setenv("DIA_BRIDGE", "https://example.com")
 	if _, err := BridgeURL(); err == nil || !strings.Contains(err.Error(), "loopback") {
 		t.Fatalf("https bridge err = %v", err)
@@ -290,17 +376,23 @@ func TestCountShapes(t *testing.T) {
 	}
 }
 
-func captureSend(t *testing.T, fn func(env map[string]any, timeout time.Duration) (map[string]any, error)) *[]map[string]any {
+type capturedCall struct {
+	Path    string
+	Env     map[string]any
+	Timeout time.Duration
+}
+
+func captureSend(t *testing.T, fn func(path string, env map[string]any, timeout time.Duration) (map[string]any, error)) *[]capturedCall {
 	t.Helper()
-	var sent []map[string]any
+	var sent []capturedCall
 	old := sendFunc
-	sendFunc = func(body []byte, timeout time.Duration) (map[string]any, error) {
+	sendFunc = func(path string, body []byte, timeout time.Duration) (map[string]any, error) {
 		var env map[string]any
 		if err := json.Unmarshal(body, &env); err != nil {
 			t.Fatalf("unmarshal sent body: %v", err)
 		}
-		sent = append(sent, env)
-		return fn(env, timeout)
+		sent = append(sent, capturedCall{Path: path, Env: env, Timeout: timeout})
+		return fn(path, env, timeout)
 	}
 	oldHealth := healthFunc
 	healthFunc = func() any { return map[string]any{"pollers": 1} }
@@ -308,40 +400,79 @@ func captureSend(t *testing.T, fn func(env map[string]any, timeout time.Duration
 	return &sent
 }
 
-func TestPostStampsAgentWithoutMutatingCallerMap(t *testing.T) {
-	sent := captureSend(t, func(env map[string]any, timeout time.Duration) (map[string]any, error) {
-		return map[string]any{"ok": true}, nil
+func scopedOK(result map[string]any) map[string]any {
+	return map[string]any{
+		"ok":             true,
+		"scopedProtocol": lease.ScopedProtocol,
+		"result":         result,
+	}
+}
+
+func scopedErr(msg string) map[string]any {
+	return map[string]any{
+		"ok":             false,
+		"scopedProtocol": lease.ScopedProtocol,
+		"error":          msg,
+	}
+}
+
+func wireScopedCommand(t *testing.T, call capturedCall) map[string]any {
+	t.Helper()
+	if call.Path != lease.ScopedPath {
+		t.Fatalf("path = %q want %q", call.Path, lease.ScopedPath)
+	}
+	outer, ok := call.Env["cmd"].(map[string]any)
+	if !ok {
+		t.Fatalf("wire cmd = %T", call.Env["cmd"])
+	}
+	if outer["type"] != lease.ScopedProtocol {
+		t.Fatalf("wire envelope type = %v want %q", outer["type"], lease.ScopedProtocol)
+	}
+	inner, ok := outer["command"].(map[string]any)
+	if !ok {
+		t.Fatalf("wire inner command = %T", outer["command"])
+	}
+	return inner
+}
+
+func TestPostWrapsScopedCommandWithoutMutatingCallerMap(t *testing.T) {
+	sent := captureSend(t, func(path string, env map[string]any, timeout time.Duration) (map[string]any, error) {
+		return scopedOK(map[string]any{"value": 2}), nil
 	})
 
-	callerCmd := map[string]any{"type": "eval", "expression": "1+1"}
+	callerCmd := map[string]any{
+		"type":         "eval",
+		"tabId":        7,
+		"agent":        "owner-1",
+		"requireOwner": true,
+		"expression":   "1+1",
+	}
 	if _, err := Post(callerCmd, 5*time.Second); err != nil {
 		t.Fatalf("Post: %v", err)
 	}
-	if _, mutated := callerCmd["agent"]; mutated {
+	if callerCmd["type"] != "eval" || callerCmd["agent"] != "owner-1" {
 		t.Fatalf("Post mutated caller map: %v", callerCmd)
+	}
+	if _, hasCommand := callerCmd["command"]; hasCommand {
+		t.Fatalf("Post mutated caller map with envelope key: %v", callerCmd)
 	}
 	if len(*sent) != 1 {
 		t.Fatalf("sent count = %d want 1", len(*sent))
 	}
-	cmd, ok := (*sent)[0]["cmd"].(map[string]any)
-	if !ok {
-		t.Fatalf("wire cmd = %T", (*sent)[0]["cmd"])
-	}
-	if got, _ := cmd["agent"].(string); got != lease.AgentID || got == "" {
-		t.Fatalf("wire cmd.agent = %q want %q", got, lease.AgentID)
+	inner := wireScopedCommand(t, (*sent)[0])
+	if inner["type"] != "eval" || inner["agent"] != "owner-1" || inner["expression"] != "1+1" {
+		t.Fatalf("wire inner cmd = %v", inner)
 	}
 
-	// Pre-set agent in caller map must be overwritten on the wire without mutating caller map.
-	spoofCmd := map[string]any{"type": "release", "agent": "other-agent"}
-	if _, err := Post(spoofCmd, 5*time.Second); err != nil {
-		t.Fatalf("Post spoof: %v", err)
-	}
-	if spoofCmd["agent"] != "other-agent" {
-		t.Fatalf("Post mutated caller spoofCmd: %v", spoofCmd)
-	}
-	wireSpoof := (*sent)[1]["cmd"].(map[string]any)
-	if got, _ := wireSpoof["agent"].(string); got != lease.AgentID {
-		t.Fatalf("wire spoof cmd.agent = %q want %q", got, lease.AgentID)
+	// Bare status remains on legacy /request.
+	captureSend(t, func(path string, env map[string]any, timeout time.Duration) (map[string]any, error) {
+		if path != "/request" {
+			t.Fatalf("status path = %q want /request", path)
+		}
+		return map[string]any{"ok": true, "result": map[string]any{}}, nil
+	})
+	if _, err := Post(map[string]any{"type": "status"}, 5*time.Second); err != nil {
+		t.Fatalf("Post status: %v", err)
 	}
 }
 
@@ -407,7 +538,7 @@ func TestSendFuncHTTPStatusHandling(t *testing.T) {
 		defer srv.Close()
 		setupSendEnv(t, srv.URL, "tok-abc")
 
-		out, err := sendFunc([]byte(`{"cmd":{"type":"ping"}}`), 2*time.Second)
+		out, err := sendFunc("/request", []byte(`{"cmd":{"type":"ping"}}`), 2*time.Second)
 		if err != nil {
 			t.Fatalf("sendFunc 200: %v", err)
 		}
@@ -433,7 +564,7 @@ func TestSendFuncHTTPStatusHandling(t *testing.T) {
 		defer srv.Close()
 		setupSendEnv(t, srv.URL, "bad-tok")
 
-		out, err := sendFunc([]byte(`{}`), 2*time.Second)
+		out, err := sendFunc("/request", []byte(`{}`), 2*time.Second)
 		if err != nil {
 			t.Fatalf("sendFunc 403 JSON: unexpected err %v", err)
 		}
@@ -453,7 +584,7 @@ func TestSendFuncHTTPStatusHandling(t *testing.T) {
 		defer srv.Close()
 		setupSendEnv(t, srv.URL, "tok")
 
-		out, err := sendFunc([]byte(`{}`), 2*time.Second)
+		out, err := sendFunc("/request", []byte(`{}`), 2*time.Second)
 		if err != nil {
 			t.Fatalf("sendFunc 409 JSON: unexpected err %v", err)
 		}
@@ -472,7 +603,7 @@ func TestSendFuncHTTPStatusHandling(t *testing.T) {
 		defer srv.Close()
 		setupSendEnv(t, srv.URL, "tok")
 
-		_, err := sendFunc([]byte(`{}`), 2*time.Second)
+		_, err := sendFunc("/request", []byte(`{}`), 2*time.Second)
 		var bu *BridgeUnavailable
 		if !errors.As(err, &bu) || !strings.Contains(bu.Msg, "401") {
 			t.Fatalf("401 empty err = %T (%v) want *BridgeUnavailable mentioning 401", err, err)
@@ -486,7 +617,7 @@ func TestSendFuncHTTPStatusHandling(t *testing.T) {
 		defer srv.Close()
 		setupSendEnv(t, srv.URL, "tok")
 
-		_, err := sendFunc([]byte(`{}`), 2*time.Second)
+		_, err := sendFunc("/request", []byte(`{}`), 2*time.Second)
 		var bu *BridgeUnavailable
 		if !errors.As(err, &bu) || !strings.Contains(bu.Msg, "500") {
 			t.Fatalf("500 empty err = %T (%v) want *BridgeUnavailable mentioning 500", err, err)
@@ -501,7 +632,7 @@ func TestSendFuncHTTPStatusHandling(t *testing.T) {
 		defer srv.Close()
 		setupSendEnv(t, srv.URL, "tok")
 
-		_, err := sendFunc([]byte(`{}`), 2*time.Second)
+		_, err := sendFunc("/request", []byte(`{}`), 2*time.Second)
 		var bu *BridgeUnavailable
 		if !errors.As(err, &bu) || !strings.Contains(bu.Msg, "500") {
 			t.Fatalf("500 HTML err = %T (%v) want *BridgeUnavailable mentioning 500", err, err)
@@ -516,7 +647,7 @@ func TestSendFuncHTTPStatusHandling(t *testing.T) {
 		defer srv.Close()
 		setupSendEnv(t, srv.URL, "tok")
 
-		_, err := sendFunc([]byte(`{}`), 2*time.Second)
+		_, err := sendFunc("/request", []byte(`{}`), 2*time.Second)
 		var bu *BridgeUnavailable
 		if !errors.As(err, &bu) || !strings.Contains(bu.Msg, "502") {
 			t.Fatalf("502 JSON without error err = %T (%v) want *BridgeUnavailable mentioning 502", err, err)
@@ -529,7 +660,7 @@ func TestSendFuncHTTPStatusHandling(t *testing.T) {
 		srv.Close()
 		setupSendEnv(t, url, "tok")
 
-		_, err := sendFunc([]byte(`{}`), 2*time.Second)
+		_, err := sendFunc("/request", []byte(`{}`), 2*time.Second)
 		var bu *BridgeUnavailable
 		if !errors.As(err, &bu) {
 			t.Fatalf("connection failure err = %T (%v) want *BridgeUnavailable", err, err)
@@ -538,24 +669,39 @@ func TestSendFuncHTTPStatusHandling(t *testing.T) {
 }
 
 func TestTabClosePropagatesBridgeErrors(t *testing.T) {
-	tab := &Tab{ID: 42}
+	tab := &Tab{ID: 42, Owner: "test-owner"}
 
-	t.Run("ok response returns nil and stamps agent", func(t *testing.T) {
-		sent := captureSend(t, func(env map[string]any, timeout time.Duration) (map[string]any, error) {
-			return map[string]any{"ok": true}, nil
+	t.Run("ok response returns nil and sends owner-scoped close_tab", func(t *testing.T) {
+		sent := captureSend(t, func(path string, env map[string]any, timeout time.Duration) (map[string]any, error) {
+			return scopedOK(map[string]any{"closed": 42}), nil
 		})
 		if err := tab.Close(); err != nil {
 			t.Fatalf("Close ok: %v", err)
 		}
-		cmd := (*sent)[0]["cmd"].(map[string]any)
-		if cmd["type"] != "close_tab" || cmd["tabId"] != float64(42) || cmd["agent"] != lease.AgentID {
+		cmd := wireScopedCommand(t, (*sent)[0])
+		if cmd["type"] != "close_tab" || cmd["tabId"] != float64(42) || cmd["agent"] != "test-owner" || cmd["requireOwner"] != true {
 			t.Fatalf("close_tab cmd = %v", cmd)
 		}
 	})
 
+	t.Run("unconfirmed close returns error", func(t *testing.T) {
+		captureSend(t, func(path string, env map[string]any, timeout time.Duration) (map[string]any, error) {
+			return scopedOK(map[string]any{"closed": 99}), nil
+		})
+		if err := tab.Close(); err == nil {
+			t.Fatal("Close with wrong closed tabId: want error")
+		}
+	})
+
+	t.Run("ownerless tab is refused", func(t *testing.T) {
+		if err := (&Tab{ID: 42}).Close(); err == nil {
+			t.Fatal("ownerless tab Close: want error")
+		}
+	})
+
 	t.Run("bridge error payload is returned", func(t *testing.T) {
-		captureSend(t, func(env map[string]any, timeout time.Duration) (map[string]any, error) {
-			return map[string]any{"ok": false, "error": "tab not owned"}, nil
+		captureSend(t, func(path string, env map[string]any, timeout time.Duration) (map[string]any, error) {
+			return scopedErr("tab not owned"), nil
 		})
 		err := tab.Close()
 		if err == nil || !strings.Contains(err.Error(), "tab not owned") {
@@ -564,8 +710,8 @@ func TestTabClosePropagatesBridgeErrors(t *testing.T) {
 	})
 
 	t.Run("no such tab maps to TabClosed", func(t *testing.T) {
-		captureSend(t, func(env map[string]any, timeout time.Duration) (map[string]any, error) {
-			return map[string]any{"ok": false, "error": "no such tab: 42"}, nil
+		captureSend(t, func(path string, env map[string]any, timeout time.Duration) (map[string]any, error) {
+			return scopedErr("no such tab: 42"), nil
 		})
 		err := tab.Close()
 		var tc *TabClosed
@@ -575,8 +721,8 @@ func TestTabClosePropagatesBridgeErrors(t *testing.T) {
 	})
 
 	t.Run("timeout maps to BridgeUnavailable", func(t *testing.T) {
-		captureSend(t, func(env map[string]any, timeout time.Duration) (map[string]any, error) {
-			return map[string]any{"ok": false, "error": timeoutText}, nil
+		captureSend(t, func(path string, env map[string]any, timeout time.Duration) (map[string]any, error) {
+			return scopedErr(timeoutText), nil
 		})
 		err := tab.Close()
 		var bu *BridgeUnavailable
@@ -588,21 +734,31 @@ func TestTabClosePropagatesBridgeErrors(t *testing.T) {
 
 func TestClaimValidationAndAgentStamp(t *testing.T) {
 	t.Run("valid integral float64 tabId and windowId", func(t *testing.T) {
-		sent := captureSend(t, func(env map[string]any, timeout time.Duration) (map[string]any, error) {
-			return map[string]any{
-				"ok":     true,
-				"result": map[string]any{"tabId": float64(77), "windowId": float64(5)},
-			}, nil
+		sent := captureSend(t, func(path string, env map[string]any, timeout time.Duration) (map[string]any, error) {
+			outer := env["cmd"].(map[string]any)
+			inner := outer["command"].(map[string]any)
+			if inner["type"] == "ensure_window" {
+				return scopedOK(map[string]any{"windowId": float64(5)}), nil
+			}
+			return scopedOK(map[string]any{
+				"tabId":         float64(77),
+				"windowId":      float64(5),
+				"ours":          true,
+				"ownerVerified": true,
+			}), nil
 		})
 		tab, err := Claim("https://example.com", true)
 		if err != nil {
 			t.Fatalf("Claim: %v", err)
 		}
-		if tab.ID != 77 || tab.WindowID == nil || *tab.WindowID != 5 {
+		if tab.ID != 77 || tab.WindowID == nil || *tab.WindowID != 5 || !lease.ValidOwner(tab.Owner) {
 			t.Fatalf("Claim tab = %+v", tab)
 		}
-		cmd := (*sent)[0]["cmd"].(map[string]any)
-		if cmd["type"] != "claim" || cmd["url"] != "https://example.com" || cmd["active"] != true || cmd["agent"] != lease.AgentID {
+		if len(*sent) != 2 {
+			t.Fatalf("Claim sent %d calls want 2 (ensure_window + claim)", len(*sent))
+		}
+		cmd := wireScopedCommand(t, (*sent)[1])
+		if cmd["type"] != "claim" || cmd["url"] != "https://example.com" || cmd["active"] != true || cmd["agent"] != tab.Owner {
 			t.Fatalf("claim cmd = %v", cmd)
 		}
 	})
@@ -619,54 +775,48 @@ func TestClaimValidationAndAgentStamp(t *testing.T) {
 		{"nil", nil},
 	} {
 		t.Run("rejects "+bad.name, func(t *testing.T) {
-			captureSend(t, func(env map[string]any, timeout time.Duration) (map[string]any, error) {
-				return map[string]any{
-					"ok":     true,
-					"result": map[string]any{"tabId": bad.tabID},
-				}, nil
+			captureSend(t, func(path string, env map[string]any, timeout time.Duration) (map[string]any, error) {
+				return scopedOK(map[string]any{
+					"tabId":         bad.tabID,
+					"windowId":      5,
+					"ours":          true,
+					"ownerVerified": true,
+				}), nil
 			})
-			tab, err := Claim("https://example.com", false)
+			tab, err := ClaimFor("owner-1", "https://example.com", false, 5)
 			if err == nil || tab != nil {
-				t.Fatalf("Claim(%s) = (%+v, %v) want error", bad.name, tab, err)
+				t.Fatalf("ClaimFor(%s) = (%+v, %v) want error", bad.name, tab, err)
 			}
 		})
 	}
 
 	t.Run("rejects non-map result", func(t *testing.T) {
-		captureSend(t, func(env map[string]any, timeout time.Duration) (map[string]any, error) {
-			return map[string]any{"ok": true, "result": "not-a-map"}, nil
+		captureSend(t, func(path string, env map[string]any, timeout time.Duration) (map[string]any, error) {
+			return map[string]any{"ok": true, "scopedProtocol": lease.ScopedProtocol, "result": "not-a-map"}, nil
 		})
-		if _, err := Claim("https://example.com", false); err == nil {
-			t.Fatal("Claim non-map result: want error")
+		if _, err := ClaimFor("owner-1", "https://example.com", false, 5); err == nil {
+			t.Fatal("ClaimFor non-map result: want error")
 		}
 	})
 }
 
 func TestTabMethods(t *testing.T) {
-	t.Run("JS returns value and handles non-map and errors", func(t *testing.T) {
-		sent := captureSend(t, func(env map[string]any, timeout time.Duration) (map[string]any, error) {
-			return map[string]any{"ok": true, "result": map[string]any{"value": "hello"}}, nil
+	t.Run("JS returns value and handles errors", func(t *testing.T) {
+		sent := captureSend(t, func(path string, env map[string]any, timeout time.Duration) (map[string]any, error) {
+			return scopedOK(map[string]any{"value": "hello"}), nil
 		})
-		tab := &Tab{ID: 11}
+		tab := &Tab{ID: 11, Owner: "test-owner"}
 		v, err := tab.JS("document.title")
 		if err != nil || v != "hello" {
 			t.Fatalf("JS = (%v, %v) want (hello, nil)", v, err)
 		}
-		cmd := (*sent)[0]["cmd"].(map[string]any)
-		if cmd["type"] != "eval" || cmd["tabId"] != float64(11) || cmd["expression"] != "document.title" || cmd["agent"] != lease.AgentID {
+		cmd := wireScopedCommand(t, (*sent)[0])
+		if cmd["type"] != "eval" || cmd["tabId"] != float64(11) || cmd["expression"] != "document.title" || cmd["agent"] != "test-owner" {
 			t.Fatalf("JS cmd = %v", cmd)
 		}
 
-		captureSend(t, func(env map[string]any, timeout time.Duration) (map[string]any, error) {
-			return map[string]any{"ok": true, "result": "raw"}, nil
-		})
-		v, err = tab.JS("1")
-		if err != nil || v != nil {
-			t.Fatalf("JS non-map = (%v, %v) want (nil, nil)", v, err)
-		}
-
-		captureSend(t, func(env map[string]any, timeout time.Duration) (map[string]any, error) {
-			return map[string]any{"ok": false, "error": "no such tab: 11"}, nil
+		captureSend(t, func(path string, env map[string]any, timeout time.Duration) (map[string]any, error) {
+			return scopedErr("no such tab: 11"), nil
 		})
 		_, err = tab.JS("1")
 		var tc *TabClosed
@@ -675,13 +825,13 @@ func TestTabMethods(t *testing.T) {
 		}
 	})
 
-	t.Run("Reload sends tab_go with extended timeout", func(t *testing.T) {
+	t.Run("Reload sends tab_go with extended timeout and verifies tabId", func(t *testing.T) {
 		var gotTimeout time.Duration
-		sent := captureSend(t, func(env map[string]any, timeout time.Duration) (map[string]any, error) {
+		sent := captureSend(t, func(path string, env map[string]any, timeout time.Duration) (map[string]any, error) {
 			gotTimeout = timeout
-			return map[string]any{"ok": true, "result": map[string]any{"loaded": true}}, nil
+			return scopedOK(map[string]any{"tabId": 12, "loaded": true}), nil
 		})
-		tab := &Tab{ID: 12}
+		tab := &Tab{ID: 12, Owner: "test-owner"}
 		res, err := tab.Reload(15)
 		if err != nil {
 			t.Fatalf("Reload: %v", err)
@@ -693,94 +843,75 @@ func TestTabMethods(t *testing.T) {
 		if gotTimeout != wantTimeout {
 			t.Fatalf("Reload timeout = %v want %v", gotTimeout, wantTimeout)
 		}
-		cmd := (*sent)[0]["cmd"].(map[string]any)
-		if cmd["type"] != "tab_go" || cmd["action"] != "reload" || cmd["wait"] != float64(15) || cmd["agent"] != lease.AgentID {
+		cmd := wireScopedCommand(t, (*sent)[0])
+		if cmd["type"] != "tab_go" || cmd["action"] != "reload" || cmd["wait"] != float64(15) || cmd["agent"] != "test-owner" {
 			t.Fatalf("Reload cmd = %v", cmd)
+		}
+
+		captureSend(t, func(path string, env map[string]any, timeout time.Duration) (map[string]any, error) {
+			return scopedOK(map[string]any{"tabId": 999}), nil
+		})
+		if _, err := tab.Reload(5); err == nil {
+			t.Fatal("Reload mismatched tabId: want error")
 		}
 	})
 
 	t.Run("CDP defaults nil params and extracts result", func(t *testing.T) {
-		sent := captureSend(t, func(env map[string]any, timeout time.Duration) (map[string]any, error) {
-			return map[string]any{"ok": true, "result": map[string]any{"result": map[string]any{"frameId": "f1"}}}, nil
+		sent := captureSend(t, func(path string, env map[string]any, timeout time.Duration) (map[string]any, error) {
+			return scopedOK(map[string]any{"result": map[string]any{"ok": true}}), nil
 		})
-		tab := &Tab{ID: 13}
-		res, err := tab.CDP("Page.getFrameTree", nil)
+		tab := &Tab{ID: 13, Owner: "test-owner"}
+		res, err := tab.CDP("Page.reload", nil)
 		if err != nil {
 			t.Fatalf("CDP: %v", err)
 		}
-		if m, ok := res.(map[string]any); !ok || m["frameId"] != "f1" {
+		if m, ok := res.(map[string]any); !ok || m["ok"] != true {
 			t.Fatalf("CDP res = %v", res)
 		}
-		cmd := (*sent)[0]["cmd"].(map[string]any)
-		if cmd["type"] != "cdp" || cmd["method"] != "Page.getFrameTree" || cmd["agent"] != lease.AgentID {
+		cmd := wireScopedCommand(t, (*sent)[0])
+		if cmd["type"] != "cdp" || cmd["method"] != "Page.reload" || cmd["agent"] != "test-owner" {
 			t.Fatalf("CDP cmd = %v", cmd)
 		}
 		if params, ok := cmd["params"].(map[string]any); !ok || len(params) != 0 {
 			t.Fatalf("CDP nil params = %#v want empty map", cmd["params"])
 		}
 
-		captureSend(t, func(env map[string]any, timeout time.Duration) (map[string]any, error) {
-			return map[string]any{"ok": true, "result": nil}, nil
+		captureSend(t, func(path string, env map[string]any, timeout time.Duration) (map[string]any, error) {
+			return scopedOK(map[string]any{}), nil
 		})
-		if res, err := tab.CDP("Runtime.enable", map[string]any{"a": 1}); err != nil || res != nil {
+		if res, err := tab.CDP("Input.insertText", map[string]any{"text": "hi"}); err != nil || res != nil {
 			t.Fatalf("CDP nil result = (%v, %v) want (nil, nil)", res, err)
 		}
 	})
 
-	t.Run("Network filters requests and handles errors", func(t *testing.T) {
-		sent := captureSend(t, func(env map[string]any, timeout time.Duration) (map[string]any, error) {
-			return map[string]any{
-				"ok": true,
-				"result": map[string]any{
-					"requests": []any{
-						map[string]any{"url": "https://api.example.com/v1"},
-						"ignore-non-map",
-						map[string]any{"url": "https://api.example.com/v2"},
-					},
-				},
-			}, nil
-		})
-		tab := &Tab{ID: 14}
-		reqs, err := tab.Network("api.example.com", 10)
-		if err != nil {
-			t.Fatalf("Network: %v", err)
-		}
-		if len(reqs) != 2 || reqs[0]["url"] != "https://api.example.com/v1" || reqs[1]["url"] != "https://api.example.com/v2" {
-			t.Fatalf("Network reqs = %v", reqs)
-		}
-		cmd := (*sent)[0]["cmd"].(map[string]any)
-		if cmd["type"] != "network" || cmd["filter"] != "api.example.com" || cmd["limit"] != float64(10) || cmd["agent"] != lease.AgentID {
-			t.Fatalf("Network cmd = %v", cmd)
-		}
-
-		captureSend(t, func(env map[string]any, timeout time.Duration) (map[string]any, error) {
-			return map[string]any{"ok": false, "error": "network failed"}, nil
-		})
-		if _, err := tab.Network("", 5); err == nil {
-			t.Fatal("Network error: want non-nil")
+	t.Run("Network is refused for scoped tabs", func(t *testing.T) {
+		tab := &Tab{ID: 14, Owner: "test-owner"}
+		if _, err := tab.Network("api.example.com", 10); err == nil {
+			t.Fatal("Network on scoped tab: want refusal error")
 		}
 	})
 
-	t.Run("Release stamps agent with and without windowId", func(t *testing.T) {
-		sent := captureSend(t, func(env map[string]any, timeout time.Duration) (map[string]any, error) {
-			return map[string]any{"ok": true}, nil
+	t.Run("Release sends owner-scoped release with and without windowId", func(t *testing.T) {
+		sent := captureSend(t, func(path string, env map[string]any, timeout time.Duration) (map[string]any, error) {
+			return scopedOK(map[string]any{}), nil
 		})
 		win := 99
-		(&Tab{ID: 15}).Release()
-		(&Tab{ID: 16, WindowID: &win}).Release()
+		(&Tab{ID: 15}).Release() // ownerless: ignored
+		(&Tab{ID: 15, Owner: "test-owner"}).Release()
+		(&Tab{ID: 16, Owner: "test-owner", WindowID: &win}).Release()
 
 		if len(*sent) != 2 {
 			t.Fatalf("Release sent = %d want 2", len(*sent))
 		}
-		cmd0 := (*sent)[0]["cmd"].(map[string]any)
-		if cmd0["type"] != "release" || cmd0["agent"] != lease.AgentID {
+		cmd0 := wireScopedCommand(t, (*sent)[0])
+		if cmd0["type"] != "release" || cmd0["agent"] != "test-owner" {
 			t.Fatalf("Release without window cmd = %v", cmd0)
 		}
 		if _, hasWin := cmd0["windowId"]; hasWin {
 			t.Fatalf("Release without window unexpectedly set windowId: %v", cmd0)
 		}
-		cmd1 := (*sent)[1]["cmd"].(map[string]any)
-		if cmd1["type"] != "release" || cmd1["agent"] != lease.AgentID || cmd1["windowId"] != float64(99) {
+		cmd1 := wireScopedCommand(t, (*sent)[1])
+		if cmd1["type"] != "release" || cmd1["agent"] != "test-owner" || cmd1["windowId"] != float64(99) {
 			t.Fatalf("Release with window cmd = %v", cmd1)
 		}
 	})
