@@ -11,18 +11,23 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jayptl-me/handcium/internal/lease"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 // Run serves the MCP server over stdio until the client disconnects.
 // No banner: anything extra on stdout pollutes JSON-RPC for CLI clients.
 func Run(ctx context.Context) error {
-	s := New()
+	return runWithTransport(ctx, New(), &mcp.StdioTransport{})
+}
+
+func runWithTransport(ctx context.Context, s *Server, transport mcp.Transport) error {
+	defer lease.RunExit()
 	defer s.closeOnExit()
 	srv := mcp.NewServer(&mcp.Implementation{Name: serverName, Version: serverVersion},
 		&mcp.ServerOptions{Instructions: instructions})
 	s.register(srv)
-	return srv.Run(ctx, &mcp.StdioTransport{})
+	return srv.Run(ctx, transport)
 }
 
 func textResult(text string) *mcp.CallToolResult {
@@ -320,10 +325,10 @@ type typeTextIn struct {
 }
 
 type evaluateIn struct {
-	PageID   *int64            `json:"pageId,omitempty" jsonschema:"Page to evaluate in"`
-	Function string            `json:"function,omitempty" jsonschema:"Function to call, for example () => document.title"`
-	Args     []any             `json:"args,omitempty" jsonschema:"Arguments as plain JSON values"`
-	FilePath *string           `json:"filePath,omitempty" jsonschema:"Write the JSON result here instead of returning it"`
+	PageID   *int64  `json:"pageId,omitempty" jsonschema:"Page to evaluate in"`
+	Function string  `json:"function,omitempty" jsonschema:"Function to call, for example () => document.title"`
+	Args     []any   `json:"args,omitempty" jsonschema:"Arguments as plain JSON values"`
+	FilePath *string `json:"filePath,omitempty" jsonschema:"Write the JSON result here instead of returning it"`
 }
 
 type screenshotIn struct {

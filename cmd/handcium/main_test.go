@@ -1,10 +1,18 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"io"
 	"os"
+	"os/signal"
 	"strings"
+	"sync/atomic"
+	"syscall"
 	"testing"
+	"time"
+
+	"github.com/jayptl-me/handcium/internal/lease"
 )
 
 func captureOutput(t *testing.T, fn func()) (stdout, stderr string) {
@@ -103,5 +111,116 @@ func TestRunSubcommandRouting(t *testing.T) {
 	}
 	if !strings.Contains(stderr, "usage: handcium models refresh [--json]") {
 		t.Fatalf("run(models) stderr = %q, want models refresh usage", stderr)
+	}
+}
+
+func TestRunServeCancelsOnSignalsAndReleasesOnce(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		sig  os.Signal
+	}{
+		{name: "SIGINT", sig: os.Interrupt},
+		{name: "SIGTERM", sig: syscall.SIGTERM},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lease.ResetForTest()
+			t.Cleanup(lease.ResetForTest)
+
+			// Keep a safety listener so the signal cannot terminate the test runner
+			// if signal.NotifyContext is not yet wired.
+			safety := make(chan os.Signal, 1)
+			signal.Notify(safety, tc.sig)
+			defer signal.Stop(safety)
+
+			origRun := runMCPServer
+			t.Cleanup(func() { runMCPServer = origRun })
+
+			var exitCalls atomic.Int32
+			var ctxCanceled atomic.Bool
+			started := make(chan struct{})
+			runMCPServer = func(ctx context.Context) error {
+				lease.ArmExit(func() { exitCalls.Add(1) })
+				close(started)
+				select {
+				case <-ctx.Done():
+					ctxCanceled.Store(true)
+					lease.RunExit()
+					return ctx.Err()
+				case <-time.After(500 * time.Millisecond):
+					return errors.New("serve context was not canceled on signal")
+				}
+			}
+
+			type result struct {
+				code   int
+				stdout string
+				stderr string
+			}
+			done := make(chan result, 1)
+			go func() {
+				var code int
+				stdout, stderr := captureOutput(t, func() {
+					code = run([]string{"handcium", "serve"})
+				})
+				done <- result{code: code, stdout: stdout, stderr: stderr}
+			}()
+
+			<-started
+			proc, err := os.FindProcess(os.Getpid())
+			if err != nil {
+				t.Fatalf("FindProcess: %v", err)
+			}
+			if err := proc.Signal(tc.sig); err != nil {
+				t.Fatalf("Signal(%v): %v", tc.sig, err)
+			}
+
+			res := <-done
+			if !ctxCanceled.Load() {
+				t.Fatalf("serve context was not canceled on %v (stderr=%q)", tc.sig, res.stderr)
+			}
+			if res.code != 0 {
+				t.Fatalf("run(serve) exit code = %d, want 0 (stderr=%q)", res.code, res.stderr)
+			}
+			if res.stdout != "" {
+				t.Fatalf("run(serve) wrote to stdout during shutdown: %q", res.stdout)
+			}
+			if res.stderr != "" {
+				t.Fatalf("run(serve) wrote to stderr during clean signal shutdown: %q", res.stderr)
+			}
+			if got := exitCalls.Load(); got != 1 {
+				t.Fatalf("lease exit callback ran %d times, want 1", got)
+			}
+		})
+	}
+}
+
+func TestRunServeErrorStillReleasesOnce(t *testing.T) {
+	lease.ResetForTest()
+	t.Cleanup(lease.ResetForTest)
+
+	origRun := runMCPServer
+	t.Cleanup(func() { runMCPServer = origRun })
+
+	var exitCalls atomic.Int32
+	runMCPServer = func(ctx context.Context) error {
+		lease.ArmExit(func() { exitCalls.Add(1) })
+		return errors.New("transport failed")
+	}
+
+	var code int
+	stdout, stderr := captureOutput(t, func() {
+		code = run([]string{"handcium", "serve"})
+	})
+	if code != 1 {
+		t.Fatalf("run(serve) exit code = %d, want 1", code)
+	}
+	if stdout != "" {
+		t.Fatalf("run(serve) wrote to stdout on error: %q", stdout)
+	}
+	if !strings.Contains(stderr, "transport failed") {
+		t.Fatalf("run(serve) stderr = %q, want transport failed", stderr)
+	}
+	if got := exitCalls.Load(); got != 1 {
+		t.Fatalf("lease exit callback ran %d times, want 1", got)
 	}
 }
