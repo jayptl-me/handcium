@@ -7,12 +7,17 @@
 //	POST /result          extension answers a command
 //	POST /report          extension event note
 //	POST /request         caller sends a command and blocks for its result
+//	POST /scoped-v1/request  named, versioned command; scoped ACK pollers only
 //	GET  /events          recent /report payloads (token required)
 //
 // Every command path requires the x-bridge-token header matching the
 // .bridge-token file; no CORS headers are sent. One ticker goroutine owns
 // the stale checks (unacked re-queue and the lease sweep); callers never
 // spawn watchers of their own.
+//
+// Scope here isolates cooperating local MCP processes from accidental
+// cross-tab actions. A shared-token client can supply another owner's label
+// or act as the poller. Labels do not authenticate mutually untrusted clients.
 package bridge
 
 import (
@@ -37,15 +42,16 @@ import (
 	"time"
 
 	"github.com/jayptl-me/handcium/internal/bridgecommand"
+	"github.com/jayptl-me/handcium/internal/lease"
 )
 
 const (
-	Host       = "127.0.0.1"
-	Port       = 9777
-	Base       = "http://127.0.0.1:9777"
-	QueueWait  = 25 * time.Second
-	AckWait    = 3 * time.Second
-	CallWait   = 90 * time.Second
+	Host              = "127.0.0.1"
+	Port              = 9777
+	Base              = "http://127.0.0.1:9777"
+	QueueWait         = 25 * time.Second
+	AckWait           = 3 * time.Second
+	CallWait          = 90 * time.Second
 	ResultTTL         = 120 * time.Second
 	SweepEvery        = 30 * time.Second
 	ReadHeaderTimeout = 5 * time.Second
@@ -71,8 +77,9 @@ type Config struct {
 }
 
 type inflightEntry struct {
-	conn net.Conn
-	at   time.Time
+	conn        net.Conn
+	at          time.Time
+	scopedLease int64 // nonzero only for a versioned dispatch
 }
 
 type unackedEntry struct {
@@ -97,6 +104,8 @@ type Server struct {
 	unacked      map[string]unackedEntry
 	acked        map[string]bool
 	leases       map[string]float64
+	active       map[string]int
+	expiring     map[string]string // owner -> automatic release command ID
 	pollerConns  map[net.Conn]struct{}
 	lastPollAt   time.Time
 	lastPollSet  bool
@@ -210,6 +219,8 @@ func New(cfg Config) (*Server, error) {
 		unacked:     map[string]unackedEntry{},
 		acked:       map[string]bool{},
 		leases:      map[string]float64{},
+		active:      map[string]int{},
+		expiring:    map[string]string{},
 		pollerConns: map[net.Conn]struct{}{},
 		seenNonces:  map[string]time.Time{},
 	}, nil
@@ -271,6 +282,9 @@ func (s *Server) tickLoop() {
 	if half := s.cfg.AckWait / 2; half > 0 && half < interval {
 		interval = half
 	}
+	if half := s.cfg.CallWait / 2; half > 0 && half < interval {
+		interval = half
+	}
 	if interval < 10*time.Millisecond {
 		interval = 10 * time.Millisecond
 	}
@@ -284,6 +298,7 @@ func (s *Server) tickLoop() {
 		case now := <-ticker.C:
 			conns, _ := s.requeueAll(now)
 			dropConns(conns)
+			s.expireStaleReleases(now)
 			if s.cfg.SweepEvery > 0 && now.Sub(lastSweep) >= s.cfg.SweepEvery {
 				lastSweep = now
 				s.Sweep()
@@ -329,7 +344,7 @@ func (s *Server) QueueSnapshot() []map[string]any {
 // TouchLease records that agent was heard from at time at (unix seconds
 // when at is zero). An empty agent is not a lease.
 func (s *Server) TouchLease(agent string, at time.Time) {
-	if agent == "" {
+	if !lease.ValidOwner(agent) {
 		return
 	}
 	ts := float64(at.UnixNano()) / 1e9
@@ -352,23 +367,97 @@ func (s *Server) LeasesSnapshot() map[string]float64 {
 	return out
 }
 
-// Sweep releases the leases nobody has touched, enqueueing the same
-// {"type":"release","agent":id} an agent sends on its way out.
+// A resumed request may withdraw only its own idle release, never an explicit
+// release. The same lock serializes withdrawal with dispatch and /ack.
+func (s *Server) beginRequest(agent string) bool {
+	if agent == "" {
+		return true
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if cid, pending := s.expiring[agent]; pending {
+		if _, dispatched := s.inflight[cid]; dispatched {
+			if _, waiting := s.unacked[cid]; !waiting {
+				return false // already started, or a legacy poller without ACKs
+			}
+			delete(s.unacked, cid)
+			delete(s.inflight, cid)
+		} else {
+			for i, cmd := range s.queue {
+				if cmd["id"] == cid {
+					s.queue = append(s.queue[:i], s.queue[i+1:]...)
+					break
+				}
+			}
+		}
+		delete(s.expiring, agent)
+	}
+	s.active[agent]++
+	bridgecommand.TouchLease(s.leases, agent, float64(time.Now().UnixNano())/1e9)
+	return true
+}
+
+func (s *Server) endRequest(agent string, released bool) {
+	if agent == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.active[agent]--
+	if s.active[agent] == 0 {
+		delete(s.active, agent)
+		if released {
+			// A confirmed exit is not a fresh heartbeat. Never manufacture
+			// another idle release for an owner that finished cleanup.
+			delete(s.leases, agent)
+			return
+		}
+		bridgecommand.TouchLease(s.leases, agent, float64(time.Now().UnixNano())/1e9)
+	}
+}
+
+func cleanupComplete(kind string, result map[string]any) bool {
+	fields := []string{"detached", "failedToDetach"}
+	if kind == "release" {
+		fields = append(fields, "closed", "failedToClose")
+	}
+	for _, key := range fields {
+		ids, valid := result[key].([]any)
+		if !valid || (strings.HasPrefix(key, "failed") && len(ids) != 0) {
+			return false
+		}
+	}
+	return true
+}
+
+// Keep the existing idle limit. A command awaiting its result is not idle.
+// Queue the release in the same critical section as the expiry decision.
 func (s *Server) Sweep() []string {
 	now := float64(time.Now().UnixNano()) / 1e9
 	s.mu.Lock()
-	gone := bridgecommand.ExpiredLeases(s.leases, now)
-	for _, agent := range gone {
+	var gone []string
+	for _, agent := range bridgecommand.ExpiredLeases(s.leases, now) {
+		if s.active[agent] > 0 || s.expiring[agent] != "" {
+			continue
+		}
 		delete(s.leases, agent)
-	}
-	s.mu.Unlock()
-	for _, agent := range gone {
-		s.Enqueue(map[string]any{
+		gone = append(gone, agent)
+		cid := newID()
+		s.expiring[agent] = cid
+		cmd := lease.ScopedCommand(map[string]any{
 			"type":  "release",
 			"agent": agent,
 			"why":   "lease expired: no command from this server for 10 minutes",
 		})
-		fmt.Fprintf(s.cfg.Out, "[sweep] released the lease of %s (silent for over 10 minutes)\n", agent)
+		cmd["id"] = cid
+		s.queue = append(s.queue, cmd)
+	}
+	if len(gone) > 0 {
+		s.broadcastLocked()
+	}
+	s.mu.Unlock()
+	if len(gone) > 0 {
+		fmt.Fprintf(s.cfg.Out, "[sweep] queued %d idle releases\n", len(gone))
 	}
 	return gone
 }
@@ -396,7 +485,9 @@ func (s *Server) requeueAll(now time.Time) ([]net.Conn, bool) {
 		delete(s.unacked, cid)
 		if dead, ok := s.inflight[cid]; ok {
 			delete(s.inflight, cid)
-			conns = append(conns, dead.conn)
+			if dead.scopedLease == 0 {
+				conns = append(conns, dead.conn)
+			}
 		}
 		front = append(front, entry.cmd)
 	}
@@ -417,11 +508,36 @@ func (s *Server) requeueOne(cid string, now time.Time) (net.Conn, bool) {
 	var conn net.Conn
 	if dead, ok := s.inflight[cid]; ok {
 		delete(s.inflight, cid)
-		conn = dead.conn
+		if dead.scopedLease == 0 {
+			conn = dead.conn
+		}
 	}
 	s.queue = append([]map[string]any{entry.cmd}, s.queue...)
 	s.broadcastLocked()
 	return conn, true
+}
+
+// expireStaleReleases drops automatic idle-release leases whose ACKed
+// command never received a /result within CallWait, so a lost result does
+// not wedge the owner forever.
+func (s *Server) expireStaleReleases(now time.Time) {
+	if s.cfg.CallWait <= 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for agent, cid := range s.expiring {
+		if !s.acked[cid] {
+			continue
+		}
+		flight, live := s.inflight[cid]
+		if live && now.Sub(flight.at) < s.cfg.CallWait {
+			continue
+		}
+		delete(s.inflight, cid)
+		delete(s.acked, cid)
+		delete(s.expiring, agent)
+	}
 }
 
 func dropConns(conns []net.Conn) int {
@@ -459,6 +575,10 @@ func (s *Server) dropStalled(cid string) int {
 // timeout the command is withdrawn when it never started, and the stalled
 // pollers are dropped so the extension re-polls. Commands are never replayed.
 func (s *Server) WaitResult(cid string, timeout time.Duration) map[string]any {
+	return s.waitResult(cid, timeout, false)
+}
+
+func (s *Server) waitResult(cid string, timeout time.Duration, scoped bool) map[string]any {
 	deadline := time.Now().Add(timeout)
 	for {
 		s.mu.Lock()
@@ -499,11 +619,20 @@ func (s *Server) WaitResult(cid string, timeout time.Duration) map[string]any {
 				delete(s.unacked, cid)
 				withdrawn = true
 			}
+			if scoped {
+				// A worker can be perfectly healthy but incompatible. Revoke
+				// only this dispatch; leave unrelated long polls and ACKs alone.
+				delete(s.inflight, cid)
+			}
 			s.mu.Unlock()
+			dropped := 0
+			if !scoped {
+				dropped = s.dropStalled(cid)
+			}
 			return map[string]any{
 				"ok":              false,
 				"error":           "timeout waiting for extension",
-				"dropped_pollers": s.dropStalled(cid),
+				"dropped_pollers": dropped,
 				"started":         started,
 				"withdrawn":       withdrawn,
 			}
@@ -826,7 +955,10 @@ func (s *Server) doCmd(w http.ResponseWriter, r *http.Request) {
 	}()
 
 	deadline := time.Now().Add(s.cfg.QueueWait)
-	acks := strings.Contains(r.URL.RawQuery, "ack=1")
+	query := r.URL.Query()
+	acks := query.Get("ack") == "1"
+	scopedPoll := r.URL.Path == "/cmd" && acks && len(query["ack"]) == 1 &&
+		query.Get("scoped") == "1" && len(query["scoped"]) == 1
 	for {
 		s.mu.Lock()
 		ch := s.notify
@@ -834,15 +966,25 @@ func (s *Server) doCmd(w http.ResponseWriter, r *http.Request) {
 			s.mu.Unlock()
 			return // client gone: write nothing, take nothing
 		}
-		if len(s.queue) > 0 {
-			cmd := s.queue[0]
-			s.queue = s.queue[1:]
+		// A status reply from one worker says nothing about the next
+		// poller. Never reveal even the body to an incompatible worker.
+		// Skip rather than remove a scoped command on a legacy poll.
+		next := 0
+		for !scopedPoll && next < len(s.queue) && s.queue[next]["type"] == lease.ScopedProtocol {
+			next++
+		}
+		if next < len(s.queue) {
+			cmd := s.queue[next]
+			s.queue = append(s.queue[:next], s.queue[next+1:]...)
 			cid := asString(cmd["id"])
 			now := time.Now()
-			s.inflight[cid] = inflightEntry{conn: conn, at: now}
+			flight := inflightEntry{conn: conn, at: now}
 			out := cmd
 			if acks {
 				s.leaseSeq++
+				if cmd["type"] == lease.ScopedProtocol {
+					flight.scopedLease = s.leaseSeq
+				}
 				out = make(map[string]any, len(cmd)+1)
 				for k, v := range cmd {
 					out[k] = v
@@ -856,6 +998,7 @@ func (s *Server) doCmd(w http.ResponseWriter, r *http.Request) {
 				}
 				s.unacked[cid] = unackedEntry{at: now, cmd: stored, lease: s.leaseSeq}
 			}
+			s.inflight[cid] = flight
 			s.mu.Unlock()
 			s.writeAuthedJSON(w, r, http.StatusOK, out)
 			return
@@ -878,8 +1021,50 @@ func (s *Server) doCmd(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func scopedFailure(reason string) map[string]any {
+	return map[string]any{
+		"ok": false, "scopedProtocol": lease.ScopedProtocol,
+		"code": "ERR_SCOPED_CAPABILITY", "error": reason,
+	}
+}
+
+// A result from a previous dispatch of the same command ID is not proof of
+// this dispatch. Require the exact integer, not a rounded floating-point ID.
+func scopedMatch(payload map[string]any, id string, sequence int64) bool {
+	n, ok := payload["lease"].(json.Number)
+	if !ok || payload["id"] != id || payload["scopedProtocol"] != lease.ScopedProtocol {
+		return false
+	}
+	got, err := n.Int64()
+	return err == nil && got == sequence
+}
+
+// An operation that could outlive its caller, target a scoped lease, or
+// tear it down may never reach an unversioned worker. Check batches too.
+func needsScopedWire(cmd map[string]any) bool {
+	kind, _ := cmd["type"].(string)
+	_, nested := cmd["command"]
+	_, marker := cmd["scopedProtocol"]
+	if nested || marker || strings.HasPrefix(kind, "handcium.scoped.") {
+		return true
+	}
+	switch kind {
+	case "release", "detach", "close_tab", "close_window", "tidy_windows":
+		return true
+	case "batch":
+		children, _ := cmd["cmds"].([]any)
+		for _, child := range children {
+			step, _ := child.(map[string]any)
+			if _, named := step["agent"]; named || needsScopedWire(step) {
+				return true
+			}
+		}
+	}
+	return cmd["requireOwner"] == true
+}
+
 func matchPostRoute(path string) string {
-	for _, p := range []string{"/ack", "/result", "/report", "/request"} {
+	for _, p := range []string{"/ack", "/result", "/report", lease.ScopedPath, "/request"} {
 		if strings.HasPrefix(path, p) {
 			return p
 		}
@@ -888,7 +1073,8 @@ func matchPostRoute(path string) string {
 }
 
 func (s *Server) doPost(w http.ResponseWriter, r *http.Request) {
-	route := matchPostRoute(r.URL.Path)
+	path := r.URL.Path
+	route := matchPostRoute(path)
 	if route == "" {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "not found"})
 		return
@@ -905,23 +1091,52 @@ func (s *Server) doPost(w http.ResponseWriter, r *http.Request) {
 			s.writeAuthedJSON(w, r, http.StatusBadRequest, map[string]any{"ok": false, "error": "ack needs an id"})
 			return
 		}
-		lease, hasLease := asFloat(payload["lease"])
+		leaseID, hasLease := asFloat(payload["lease"])
 		s.mu.Lock()
 		entry, ok := s.unacked[cid]
-		if !ok || !hasLease || float64(entry.lease) != lease {
+		if !ok || !hasLease || float64(entry.lease) != leaseID {
 			s.mu.Unlock()
 			s.writeAuthedJSON(w, r, http.StatusConflict, map[string]any{"ok": false, "error": "lease is no longer live"})
 			return
 		}
+		reply := map[string]any{"ok": true}
+		if seq := s.inflight[cid].scopedLease; seq != 0 {
+			if path != "/ack" || !scopedMatch(payload, cid, seq) {
+				s.mu.Unlock()
+				s.writeAuthedJSON(w, r, http.StatusConflict, scopedFailure("worker did not acknowledge scoped commands"))
+				return
+			}
+			reply["id"], reply["lease"], reply["scopedProtocol"] = cid, entry.lease, lease.ScopedProtocol
+		}
 		delete(s.unacked, cid)
 		s.acked[cid] = true
 		s.mu.Unlock()
-		s.writeAuthedJSON(w, r, http.StatusOK, map[string]any{"ok": true})
+		s.writeAuthedJSON(w, r, http.StatusOK, reply)
 		return
 	}
 	if route == "/result" {
 		cid := asString(payload["id"])
 		s.mu.Lock()
+		// Ignore stale replies, including replies from a canceled or
+		// requeued lease. A result cannot replace a required ACK.
+		flight, live := s.inflight[cid]
+		ok, validOK := payload["ok"].(bool)
+		_, hasResult := payload["result"]
+		why, _ := payload["error"].(string)
+		validReceipt := validOK && ((ok && hasResult && payload["error"] == nil && payload["code"] == nil) ||
+			(!ok && why != "" && !hasResult))
+		if !live || (flight.scopedLease != 0 && (path != "/result" || !s.acked[cid] ||
+			!validReceipt || !scopedMatch(payload, cid, flight.scopedLease))) {
+			s.mu.Unlock()
+			s.writeAuthedJSON(w, r, http.StatusConflict, map[string]any{"ok": false, "error": "no matching acknowledged command"})
+			return
+		}
+		for agent, pending := range s.expiring {
+			if pending == cid {
+				delete(s.expiring, agent)
+				break
+			}
+		}
 		delete(s.inflight, cid)
 		delete(s.unacked, cid)
 		delete(s.acked, cid)
@@ -956,27 +1171,82 @@ func (s *Server) doPost(w http.ResponseWriter, r *http.Request) {
 		s.writeAuthedJSON(w, r, http.StatusOK, map[string]any{"ok": true})
 		return
 	}
-	if route == "/request" {
+	scoped := path == lease.ScopedPath
+	if scoped || route == "/request" {
 		cmd, _ := payload["cmd"].(map[string]any)
-		if cmd == nil {
-			cmd = map[string]any{}
+		op := cmd
+		if scoped {
+			op, _ = cmd["command"].(map[string]any)
+			owner, _ := op["agent"].(string)
+			kind, _ := op["type"].(string)
+			_, clientID := op["id"]
+			_, clientLease := op["lease"]
+			_, nested := op["command"]
+			if len(cmd) != 2 || cmd["type"] != lease.ScopedProtocol || !lease.ValidOwner(owner) ||
+				kind == "" || strings.HasPrefix(kind, "handcium.scoped.") || kind == "batch" || nested || clientID || clientLease {
+				writeJSON(w, http.StatusBadRequest, scopedFailure("invalid scoped browser command or owner"))
+				return
+			}
+		} else if needsScopedWire(cmd) {
+			writeJSON(w, http.StatusConflict, scopedFailure("scoped browser command requires the versioned request route"))
+			return
+		} else if cmd == nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "command required"})
+			return
 		}
 		s.mu.Lock()
 		inflightN := len(s.inflight)
-		// The heartbeat is the command itself: still asking means alive.
-		bridgecommand.TouchLease(s.leases, asString(cmd["agent"]), float64(time.Now().UnixNano())/1e9)
 		s.mu.Unlock()
-		force, _ := cmd["force"].(bool)
-		if refusal := bridgecommand.ReloadRefusal(cmd, inflightN, force); refusal != "" {
+		force, _ := op["force"].(bool)
+		if refusal := bridgecommand.ReloadRefusal(op, inflightN, force); refusal != "" {
 			s.writeAuthedJSON(w, r, http.StatusConflict, map[string]any{"ok": false, "error": refusal})
 			return
 		}
 		timeout := s.cfg.CallWait
-		if f, ok := asFloat(payload["timeout"]); ok && f != 0 {
-			timeout = time.Duration(f * float64(time.Second))
+		if raw, present := payload["timeout"]; present {
+			f, ok := asFloat(raw)
+			if scoped && (!ok || f < 1e-9 || f > s.cfg.CallWait.Seconds()) {
+				writeJSON(w, http.StatusBadRequest, scopedFailure("scoped timeout outside the bridge deadline"))
+				return
+			}
+			if ok && f != 0 {
+				timeout = time.Duration(f * float64(time.Second))
+			}
 		}
+		agent, _ := op["agent"].(string)
+		if !lease.ValidOwner(agent) {
+			agent = ""
+		}
+		if !s.beginRequest(agent) {
+			refusal := map[string]any{"ok": false, "error": "session cleanup is already in progress"}
+			if scoped {
+				refusal["scopedProtocol"] = lease.ScopedProtocol
+			}
+			writeJSON(w, http.StatusConflict, refusal)
+			return
+		}
+		released := false
+		defer func() { s.endRequest(agent, released) }()
 		cid := s.Enqueue(cmd)
-		res := s.WaitResult(cid, timeout)
+		res := s.waitResult(cid, timeout, scoped)
+		if scoped && op["type"] == "release" && res["scopedProtocol"] == lease.ScopedProtocol && res["ok"] == true {
+			result, _ := res["result"].(map[string]any)
+			released = cleanupComplete("release", result)
+		}
+		if scoped && res["scopedProtocol"] != lease.ScopedProtocol {
+			// No compatible poller answered, or execution started but the
+			// receipt was lost. The latter must not be replayed.
+			if res["started"] == false && res["withdrawn"] == true {
+				res = scopedFailure("no compatible worker acknowledged the scoped command before the deadline")
+				res["started"], res["withdrawn"] = false, true
+			} else {
+				res = map[string]any{
+					"ok": false, "scopedProtocol": lease.ScopedProtocol,
+					"code": "ERR_SCOPED_UNCONFIRMED", "error": "scoped command outcome unconfirmed; do not replay",
+					"started": true, "withdrawn": false,
+				}
+			}
+		}
 		if _, ok := res["id"]; !ok {
 			res["id"] = cid
 		}

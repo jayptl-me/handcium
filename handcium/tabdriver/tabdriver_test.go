@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/jayptl-me/handcium/internal/lease"
 )
 
 // Ported from dia-agent/tests/test_tabdriver_suspend_retry.py and the
@@ -74,7 +76,7 @@ func withSend(t *testing.T, answers []map[string]any) *int {
 	t.Helper()
 	calls := new(int)
 	old := sendFunc
-	sendFunc = func(body []byte, timeout time.Duration) (map[string]any, error) {
+	sendFunc = func(path string, body []byte, timeout time.Duration) (map[string]any, error) {
 		i := *calls
 		*calls += 1
 		if i >= len(answers) {
@@ -88,12 +90,12 @@ func withSend(t *testing.T, answers []map[string]any) *int {
 	return calls
 }
 
-func TestNeverStartedIsResentOnce(t *testing.T) {
+func TestDiagnosticNeverStartedIsResentOnce(t *testing.T) {
 	calls := withSend(t, []map[string]any{
 		notStarted(),
 		{"ok": true, "result": map[string]any{"value": 7}},
 	})
-	result, err := Call("eval", map[string]any{"expression": "1"})
+	result, err := Call("status", nil)
 	if err != nil {
 		t.Fatalf("call: %v", err)
 	}
@@ -107,9 +109,9 @@ func TestNeverStartedIsResentOnce(t *testing.T) {
 
 func TestMayHaveRunIsNeverResent(t *testing.T) {
 	calls := withSend(t, []map[string]any{mayHaveRun()})
-	_, err := Call("click", nil)
+	_, err := Call("status", nil)
 	if *calls != 1 {
-		t.Fatalf("send calls = %d want exactly 1 (a second click is a second click)", *calls)
+		t.Fatalf("send calls = %d want exactly 1", *calls)
 	}
 	bu, isBU := err.(*BridgeUnavailable)
 	if !isBU {
@@ -125,9 +127,89 @@ func TestPlainFailureIsNotRetried(t *testing.T) {
 		{"ok": false, "error": "boom"},
 		{"ok": true, "result": map[string]any{}},
 	})
-	_, err := Call("eval", nil)
+	_, err := Call("status", nil)
 	if err == nil || *calls != 1 {
 		t.Fatalf("err=%v calls=%d want 1 call and an error", err, *calls)
+	}
+}
+
+func TestScopedClaimRequiresExactProofAndNeverReplays(t *testing.T) {
+	const owner = "fixture-owner"
+	for name, reply := range map[string]map[string]any{
+		"no worker": {"ok": false, "scopedProtocol": lease.ScopedProtocol, "code": "ERR_SCOPED_CAPABILITY",
+			"error": timeoutText, "started": false, "withdrawn": true},
+		"lost result": {"ok": false, "scopedProtocol": lease.ScopedProtocol, "code": "ERR_SCOPED_UNCONFIRMED", "error": "unknown"},
+		"unmarked":    {"ok": true, "result": map[string]any{"windowId": 9, "tabId": 7, "ours": true, "ownerVerified": true}},
+		"wrong window": {"ok": true, "scopedProtocol": lease.ScopedProtocol,
+			"result": map[string]any{"windowId": 8, "tabId": 7, "ours": true, "ownerVerified": true}},
+		"missing window": {"ok": true, "scopedProtocol": lease.ScopedProtocol,
+			"result": map[string]any{"tabId": 7, "ours": true, "ownerVerified": true}},
+		"missing proof": {"ok": true, "scopedProtocol": lease.ScopedProtocol,
+			"result": map[string]any{"windowId": 9, "tabId": 7, "ours": true}},
+		"invalid tab": {"ok": true, "scopedProtocol": lease.ScopedProtocol,
+			"result": map[string]any{"windowId": 9, "tabId": 7.5, "ours": true, "ownerVerified": true}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			calls := withSend(t, []map[string]any{reply})
+			if tab, err := ClaimFor(owner, "about:blank", false, 9); tab != nil || err == nil || *calls != 1 {
+				t.Fatalf("tab=%v err=%v sends=%d", tab, err, *calls)
+			}
+		})
+	}
+}
+
+func TestScopedInvalidTargetsNeverReachBridge(t *testing.T) {
+	calls := withSend(t, []map[string]any{{"ok": true}})
+	for _, cmd := range []map[string]any{
+		{"type": "claim", "agent": "owner"},
+		{"type": "claim", "agent": "owner", "windowId": 0},
+		{"type": "claim", "agent": "owner", "windowId": 9, "requireOwner": false},
+		{"type": "claim", "agent": "owner", "windowId": 9, "lease": "client"},
+		{"type": "ensure_window", "agent": "owner", "tabId": 7},
+		{"type": "release", "agent": "recovered"},
+		{"type": "detach", "agent": " a "},
+		{"type": "status", "tabId": 7},
+		{"type": "eval", "tabId": 7, "requireOwner": true},
+		{"type": "eval", "agent": "owner", "tabId": 7},
+		{"type": "attach", "agent": "owner", "tabId": 0, "requireOwner": true},
+		{"type": "cdp", "agent": "owner", "tabId": 7, "requireOwner": true, "method": "Page.navigate"},
+		{"type": "network", "agent": "owner", "tabId": 7, "requireOwner": true},
+	} {
+		if _, err := Post(cmd, TabWait); err == nil {
+			t.Errorf("accepted command %v", cmd)
+		}
+	}
+	if _, err := (&Tab{ID: 7}).JS("1"); err == nil {
+		t.Error("ownerless tab permitted evaluation")
+	}
+	if *calls != 0 {
+		t.Fatalf("sent %d invalid commands", *calls)
+	}
+}
+
+func TestNoRedirectOrDowngrade(t *testing.T) {
+	old := TokenPath
+	t.Cleanup(func() { TokenPath = old })
+	TokenPath = filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(TokenPath, []byte("fixture"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, code := range []int{http.StatusTemporaryRedirect, http.StatusNotFound} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != lease.ScopedPath {
+				t.Error("replayed request on an unscoped path")
+				return
+			}
+			w.Header().Set("Location", "/request")
+			w.WriteHeader(code)
+			fmt.Fprint(w, `{"ok":true,"scopedProtocol":"handcium.scoped.v1","result":{"windowId":9}}`)
+		}))
+		t.Setenv("DIA_BRIDGE", server.URL)
+		_, err := EnsureWindow("fixture-owner")
+		server.Close()
+		if err == nil {
+			t.Fatalf("accepted HTTP %d", code)
+		}
 	}
 }
 
@@ -201,6 +283,12 @@ func TestHealthStateRows(t *testing.T) {
 }
 
 func TestBridgeURLLoopbackOnly(t *testing.T) {
+	for _, suffix := range []string{"/request", "/?x=", "/#x", "/%2frequest"} {
+		t.Setenv("DIA_BRIDGE", "http://localhost:9777"+suffix)
+		if _, err := BridgeURL(); err == nil {
+			t.Errorf("accepted route override %q", suffix)
+		}
+	}
 	t.Setenv("DIA_BRIDGE", "https://example.com")
 	if _, err := BridgeURL(); err == nil || !strings.Contains(err.Error(), "loopback") {
 		t.Fatalf("https bridge err = %v", err)
@@ -311,7 +399,7 @@ func TestTabdriverRefusesRedirectsAndNeverLeaksToken(t *testing.T) {
 	t.Setenv("DIA_BRIDGE", redirector.URL)
 
 	// POST /request via sendFunc must refuse 302 and never hit target.
-	if _, err := sendFunc([]byte(`{"cmd":{"type":"status"}}`), 2*time.Second); err == nil {
+	if _, err := sendFunc("/request", []byte(`{"cmd":{"type":"status"}}`), 2*time.Second); err == nil {
 		t.Fatal("sendFunc must fail on HTTP 302 redirect")
 	}
 	if targetHit {
