@@ -10,10 +10,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/jayptl-me/handcium/internal/sysutil"
 )
 
 // Seams core fills in production; nil defaults keep the honest refusal
@@ -250,7 +253,7 @@ func RunOnce(ctx context.Context, argvOrShell string, timeoutS float64, shell bo
 	cmd.Dir = wd
 	cmd.Env = ChildEnv()
 	cmd.Stdin = nil
-	detachProcess(cmd)
+	sysutil.DetachProcess(cmd)
 	outPath := filepath.Join(os.TempDir(), fmt.Sprintf("dia-hands-%s.log", randHex(4)))
 	out, err := os.Create(outPath)
 	if err != nil {
@@ -361,8 +364,10 @@ func JobOutput(jobID string, tailLines int) map[string]any {
 	}
 }
 
-// RunCommand is the shell tool with the Mac-compute and mode gates.
-func RunCommand(ctx context.Context, command string, timeoutS float64) map[string]any {
+// CheckCommand enforces the Mac-compute and mode gates for a shell command.
+// It returns an explicit refusal map (ok=false, blocked=true) when blocked,
+// or nil when the command may run.
+func CheckCommand(ctx context.Context, command string) map[string]any {
 	if built := MacBuildWhy(command); built != "" {
 		logLine(fmt.Sprintf("refused compute on the Mac: %.90s -> %s", command, built))
 		return map[string]any{
@@ -378,6 +383,14 @@ func RunCommand(ctx context.Context, command string, timeoutS float64) map[strin
 			"error":   fmt.Sprintf("blocked: %s. This harness runs commands in %s mode; a person has to run this one, or the mode has to be widened before it starts.", why, Mode),
 			"command": command,
 		}
+	}
+	return nil
+}
+
+// RunCommand is the shell tool with the Mac-compute and mode gates.
+func RunCommand(ctx context.Context, command string, timeoutS float64) map[string]any {
+	if refused := CheckCommand(ctx, command); refused != nil {
+		return refused
 	}
 	t := timeoutS
 	if t == 0 {
@@ -444,7 +457,7 @@ func AskT3(ctx context.Context, what, detail string) (map[string]any, error) {
 	if err := os.WriteFile(path, data, 0o644); err != nil {
 		return nil, err
 	}
-	logLine("ask_t3: " + truncateRunes(text, 120))
+	logLine("ask_t3: " + sysutil.TruncateRunes(text, 120))
 	return map[string]any{"ok": true, "request": record, "recorded": path,
 		"note": "T3 has this and the turn ends here. Its result arrives as the next message in this chat; carry on from it."}, nil
 }
@@ -507,7 +520,7 @@ func ListSkills() map[string]any {
 		if err == nil {
 			for _, line := range strings.Split(string(data), "\n") {
 				if strings.HasPrefix(strings.ToLower(line), "description:") {
-					summary = truncateRunes(strings.TrimSpace(strings.SplitN(line, ":", 2)[1]), 180)
+					summary = sysutil.TruncateRunes(strings.TrimSpace(strings.SplitN(line, ":", 2)[1]), 180)
 					break
 				}
 			}
@@ -671,7 +684,7 @@ func NotifyPhone(text, why string) map[string]any {
 			"error": fmt.Sprintf("this process has already sent %d messages; a channel that buzzes constantly gets muted. Say it in the reply instead", PhoneMaxPerRun)}
 	}
 	if why != "" {
-		body += "\n\n(" + truncateRunes(strings.TrimSpace(why), 200) + ")"
+		body += "\n\n(" + sysutil.TruncateRunes(strings.TrimSpace(why), 200) + ")"
 	}
 	got := NotifySend(body)
 	if sent, _ := got["sent"].(bool); sent {
@@ -724,12 +737,12 @@ func StepForYou(ctx context.Context, command, folder, expect, why string) (map[s
 	if err := os.WriteFile(filepath.Join(stepsDir(), ident+".json"), data, 0o644); err != nil {
 		return map[string]any{"ok": false, "ran": false, "error": fmt.Sprintf("the step could not be recorded (%v)", err)}, nil
 	}
-	logLine("step_for_you: " + truncateRunes(command, 90))
+	logLine("step_for_you: " + sysutil.TruncateRunes(command, 90))
 	phone := map[string]any{"sent": false}
 	func() {
 		defer func() { _ = recover() }()
-		phone = NotifyPhone(fmt.Sprintf("Step for you: %s", truncateRunes(command, 120)),
-			truncateRunes(expect, 150))
+		phone = NotifyPhone(fmt.Sprintf("Step for you: %s", sysutil.TruncateRunes(command, 120)),
+			sysutil.TruncateRunes(expect, 150))
 	}()
 	return map[string]any{
 		"ok": true, "ran": false, "id": ident, "step": record, "phone": phone,
@@ -737,13 +750,29 @@ func StepForYou(ctx context.Context, command, folder, expect, why string) (map[s
 	}, nil
 }
 
+var stepIDPattern = regexp.MustCompile(`^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$`)
+
 // StepDone marks a handed-over step done or failed.
 func StepDone(stepID, result string, failed bool) map[string]any {
 	stepID = strings.TrimSpace(stepID)
 	if stepID == "" {
 		return map[string]any{"ok": false, "error": "which step? pass the `step_id` from step_for_you"}
 	}
-	path := filepath.Join(stepsDir(), stepID+".json")
+	if !stepIDPattern.MatchString(stepID) {
+		return map[string]any{"ok": false, "error": fmt.Sprintf("invalid step id %q; pass the id from step_for_you", stepID)}
+	}
+	baseDir, err := realPath(stepsDir())
+	if err != nil {
+		return map[string]any{"ok": false, "error": fmt.Sprintf("step folder could not be resolved (%v)", err)}
+	}
+	candidate := filepath.Join(baseDir, stepID+".json")
+	if fi, err := os.Lstat(candidate); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		return map[string]any{"ok": false, "error": fmt.Sprintf("step %q is a symlink and cannot be marked", stepID)}
+	}
+	path, err := realPath(candidate)
+	if err != nil || path == baseDir || !strings.HasPrefix(path, baseDir+string(filepath.Separator)) {
+		return map[string]any{"ok": false, "error": fmt.Sprintf("step %q resolves outside the steps folder", stepID)}
+	}
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return map[string]any{"ok": false, "error": fmt.Sprintf("no step with id %q; nothing was marked", stepID)}
@@ -758,7 +787,7 @@ func StepDone(stepID, result string, failed bool) map[string]any {
 		record["status"] = "done"
 	}
 	record["doneAt"] = time.Now().Format("2006-01-02T15:04:05")
-	record["result"] = truncateRunes(strings.TrimSpace(result), 4000)
+	record["result"] = sysutil.TruncateRunes(strings.TrimSpace(result), 4000)
 	out, err := json.MarshalIndent(record, "", " ")
 	if err != nil {
 		return map[string]any{"ok": false, "error": fmt.Sprintf("that step could not be updated (%s)", stepID)}
@@ -803,7 +832,12 @@ func WaitingSteps() map[string]any {
 
 // TunnelAsks names the tools that need a human grant from the tunnel side.
 var TunnelAsks = map[string]string{
-	"write_file": "write", "edit_file": "write", "run_command": "run", "box": "run",
+	"write_file":         "write",
+	"edit_file":          "write",
+	"run_command":        "run",
+	"box":                "run",
+	"add_related_folder": "write",
+	"step_done":          "write",
 }
 
 // ToolNames is every tool this server and the in-process hands offer.

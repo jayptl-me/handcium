@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/jayptl-me/handcium/internal/sysutil"
 )
 
 // The receipt: one small file written before the keys move, naming the chat
@@ -74,7 +76,6 @@ func ReceiptPath(siteID, session string) string {
 // Python: a receipt is a courtesy, never a reason to fail a turn.
 func ReceiptWrite(data Receipt, siteID, session string) {
 	target := ReceiptPath(siteID, session)
-	tmp := target + ".tmp"
 	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 		return
 	}
@@ -82,10 +83,7 @@ func ReceiptWrite(data Receipt, siteID, session string) {
 	if err != nil {
 		return
 	}
-	if os.WriteFile(tmp, payload, 0o644) != nil {
-		return
-	}
-	_ = os.Rename(tmp, target)
+	_ = sysutil.WriteFileAtomic(target, payload, 0o644)
 }
 
 // ReceiptClear drops one receipt.

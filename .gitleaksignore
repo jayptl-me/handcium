@@ -1,0 +1,10 @@
+# Verified synthetic test fixtures in git history (not real credentials).
+# handcium/core/redact_test.go tests redaction of a fake AWS key pattern ("AKIA" + "ABCDEFGHIJKLMNOP").
+2fe828ee086b9bd5c2a227ed04fed1668ca6fd90:handcium/core/redact_test.go:aws-access-token:26
+
+# internal/lease/lease_test.go uses a placeholder agent ID ("abc123def456") in unit tests.
+2fe828ee086b9bd5c2a227ed04fed1668ca6fd90:internal/lease/lease_test.go:generic-api-key:100
+2fe828ee086b9bd5c2a227ed04fed1668ca6fd90:internal/lease/lease_test.go:generic-api-key:126
+2fe828ee086b9bd5c2a227ed04fed1668ca6fd90:internal/lease/lease_test.go:generic-api-key:138
+2fe828ee086b9bd5c2a227ed04fed1668ca6fd90:internal/lease/lease_test.go:generic-api-key:152
+2fe828ee086b9bd5c2a227ed04fed1668ca6fd90:internal/lease/lease_test.go:generic-api-key:159

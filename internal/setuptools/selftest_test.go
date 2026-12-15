@@ -1,6 +1,7 @@
 package setuptools
 
 import (
+	"bytes"
 	"fmt"
 	"net"
 	"net/http"
@@ -252,9 +253,15 @@ func (f *fakeDia) call(cmd map[string]any, _ time.Duration) (map[string]any, *Ca
 		return ok(map[string]any{"requests": list})
 	case "body":
 		return ok(map[string]any{"body": "<html>example</html>"})
-	case "create_tab":
+	case "ensure_window":
+		return ok(map[string]any{"windowId": 7})
+	case "claim":
 		f.openedOwnTab = true
-		return ok(map[string]any{"tabId": 2})
+		return ok(map[string]any{"tabId": 2, "windowId": 7, "ours": true, "ownerVerified": true})
+	case "detach":
+		return ok(map[string]any{"detached": []any{2}})
+	case "close_tab":
+		return ok(map[string]any{"closed": 2})
 	case "console":
 		return ok(map[string]any{"entries": []any{
 			map[string]any{"text": "dia-bridge console probe"}}})
@@ -376,5 +383,40 @@ func TestSelftestScreenshotWritten(t *testing.T) {
 	data, err := os.ReadFile(cfg.ScreenshotPath)
 	if err != nil || string(data) != "hello" {
 		t.Fatalf("screenshot = %q err=%v", data, err)
+	}
+}
+
+func TestCannotRunErrorAndSelftestMain(t *testing.T) {
+	cr := &CannotRun{Line: "bridge unreachable", Reason: "without a bridge"}
+	if got := cr.Error(); got != "bridge unreachable" {
+		t.Fatalf("CannotRun.Error() = %q, want %q", got, "bridge unreachable")
+	}
+
+	// Missing token -> exit 1, nothing on stderr.
+	cfg, _ := selftestCfg(t, "http://127.0.0.1:9777")
+	if rc := SelftestMain(nil, cfg); rc != 1 {
+		t.Fatalf("missing token rc=%d, want 1", rc)
+	}
+
+	// Stop error -> exit 1 and stop.Line written to Err.
+	cfg, root := selftestCfg(t, "http://127.0.0.1:9777")
+	writeFile(t, filepath.Join(root, ".bridge-token"), "stub-token\n")
+	cfg.Call = func(cmd map[string]any, timeout time.Duration) (map[string]any, *CannotRun) {
+		return nil, &CannotRun{Line: "bridge down line", Reason: "without a bridge"}
+	}
+	if rc := SelftestMain(nil, cfg); rc != 1 {
+		t.Fatalf("stop error rc=%d, want 1", rc)
+	}
+	if !strings.Contains(cfg.Err.(*bytes.Buffer).String(), "bridge down line") {
+		t.Fatalf("expected stop.Line on stderr, got: %q", cfg.Err.(*bytes.Buffer).String())
+	}
+
+	// Full green run -> exit 0.
+	cfg, root = selftestCfg(t, "http://127.0.0.1:9777")
+	writeFile(t, filepath.Join(root, ".bridge-token"), "stub-token\n")
+	cfg.Call = (&fakeDia{fetchValue: 200, requests: requestsOK}).call
+	cfg.ScreenshotPath = filepath.Join(t.TempDir(), "shot.png")
+	if rc := SelftestMain(nil, cfg); rc != 0 {
+		t.Fatalf("green SelftestMain rc=%d, want 0\nout:\n%s", rc, outText(cfg))
 	}
 }
