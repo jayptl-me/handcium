@@ -234,10 +234,13 @@ func (s *Server) bridge(cmd map[string]any, timeout float64) (map[string]any, er
 		return nil, err
 	}
 	switch cmd["type"] {
-	case "claim", "ensure_window":
-		s.releaseOnExit = true
 	case "release":
 		s.releaseOnExit = false
+	default:
+		// Any owner-stamped command means this session touched the browser,
+		// so spec 2.7 owes it exactly one release on exit. 27ebb16 narrowed
+		// this to claim/ensure_window, silently dropping read-only sessions.
+		s.releaseOnExit = true
 	}
 	resp, err := localClient(time.Duration(timeout+10) * time.Second).Do(req)
 	if err != nil {
