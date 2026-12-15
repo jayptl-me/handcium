@@ -65,7 +65,7 @@ func runModels(args []string) int {
 		// background does not render its picker (the same wake the turn
 		// flow does after Open). Closing it right after keeps Jay's
 		// browser as it was, apart from the second it takes to read.
-		_, _ = tabdriver.Call("activate_tab", map[string]any{"tabId": tab.ID})
+		_, _ = tabdriver.Call("activate_tab", map[string]any{"agent": tab.Owner, "tabId": tab.ID, "requireOwner": true})
 		models.AwaitComposer(tab, desc.Composer, models.PickerWait)
 		entries, complete, err := models.RefreshSite(tab, site)
 		// Close only this tab. Release is the pre-owner legacy path and

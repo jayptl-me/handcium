@@ -95,6 +95,9 @@ func toInt(v any) int {
 	}
 }
 
+// detachProcess keeps the pre-sysutil name working for callers and tests.
+func detachProcess(cmd *exec.Cmd) { sysutil.DetachProcess(cmd) }
+
 // tabWrap adapts tabdriver.Tab to turn.Tab.
 type tabWrap struct{ t *tabdriver.Tab }
 
@@ -136,46 +139,23 @@ func (w *tabWrap) Reload(ctx context.Context) error {
 
 func (w *tabWrap) Close() error { return mapErr(w.t.Close()) }
 
-// driverWrap adapts tabdriver calls to turn.Driver.
-type driverWrap struct{}
+// Each logical ACP session gets its own immutable driver, including when
+// several sessions share a server process.
+type driverWrap struct{ owner string }
 
-func (driverWrap) EnsureWindow(ctx context.Context) (int, error) {
+func (d driverWrap) EnsureWindow(ctx context.Context) (int, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
-	v, err := tabdriver.Call("ensure_window", nil)
-	if err != nil {
-		return 0, mapErr(err)
-	}
-	if m, ok := v.(map[string]any); ok {
-		return toInt(m["windowId"]), nil
-	}
-	return 0, nil
+	win, err := tabdriver.EnsureWindow(d.owner)
+	return win, mapErr(err)
 }
 
-func (driverWrap) Claim(ctx context.Context, url string, active bool, windowID int) (turn.Tab, int, error) {
+func (d driverWrap) Claim(ctx context.Context, url string, active bool, windowID int) (turn.Tab, int, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, 0, err
 	}
-	if windowID != 0 {
-		args := map[string]any{"type": "claim", "active": active, "windowId": windowID}
-		if url != "" {
-			args["url"] = url
-		}
-		v, err := tabdriver.Call("claim", args)
-		if err != nil {
-			return nil, 0, mapErr(err)
-		}
-		m, _ := v.(map[string]any)
-		tb := &tabdriver.Tab{ID: toInt(m["tabId"])}
-		if w := toInt(m["windowId"]); w != 0 {
-			tb.WindowID = &w
-		} else {
-			tb.WindowID = &windowID
-		}
-		return &tabWrap{tb}, *tb.WindowID, nil
-	}
-	tb, err := tabdriver.Claim(url, active)
+	tb, err := tabdriver.ClaimFor(d.owner, url, active, windowID)
 	if err != nil {
 		return nil, 0, mapErr(err)
 	}
@@ -186,38 +166,56 @@ func (driverWrap) Claim(ctx context.Context, url string, active bool, windowID i
 	return &tabWrap{tb}, win, nil
 }
 
-func (driverWrap) ActivateTab(ctx context.Context, tabID int) error {
+func (d driverWrap) ActivateTab(ctx context.Context, tabID int) error {
+	if d.owner == "" || tabID <= 0 {
+		return errors.New("cannot activate without an owned tab")
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	_, err := tabdriver.Call("activate_tab", map[string]any{"tabId": tabID})
-	return mapErr(err)
+	v, err := tabdriver.Call("activate_tab", map[string]any{"agent": d.owner, "tabId": tabID, "requireOwner": true})
+	if err != nil {
+		return mapErr(err)
+	}
+	m, _ := v.(map[string]any)
+	if id, ok := tabdriver.Count(m["tabId"]); !ok || id != tabID {
+		return errors.New("extension did not confirm activation of this tab")
+	}
+	return nil
 }
 
-func (driverWrap) Attach(ctx context.Context, tabID int) (turn.Tab, error) {
+func (d driverWrap) Attach(ctx context.Context, tabID int) (turn.Tab, error) {
+	if d.owner == "" || tabID <= 0 {
+		return nil, errors.New("cannot attach without an owned tab")
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if _, err := tabdriver.Call("attach", map[string]any{"tabId": tabID}); err != nil {
+	v, err := tabdriver.Call("attach", map[string]any{"agent": d.owner, "tabId": tabID, "requireOwner": true})
+	if err != nil {
 		return nil, mapErr(err)
 	}
-	return &tabWrap{&tabdriver.Tab{ID: tabID}}, nil
+	m, _ := v.(map[string]any)
+	if id, ok := tabdriver.Count(m["tabId"]); !ok || id != tabID || m["ownerVerified"] != true {
+		return nil, errors.New("extension did not verify this session's tab")
+	}
+	return &tabWrap{&tabdriver.Tab{ID: tabID, Owner: d.owner}}, nil
 }
 
-func (driverWrap) CloseTab(ctx context.Context, tabID int) error {
+func (d driverWrap) CloseTab(ctx context.Context, tabID int) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	_, err := tabdriver.Call("close_tab", map[string]any{"tabId": tabID})
-	return mapErr(err)
+	return mapErr((&tabdriver.Tab{ID: tabID, Owner: d.owner}).CloseOwned())
 }
 
 func (driverWrap) TidyWindows(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	_, err := tabdriver.Call("tidy_windows", nil)
-	return mapErr(err)
+	// close_tab handles the last owned tab. A global sweep is not scoped
+	// to this conversation, even when it carries our owner ID.
+	return nil
 }
 
 // modelsTab adapts turn.Tab to models.Tab (parsed JS values, real CDP).
@@ -315,7 +313,7 @@ func statePathOf() string {
 func runAgent(ctx context.Context) error {
 	srv := agent.NewServer(os.Stdout)
 	srv.StatePath = statePathOf()
-	srv.Driver = driverWrap{}
+	srv.DriverForOwner = func(owner string) turn.Driver { return driverWrap{owner: owner} }
 	srv.Catalog = func(site string) []agent.Model {
 		entries := models.Catalog(site)
 		out := make([]agent.Model, len(entries))
@@ -331,13 +329,6 @@ func runAgent(ctx context.Context) error {
 		}
 		r := models.Switch(slug, modelsTab{tab: tab, ctx: ctx}, site)
 		return agent.SwitchResult{Applied: r.Applied, Truth: r.Truth, Reason: r.Why, Label: r.Page}
-	}
-	srv.AttachTab = func(ctx context.Context, tabID int) (turn.Tab, bool) {
-		t, err := driverWrap{}.Attach(ctx, tabID)
-		return t, err == nil
-	}
-	srv.CloseTabByID = func(ctx context.Context, tabID int) error {
-		return driverWrap{}.CloseTab(ctx, tabID)
 	}
 	srv.BridgeStatus = func() string {
 		return tabdriver.HealthState(tabdriver.Health())

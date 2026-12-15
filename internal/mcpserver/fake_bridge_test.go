@@ -5,13 +5,15 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"sync"
 	"testing"
 
+	"github.com/jayptl-me/handcium/internal/lease"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-// recordedRequest captures a single POST /request received by mockBridge.
+// recordedRequest captures a single scoped POST received by mockBridge.
 type recordedRequest struct {
 	Cmd     map[string]any
 	Timeout float64
@@ -58,7 +60,7 @@ func newMockBridge(t *testing.T) *mockBridge {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", mb.handleHealth)
-	mux.HandleFunc("/request", mb.handleRequest)
+	mux.HandleFunc(lease.ScopedPath, mb.handleRequest)
 
 	mb.Server = httptest.NewServer(mux)
 	t.Cleanup(mb.Close)
@@ -87,6 +89,7 @@ func (mb *mockBridge) handleRequest(w http.ResponseWriter, r *http.Request) {
 		Timeout float64        `json:"timeout"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&payload)
+	payload.Cmd = unwrapScopedCmd(payload.Cmd)
 
 	rec := recordedRequest{
 		Cmd:     payload.Cmd,
@@ -118,42 +121,156 @@ func (mb *mockBridge) handleRequest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-
-	if cmdType == "cdp" && cdpFn != nil {
+	var resp map[string]any
+	switch {
+	case cmdType == "cdp" && cdpFn != nil:
 		params, _ := payload.Cmd["params"].(map[string]any)
-		resp := cdpFn(params)
+		resp = cdpFn(params)
 		if resp == nil {
 			resp = map[string]any{"ok": true, "result": map[string]any{}}
 		}
-		_ = json.NewEncoder(w).Encode(resp)
-		return
-	}
-	if cmdFn != nil {
-		resp := cmdFn(payload.Cmd)
+	case cmdFn != nil:
+		resp = cmdFn(payload.Cmd)
 		if resp == nil {
-			resp = map[string]any{"ok": true, "result": nil}
+			resp = map[string]any{"ok": true, "result": map[string]any{}}
 		}
-		_ = json.NewEncoder(w).Encode(resp)
-		return
-	}
-
-	switch cmdType {
-	case "list_tabs":
-		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": tabs})
-	case "snapshot":
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"ok": true,
-			"result": map[string]any{
-				"count":    len(elems),
-				"elements": elems,
-			},
-		})
-	case "cdp":
-		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": map[string]any{}})
 	default:
-		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": nil})
+		switch cmdType {
+		case "list_tabs":
+			resp = map[string]any{"ok": true, "result": tabs}
+		case "snapshot":
+			resp = map[string]any{
+				"ok": true,
+				"result": map[string]any{
+					"count":    len(elems),
+					"elements": elems,
+				},
+			}
+		case "cdp":
+			resp = map[string]any{"ok": true, "result": map[string]any{}}
+		default:
+			resp = map[string]any{"ok": true, "result": map[string]any{}}
+		}
 	}
+	scopedReply(w, payload.Cmd, resp)
+}
+
+// scopedReply wraps a legacy plain-protocol reply in the scoped receipt
+// envelope the merged server requires, enriching the result with the
+// confirmations its post-checks demand (set only when the handler left
+// them unset, so handlers can still simulate unconfirmed replies).
+func scopedReply(w http.ResponseWriter, cmd, resp map[string]any) {
+	out := map[string]any{
+		"id":             scopedReceiptID,
+		"lease":          1,
+		"scopedProtocol": lease.ScopedProtocol,
+	}
+	if ok, _ := resp["ok"].(bool); ok {
+		out["ok"] = true
+		out["result"] = enrichScopedResult(cmd, resp["result"])
+	} else {
+		out["ok"] = false
+		if v, has := resp["error"]; has {
+			out["error"] = v
+		}
+		if v, has := resp["result"]; has {
+			out["result"] = v
+		}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(out)
+}
+
+const scopedReceiptID = "012345abcdef"
+
+func unwrapScopedCmd(cmd map[string]any) map[string]any {
+	if cmd["type"] == lease.ScopedProtocol {
+		if inner, ok := cmd["command"].(map[string]any); ok {
+			return inner
+		}
+	}
+	return cmd
+}
+
+func enrichScopedResult(cmd map[string]any, result any) any {
+	setIfMissing := func(m map[string]any, key string, v any) {
+		if _, has := m[key]; !has {
+			m[key] = v
+		}
+	}
+	switch strAny(cmd["type"]) {
+	case "list_tabs":
+		switch tabs := result.(type) {
+		case []any:
+			for _, t := range tabs {
+				if m, ok := t.(map[string]any); ok {
+					setIfMissing(m, "ours", true)
+					setIfMissing(m, "ownerVerified", true)
+				}
+			}
+		case []map[string]any:
+			for _, m := range tabs {
+				setIfMissing(m, "ours", true)
+				setIfMissing(m, "ownerVerified", true)
+			}
+		}
+		return result
+	}
+	m, ok := result.(map[string]any)
+	if !ok {
+		if cmd["type"] == "claim" || cmd["type"] == "ensure_window" || cmd["type"] == "release" {
+			m = map[string]any{}
+		} else {
+			return result
+		}
+	}
+	switch strAny(cmd["type"]) {
+	case "status":
+		m["scopedProtocol"] = lease.ScopedProtocol
+		m["scopedBrowserCommands"] = true
+		setIfMissing(m, "build", "test")
+	case "attach":
+		setIfMissing(m, "tabId", cmd["tabId"])
+		setIfMissing(m, "ownerVerified", true)
+	case "activate_tab":
+		setIfMissing(m, "tabId", cmd["tabId"])
+	case "snapshot":
+		setIfMissing(m, "tabId", cmd["tabId"])
+		setIfMissing(m, "ownerVerified", true)
+		setIfMissing(m, "snapshotId", scopedReceiptID)
+	case "screenshot", "uid_click", "uid_hover", "uid_fill":
+		setIfMissing(m, "tabId", cmd["tabId"])
+		setIfMissing(m, "ownerVerified", true)
+		if v, has := cmd["snapshotId"]; has {
+			setIfMissing(m, "snapshotId", v)
+		}
+		if v, has := cmd["backendNodeId"]; has {
+			setIfMissing(m, "backendNodeId", v)
+		}
+	case "close_tab":
+		setIfMissing(m, "closed", cmd["tabId"])
+	case "detach":
+		setIfMissing(m, "detached", []any{cmd["tabId"]})
+		setIfMissing(m, "failedToDetach", []any{})
+	case "ensure_window":
+		setIfMissing(m, "windowId", 10)
+	case "claim":
+		// Only enrich a claim the handler actually opened: inventing a
+		// tabId here would mask the unconfirmed-claim refusal.
+		if _, has := m["tabId"]; has {
+			setIfMissing(m, "windowId", cmd["windowId"])
+			setIfMissing(m, "ours", true)
+			setIfMissing(m, "ownerVerified", true)
+		}
+	case "release":
+		for _, f := range []string{"closed", "detached", "failedToClose", "failedToDetach", "unattributed"} {
+			setIfMissing(m, f, []any{})
+		}
+		if _, has := cmd["windowId"]; has {
+			setIfMissing(m, "windowRemoved", true)
+		}
+	}
+	return m
 }
 
 func (mb *mockBridge) setHealth(status int, body map[string]any) {
@@ -239,6 +356,12 @@ func cdpOK(payload map[string]any) map[string]any {
 
 func newTestServer(t *testing.T, mb *mockBridge) *Server {
 	t.Helper()
+	if os.Getenv("DIA_BRIDGE_TOKEN") == "" {
+		t.Setenv("DIA_BRIDGE_TOKEN", "test-token")
+	}
+	if os.Getenv("DIA_WAKE") == "" {
+		t.Setenv("DIA_WAKE", "0")
+	}
 	s := New()
 	s.bridgeURL = mb.URL
 	s.spawnBridge = func() {}
