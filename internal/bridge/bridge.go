@@ -1060,14 +1060,18 @@ func (s *Server) doPost(w http.ResponseWriter, r *http.Request) {
 	if strings.HasPrefix(path, "/report") {
 		s.mu.Lock()
 		s.events = append(s.events, payload)
+		if len(s.events) > 50 {
+			copy(s.events, s.events[len(s.events)-50:])
+			for i := 50; i < len(s.events); i++ {
+				s.events[i] = nil
+			}
+			s.events = s.events[:50]
+		}
 		s.mu.Unlock()
 		if s.cfg.OnEvent != nil {
 			s.cfg.OnEvent(payload)
 		} else {
-			text := string(marshalJSON(payload))
-			if len(text) > 200 {
-				text = text[:200]
-			}
+			text := truncate(string(marshalJSON(payload)), 200)
 			fmt.Fprintf(s.cfg.Out, "[event] %s\n", text)
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
@@ -1111,7 +1115,7 @@ func (s *Server) doPost(w http.ResponseWriter, r *http.Request) {
 				writeJSON(w, http.StatusBadRequest, scopedFailure("scoped timeout outside the bridge deadline"))
 				return
 			}
-			if ok && f != 0 {
+			if ok && f > 0 {
 				timeout = time.Duration(f * float64(time.Second))
 			}
 		}
