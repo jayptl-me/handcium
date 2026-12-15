@@ -12,7 +12,6 @@ package mcpserver
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -521,7 +520,7 @@ func (s *Server) usePage(pageID *int64) (int64, error) {
 	if pageID != nil {
 		if _, has := pages[*pageID]; !has {
 			return 0, fmt.Errorf("unknown pageId %d: that page is closed or was never opened. "+
-				"Call list_pages for the current ids.", *pageID)
+				"Call list_pages for the current ids", *pageID)
 		}
 	}
 	var pid int64
@@ -644,7 +643,7 @@ func (s *Server) useUIDPage(requested *int64, uid string) (int64, int64, error) 
 func (s *Server) uidNode(uid string) (int64, error) {
 	backend, has := s.uids[uid]
 	if !has {
-		return 0, fmt.Errorf("unknown uid %q. Call take_snapshot first and use a uid from it.", uid)
+		return 0, fmt.Errorf("unknown uid %q. Call take_snapshot first and use a uid from it", uid)
 	}
 	return backend, nil
 }
@@ -852,7 +851,7 @@ func (s *Server) snapshotText(pageID int64) (string, error) {
 }
 
 func unsupported(what, why, alternative string) error {
-	return fmt.Errorf("%s is not available when driving Dia. %s Use %s instead.", what, why, alternative)
+	return fmt.Errorf("%s is not available when driving Dia. %s Use %s instead", what, why, alternative)
 }
 
 // num clamps a caller number like run-limits.js; non-numbers take the default.
@@ -953,6 +952,3 @@ func maxF(xs []float64) float64 {
 	}
 	return m
 }
-
-var _ = base64.StdEncoding
-var _ = context.Background
