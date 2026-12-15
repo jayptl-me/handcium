@@ -16,9 +16,21 @@
 // The map is deliberately NOT persisted. An agent id dies with its process, and a stale
 // owner stored across a reload would let a new process release a tab it never opened. The
 // reload's leftovers are re-owned at worker start instead, under the reserved `RECOVERED_OWNER`
-// (`adoptUnattributed` below) - a claim that lets a caller clear them deliberately (the legacy
-// agentless release, or an identified release that asks with `includeRecovered`) while no live
-// agent's plain release ever closes a tab it did not claim.
+// (`adoptUnattributed` below). The legacy selector is kept for offline probes. A recovered
+// tab is not proof of ownership: the live bridge reports it but does not act on it.
+
+/** Check the caller before using any legacy selector, including in nested batches. */
+export function requireCleanupAgent(agent) {
+  if (typeof agent !== 'string' || !agent.trim() || agent === RECOVERED_OWNER) {
+    throw new Error('cleanup requires a named live agent');
+  }
+}
+
+/** Both records must still agree at the instant the operation is dispatched. */
+export function ownsLiveTab(ownedTabs, owners, agent, tabId) {
+  requireCleanupAgent(agent);
+  return Number.isSafeInteger(tabId) && tabId >= 0 && ownedTabs.has(tabId) && owners.get(tabId) === agent;
+}
 
 /**
  * The agent that claimed this tab now owns it. The last claim wins: a tab id is reused by the
@@ -35,7 +47,8 @@ export function recordOwner(owners, tabId, agent) {
 }
 
 /**
- * The tab ids a release may close, as an array.
+ * Legacy candidate selector, NOT authority to close. The live bridge checks ownsLiveTab
+ * again before touching a candidate. The following describes only the selector.
  *
  * With an agent: only the tabs that agent owns. Another agent's tab, and a tab no one owns
  * (one opened before this change, or by `create_tab`), are left alone - the recovery for
@@ -71,9 +84,7 @@ export function dropOwner(owners, tabId) {
  *
  * `owners` is deliberately not persisted, so a worker restart empties it while the union is
  * restored from storage: every tab a live process claimed before the restart is ours and owned
- * by nobody. Re-owning those under this id is what lets them be released later - the legacy
- * (agentless) release, an identified release that explicitly passes `includeRecovered`, or a
- * person closes them; a plain release by a live agent reports them instead of closing them. The
+ * by nobody. Re-owning those under this id lets the bridge report them for manual review. The
  * id is not a name a caller may claim: `recordOwner` refuses it, so no process can make itself
  * the owner of every leftover and sweep them by accident.
  */
@@ -89,7 +100,7 @@ export const RECOVERED_OWNER = 'recovered';
  * nothing, so the caller believes it cleaned up and two tabs stay open (measured: run 1 of
  * `logs/read-race-ext-live.log`, `A=[] B=[]`, two tabs left).
  *
- * This is a *report*, never a close: the caller learns which ids it must close by name, and the
+ * This is a *report*, never a close: the caller learns which ids need manual review, and the
  * refusal property is untouched. A tab owned by a different agent is attributed, not unattributed,
  * and is never listed here. A `recovered` tab is listed because its owner died with the previous
  * worker: a plain release never closes it, and staying silent about it would bring the measured
