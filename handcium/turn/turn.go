@@ -141,7 +141,7 @@ type Tab interface {
 }
 
 // Driver opens tabs. Adapter needed from handcium/tabdriver: Claim opens
-// a tab we own (in windowID when non-zero) and returns it with its window;
+// a tab we own in a positive managed window ID and returns it with its window;
 // Attach reattaches to a known tab id, erroring ErrTabClosed when gone;
 // CloseTab closes one tab; TidyWindows removes empty shells we own.
 type Driver interface {
@@ -310,32 +310,34 @@ func siteOrDefault(site *sites.Site) *sites.Site {
 	return s
 }
 
-// Open is a brand-new chat in a tab we own, in the harness's one agent
-// window: shown once, unfocused, which is the only thing that stops Dia
-// parking it forever. Falls back to a plain claim when the window dance
-// fails.
+// Open is a brand-new chat in a tab we own, in this session's leased
+// window (one window per helper, cap 2, allocated by the extension):
+// shown once, unfocused, which is the only thing that stops Dia
+// parking it forever. No fallback: a claim can run even if its answer is lost,
+// and omitting the window would target the user's current browser window.
 func Open(ctx context.Context, driver Driver, site *sites.Site, session string, active bool) (*Conversation, error) {
 	site = siteOrDefault(site)
 	if driver == nil {
 		return nil, turnErr("no tab driver wired")
 	}
-	var tab Tab
 	win, err := driver.EnsureWindow(ctx)
-	if err == nil {
-		made, _, cerr := driver.Claim(ctx, site.Home, active, win)
-		if cerr == nil && made != nil {
-			tab = made
-			if !active {
-				_ = driver.ActivateTab(ctx, tab.ID())
-			}
-		}
+	if err != nil {
+		return nil, err
 	}
-	if tab == nil {
-		made, _, err := driver.Claim(ctx, site.Home, active, 0)
-		if err != nil {
+	if win <= 0 {
+		return nil, turnErr("no managed window was confirmed")
+	}
+	tab, claimedWin, err := driver.Claim(ctx, site.Home, active, win)
+	if err != nil {
+		return nil, err
+	}
+	if tab == nil || tab.ID() <= 0 || claimedWin != win {
+		return nil, turnErr("claim did not confirm a tab in the managed window")
+	}
+	if !active {
+		if err := driver.ActivateTab(ctx, tab.ID()); err != nil {
 			return nil, err
 		}
-		tab = made
 	}
 	conv := &Conversation{Tab: tab, Site: site, Session: session, Driver: driver}
 	if err := conv.Boot(ctx, 0); err != nil {
