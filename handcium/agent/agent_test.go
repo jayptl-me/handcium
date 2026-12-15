@@ -747,9 +747,11 @@ type stubTabDriver struct {
 	closeErr  error
 }
 
-func (d *stubTabDriver) EnsureWindow(context.Context) (int, error)                      { return 1, nil }
-func (d *stubTabDriver) Claim(context.Context, string, bool, int) (turn.Tab, int, error) { return fakeTab{}, 1, nil }
-func (d *stubTabDriver) ActivateTab(context.Context, int) error                         { return nil }
+func (d *stubTabDriver) EnsureWindow(context.Context) (int, error) { return 1, nil }
+func (d *stubTabDriver) Claim(context.Context, string, bool, int) (turn.Tab, int, error) {
+	return fakeTab{}, 1, nil
+}
+func (d *stubTabDriver) ActivateTab(context.Context, int) error { return nil }
 func (d *stubTabDriver) Attach(context.Context, int) (turn.Tab, error) {
 	return d.attachTab, d.attachErr
 }
@@ -839,10 +841,10 @@ func TestAttachTabAndCloseTabByID(t *testing.T) {
 
 	t.Run("no hooks or driver", func(t *testing.T) {
 		srv := NewServer(&syncBuffer{})
-		if tab, ok := srv.attachTab(ctx, 11); ok || tab != nil {
+		if tab, ok := srv.attachTab(ctx, 11, nil); ok || tab != nil {
 			t.Fatalf("attachTab without driver = (%v, %v), want (nil, false)", tab, ok)
 		}
-		if err := srv.closeTabByID(ctx, 11); err == nil || !strings.Contains(err.Error(), "no tab driver wired") {
+		if err := srv.closeTabByID(ctx, 11, nil); err == nil || !strings.Contains(err.Error(), "no tab driver wired") {
 			t.Fatalf("closeTabByID without driver = %v, want no tab driver wired", err)
 		}
 	})
@@ -852,16 +854,16 @@ func TestAttachTabAndCloseTabByID(t *testing.T) {
 		srv := NewServer(&syncBuffer{})
 		srv.Driver = drv
 
-		tab, ok := srv.attachTab(ctx, 12)
+		tab, ok := srv.attachTab(ctx, 12, drv)
 		if !ok || tab == nil || tab.ID() != 9 {
 			t.Fatalf("attachTab via driver = (%v, %v), want fakeTab", tab, ok)
 		}
 		drv.attachErr = errors.New("gone")
-		if tab, ok := srv.attachTab(ctx, 12); ok || tab != nil {
+		if tab, ok := srv.attachTab(ctx, 12, drv); ok || tab != nil {
 			t.Fatalf("attachTab on driver error = (%v, %v), want (nil, false)", tab, ok)
 		}
 
-		if err := srv.closeTabByID(ctx, 12); err != nil {
+		if err := srv.closeTabByID(ctx, 12, drv); err != nil {
 			t.Fatalf("closeTabByID via driver = %v, want nil", err)
 		}
 		if len(drv.closedIDs) != 1 || drv.closedIDs[0] != 12 {
@@ -880,10 +882,10 @@ func TestAttachTabAndCloseTabByID(t *testing.T) {
 			}
 			return nil
 		}
-		if tab, ok := srv.attachTab(ctx, 42); !ok || tab == nil {
+		if tab, ok := srv.attachTab(ctx, 42, nil); !ok || tab == nil {
 			t.Fatalf("attachTab hook = (%v, %v), want (fakeTab, true)", tab, ok)
 		}
-		if err := srv.closeTabByID(ctx, 42); err != nil {
+		if err := srv.closeTabByID(ctx, 42, nil); err != nil {
 			t.Fatalf("closeTabByID hook = %v, want nil", err)
 		}
 	})
