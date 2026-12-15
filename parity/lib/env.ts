@@ -41,7 +41,7 @@ export class Rig {
   }
 
   env(extra: Record<string, string> = {}): Record<string, string | undefined> {
-    return { ...process.env, DIA_BRIDGE_TOKEN_PATH: this.tokenPath, DIA_BRIDGE_URL: BASE, DIA_WAKE: "0", ...extra };
+    return { ...process.env, DIA_BRIDGE_TOKEN_PATH: this.tokenPath, DIA_BRIDGE_TOKEN_FILE: this.tokenPath, DIA_BRIDGE_URL: BASE, DIA_WAKE: "0", ...extra };
   }
 
   async startBridge(extra: Record<string, string> = {}) {
