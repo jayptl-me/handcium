@@ -139,6 +139,6 @@ test("wiring: background.js uses url-guard helpers across navigation, listing, a
   // Listing and attach use the guard helpers with explicit allowFile opt-in.
   expect(BACKGROUND).toContain("isAttachableTabUrl(tab.url, OUR_ORIGIN, opts)");
   expect(BACKGROUND).toContain("isListableTabUrl(t.url, { allowFile })");
-  expect(BACKGROUND).toContain("await attach(tabId, { allowFile })");
-  expect(BACKGROUND).toContain("await attach(cmd.tabId, { allowFile: cmd.allowFile === true })");
+  expect(BACKGROUND).toContain("await attach(tabId, verifyOwner ? cmd.agent : null, { allowFile })");
+  expect(BACKGROUND).toContain("await attach(cmd.tabId, verifyOwner ? cmd.agent : null, { allowFile: cmd.allowFile === true })");
 });

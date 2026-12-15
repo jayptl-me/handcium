@@ -140,7 +140,10 @@ test("the sweep is wired to the predicate, not to a copy of the old regex", () =
   expect(src).toContain("navigator.userAgent || '') ? 'dia' : 'chromium'");
   // Windows are born with our shell page, not about:blank, so a crash leaves evidence.
   expect(src).toContain("const SHELL_URL = chrome.runtime.getURL('shell.html');");
-  expect(src.match(/const targetUrl = cmd\.url \? validateWebUrl\(cmd\.url, '[^']+'\) : SHELL_URL;/g)?.length).toBe(3);
+  // 3 validated targetUrl sites (covering claim, unscoped + scoped ensure_window, unscoped + scoped new_window)
+  // plus create_tab => 6 `url: targetUrl,` sites total.
+  expect(src.match(/cmd\.url \? validateWebUrl\(cmd\.url, '[^']+'\) : SHELL_URL/g)?.length).toBe(3);
+  expect(src.match(/url: targetUrl,/g)?.length).toBe(6);
   expect(src).toContain("url: SHELL_URL, focused: false,");
   // The one inline web regex that used to define "empty" is gone from the tidy path.
   expect(src).not.toMatch(/const empty = tabs\.every\(\(t\) => \{\s*const u = t\.url/);
