@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"strings"
 	"time"
@@ -22,6 +23,7 @@ func Run(ctx context.Context) error {
 
 func runWithTransport(ctx context.Context, s *Server, transport mcp.Transport) error {
 	defer lease.RunExit()
+	defer s.closeOnExit()
 	srv := mcp.NewServer(&mcp.Implementation{Name: serverName, Version: serverVersion},
 		&mcp.ServerOptions{Instructions: instructions})
 	s.register(srv)
@@ -54,7 +56,7 @@ func (s *Server) snapshotSuffix(pageID int64, include bool) (string, error) {
 
 func (s *Server) register(srv *mcp.Server) {
 	// --- pages ---
-	mcp.AddTool(srv, &mcp.Tool{Name: "list_pages", Description: "List the open pages in Dia.\n\nEach line is `pageId: title (url)`. Pass the pageId to the other tools."},
+	mcp.AddTool(srv, &mcp.Tool{Name: "list_pages", Description: "List only tabs verified as owned by this MCP session.\n\nEach line is `pageId: title (url)`. Pass the pageId to the other tools."},
 		s.textTool(func() (string, error) { return s.pagesText() }))
 
 	mcp.AddTool(srv, &mcp.Tool{Name: "new_page", Description: "Open a URL in a new tab and switch to it."},
@@ -100,7 +102,7 @@ func (s *Server) register(srv *mcp.Server) {
 			return textResult(out), nil, nil
 		})
 
-	mcp.AddTool(srv, &mcp.Tool{Name: "take_snapshot", Description: "Capture the page as a list of elements with uids.\n\nUse the returned uids with click, fill, hover, upload_file and get_css_styles."},
+	mcp.AddTool(srv, &mcp.Tool{Name: "take_snapshot", Description: "Capture this page as a list of elements. Use its fresh uids for click, hover, fill, fill_form or take_screenshot. Refresh after an action or navigation."},
 		func(_ context.Context, _ *mcp.CallToolRequest, in snapshotIn) (*mcp.CallToolResult, any, error) {
 			s.mu.Lock()
 			defer s.mu.Unlock()
@@ -132,7 +134,7 @@ func (s *Server) register(srv *mcp.Server) {
 			return textResult(out), nil, nil
 		})
 
-	mcp.AddTool(srv, &mcp.Tool{Name: "fill", Description: "Type into an input, textarea, or contenteditable element."},
+	mcp.AddTool(srv, &mcp.Tool{Name: "fill", Description: "Fill one non-sensitive visible text/search input or textarea from a fresh snapshot."},
 		func(_ context.Context, _ *mcp.CallToolRequest, in fillIn) (*mcp.CallToolResult, any, error) {
 			s.mu.Lock()
 			defer s.mu.Unlock()
@@ -143,7 +145,7 @@ func (s *Server) register(srv *mcp.Server) {
 			return textResult(out), nil, nil
 		})
 
-	mcp.AddTool(srv, &mcp.Tool{Name: "fill_form", Description: "Fill several fields in one call."},
+	mcp.AddTool(srv, &mcp.Tool{Name: "fill_form", Description: "Fill 1–32 non-sensitive visible text/search fields on one page, from a fresh snapshot. Values are never echoed."},
 		func(_ context.Context, _ *mcp.CallToolRequest, in fillFormIn) (*mcp.CallToolResult, any, error) {
 			s.mu.Lock()
 			defer s.mu.Unlock()
@@ -154,42 +156,18 @@ func (s *Server) register(srv *mcp.Server) {
 			return textResult(out), nil, nil
 		})
 
-	mcp.AddTool(srv, &mcp.Tool{Name: "hover", Description: "Move the mouse over an element."},
+	mcp.AddTool(srv, &mcp.Tool{Name: "hover", Description: "Dispatch a hover on a visible element from a fresh snapshot."},
 		func(_ context.Context, _ *mcp.CallToolRequest, in hoverIn) (*mcp.CallToolResult, any, error) {
 			s.mu.Lock()
 			defer s.mu.Unlock()
-			pid, err := s.usePage(in.PageID)
-			if err != nil {
-				return nil, nil, err
-			}
-			backend, err := s.uidNode(in.UID)
-			if err != nil {
-				return nil, nil, err
-			}
-			b, err := s.elemBox(backend)
-			if err != nil {
-				return nil, nil, err
-			}
-			if err := s.mouse("mouseMoved", b.X, b.Y, "", 0); err != nil {
-				return nil, nil, err
-			}
-			suf, err := s.snapshotSuffix(pid, in.IncludeSnapshot)
-			if err != nil {
-				return nil, nil, err
-			}
-			return textResult(fmt.Sprintf("hovered uid=%s%s", in.UID, nl2(suf))), nil, nil
-		})
-
-	mcp.AddTool(srv, &mcp.Tool{Name: "drag", Description: "Drag one element onto another."},
-		func(_ context.Context, _ *mcp.CallToolRequest, in dragIn) (*mcp.CallToolResult, any, error) {
-			s.mu.Lock()
-			defer s.mu.Unlock()
-			out, err := s.drag(in)
+			out, err := s.hover(in)
 			if err != nil {
 				return nil, nil, err
 			}
 			return textResult(out), nil, nil
 		})
+
+	mcp.AddTool(srv, &mcp.Tool{Name: "drag", Description: "Unavailable: a canceled drag cannot guarantee mouse-button release."}, refuseGlobal[dragIn])
 
 	mcp.AddTool(srv, &mcp.Tool{Name: "press_key", Description: "Press a key or a combination like Control+A."},
 		func(_ context.Context, _ *mcp.CallToolRequest, in pressKeyIn) (*mcp.CallToolResult, any, error) {
@@ -349,7 +327,7 @@ type typeTextIn struct {
 type evaluateIn struct {
 	PageID   *int64  `json:"pageId,omitempty" jsonschema:"Page to evaluate in"`
 	Function string  `json:"function,omitempty" jsonschema:"Function to call, for example () => document.title"`
-	Args     []any   `json:"args,omitempty" jsonschema:"Arguments, either plain values or objects with a uid key"`
+	Args     []any   `json:"args,omitempty" jsonschema:"Arguments as plain JSON values"`
 	FilePath *string `json:"filePath,omitempty" jsonschema:"Write the JSON result here instead of returning it"`
 }
 
@@ -367,12 +345,11 @@ func (s *Server) newPage(in newPageIn) (string, error) {
 	if timeout == 0 {
 		timeout = 15
 	}
-	createdAny, err := s.call(map[string]any{"type": "create_tab", "url": in.URL, "active": false}, timeout)
+	// Never use the legacy create_tab path, even when the claim failed.
+	created, err := s.claim(claimIn{URL: &in.URL})
 	if err != nil {
 		return "", err
 	}
-	s.attachedTab = nil
-	created, _ := createdAny.(map[string]any)
 	tabID := intVal(created["tabId"])
 	deadline := time.Now().Add(time.Duration(maxF([]float64{2, timeout}) * float64(time.Second)))
 	var pageID int64
@@ -390,7 +367,7 @@ func (s *Server) newPage(in newPageIn) (string, error) {
 	if !found {
 		return "", errors.New("the new tab did not show up; call list_pages")
 	}
-	_, _ = s.call(map[string]any{"type": "activate_tab", "tabId": tabID, "focus": false}, 15)
+	// usePage validates activation once, without focusing the window.
 	if _, err := s.usePage(&pageID); err != nil {
 		return "", err
 	}
@@ -415,6 +392,7 @@ func (s *Server) closePage(pageID int64) (string, error) {
 	}
 	delete(s.tabToPage, tabID)
 	delete(s.pages, pageID)
+	s.forgetSnapshot(pageID)
 	delete(s.activated, tabID)
 	return s.pagesText()
 }
@@ -424,11 +402,7 @@ func (s *Server) navigate(in navigateIn) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	for k := range s.uids {
-		if strings.HasPrefix(k, fmt.Sprintf("%d_", pid)) {
-			delete(s.uids, k)
-		}
-	}
+	s.forgetSnapshot(pid)
 	typ := in.Type
 	if typ == "" {
 		typ = "url"
@@ -465,25 +439,28 @@ func (s *Server) navigate(in navigateIn) (string, error) {
 }
 
 func (s *Server) click(in clickIn) (string, error) {
-	pid, err := s.usePage(in.PageID)
+	pid, backend, err := s.useUIDPage(in.PageID, in.UID)
 	if err != nil {
 		return "", err
 	}
-	backend, err := s.uidNode(in.UID)
+	res, err := s.call(map[string]any{
+		"type": "uid_click", "tabId": s.pages[pid], "backendNodeId": backend,
+		"snapshotId": s.snapshots[pid], "dblClick": in.DblClick,
+	}, 30)
+	// A lost reply could still mean a click occurred. Never retry from that UID.
+	s.forgetSnapshot(pid)
 	if err != nil {
 		return "", err
 	}
-	fn := "function(times){ this.scrollIntoView({block:'center'}); " +
-		"for (let i=0;i<times;i++) this.click(); return (this.innerText||this.value||'').slice(0,80); }"
-	times := 1
+	fields, _ := res.(map[string]any)
+	clicks := 1
 	if in.DblClick {
-		times = 2
+		clicks = 2
 	}
-	label, err := s.callOnElement(backend, fn, []any{times})
-	if err != nil {
-		return "", err
+	if fields["clicked"] != true || fields["clicks"] != float64(clicks) {
+		return "", errors.New("click outcome unconfirmed; do not replay")
 	}
-	out := fmt.Sprintf("clicked uid=%s (%s)", in.UID, strAny(label))
+	out := fmt.Sprintf("clicked uid=%s (%d)", in.UID, clicks)
 	suf, err := s.snapshotSuffix(pid, in.IncludeSnapshot)
 	if err != nil {
 		return "", err
@@ -491,163 +468,124 @@ func (s *Server) click(in clickIn) (string, error) {
 	return out + nl2(suf), nil
 }
 
-const fillFn = `function(v){
-  this.focus();
-  if (this.isContentEditable) {
-    this.textContent = v;
-    this.dispatchEvent(new InputEvent('input', {bubbles: true, data: v}));
-  } else {
-    const proto = this.tagName === 'TEXTAREA'
-      ? window.HTMLTextAreaElement.prototype
-      : window.HTMLInputElement.prototype;
-    const setter = Object.getOwnPropertyDescriptor(proto, 'value').set;
-    setter.call(this, v);
-    this.dispatchEvent(new Event('input', {bubbles: true}));
-    this.dispatchEvent(new Event('change', {bubbles: true}));
-  }
-  return this.value !== undefined ? this.value : this.textContent;
-}`
-
-func (s *Server) fill(pageID *int64, uid, value string, includeSnapshot bool) (string, error) {
-	pid, err := s.usePage(pageID)
-	if err != nil {
-		return "", err
-	}
-	backend, err := s.uidNode(uid)
-	if err != nil {
-		return "", err
-	}
-	result, err := s.callOnElement(backend, fillFn, []any{value})
-	if err != nil {
-		return "", err
-	}
-	out := fmt.Sprintf("filled uid=%s with %s", uid, goRepr(result))
-	suf, err := s.snapshotSuffix(pid, includeSnapshot)
-	if err != nil {
-		return "", err
-	}
-	return out + nl2(suf), nil
+type scopedFillField struct {
+	BackendNodeID int64  `json:"backendNodeId"`
+	Value         string `json:"value"`
 }
 
+func (s *Server) fill(pageID *int64, uid, value string, includeSnapshot bool) (string, error) {
+	return s.fillForm(fillFormIn{
+		PageID: pageID, Elements: []formElement{{UID: uid, Value: value}}, IncludeSnapshot: includeSnapshot,
+	})
+}
+
+// Validate every field before targeting the page. The worker checks actual
+// element types and sensitivity immediately before applying the fixed setter.
 func (s *Server) fillForm(in fillFormIn) (string, error) {
-	if len(in.Elements) == 0 {
-		return "", errors.New(`elements is required, for example [{"uid": "1_3", "value": "hi"}]`)
+	if len(in.Elements) == 0 || len(in.Elements) > 32 {
+		return "", errors.New("fill requires between 1 and 32 fields")
 	}
-	pid, err := s.usePage(in.PageID)
-	if err != nil {
-		return "", err
-	}
-	done := []string{}
+	fields := make([]scopedFillField, 0, len(in.Elements))
+	seen := map[int64]bool{}
+	total := 0
+	var page int64
 	for _, item := range in.Elements {
-		if item.UID == "" {
-			return "", errors.New("every element needs a uid")
-		}
-		line, err := s.fill(&pid, item.UID, item.Value, false)
+		pid, node, err := s.lookupUIDPage(in.PageID, item.UID)
 		if err != nil {
 			return "", err
 		}
-		done = append(done, line)
+		total += len(item.Value)
+		if len(item.Value) > 4096 || total > 32768 || seen[node] || (page != 0 && page != pid) {
+			return "", errors.New("use distinct fields on one page (4096 bytes each, 32768 bytes total)")
+		}
+		page, seen[node] = pid, true
+		fields = append(fields, scopedFillField{BackendNodeID: node, Value: item.Value})
 	}
-	out := strings.Join(done, "\n")
-	suf, err := s.snapshotSuffix(pid, in.IncludeSnapshot)
-	if err != nil {
+	if _, err := s.usePage(&page); err != nil {
 		return "", err
 	}
-	return out + nl2(suf), nil
+	res, err := s.call(map[string]any{
+		"type": "uid_fill", "tabId": s.pages[page], "snapshotId": s.snapshots[page], "fields": fields,
+	}, 30)
+	s.forgetSnapshot(page)
+	// Neither a failed worker nor a normal result should echo user values.
+	if err != nil {
+		return "", errors.New("fill not confirmed; inspect the page before trying again")
+	}
+	result, _ := res.(map[string]any)
+	filled, err := receiptIDs(result, "filled")
+	if err != nil || len(filled) != len(fields) {
+		return "", errors.New("incomplete fill receipt; inspect the page before trying again")
+	}
+	for i, id := range filled {
+		if id != fields[i].BackendNodeID {
+			return "", errors.New("unconfirmed fill target; inspect the page before trying again")
+		}
+	}
+	suffix, err := s.snapshotSuffix(page, in.IncludeSnapshot)
+	if err != nil {
+		return "", fmt.Errorf("fill confirmed, but refresh failed: %w", err)
+	}
+	return fmt.Sprintf("filled %d field(s) on page %d%s", len(filled), page, nl2(suffix)), nil
 }
 
-func (s *Server) drag(in dragIn) (string, error) {
-	pid, err := s.usePage(in.PageID)
+func (s *Server) hover(in hoverIn) (string, error) {
+	page, node, err := s.useUIDPage(in.PageID, in.UID)
 	if err != nil {
 		return "", err
 	}
-	fromBackend, err := s.uidNode(in.FromUID)
+	res, err := s.call(map[string]any{
+		"type": "uid_hover", "tabId": s.pages[page], "backendNodeId": node, "snapshotId": s.snapshots[page],
+	}, 30)
+	s.forgetSnapshot(page)
 	if err != nil {
 		return "", err
 	}
-	toBackend, err := s.uidNode(in.ToUID)
+	result, _ := res.(map[string]any)
+	if result["hovered"] != true {
+		return "", errors.New("hover dispatch unconfirmed")
+	}
+	suffix, err := s.snapshotSuffix(page, in.IncludeSnapshot)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("hover dispatched, but refresh failed: %w", err)
 	}
-	start, err := s.elemBox(fromBackend)
-	if err != nil {
-		return "", err
-	}
-	end, err := s.elemBox(toBackend)
-	if err != nil {
-		return "", err
-	}
-	if err := s.mouse("mouseMoved", start.X, start.Y, "", 0); err != nil {
-		return "", err
-	}
-	if err := s.mouse("mousePressed", start.X, start.Y, "", 0); err != nil {
-		return "", err
-	}
-	for step := 1; step <= 5; step++ {
-		x := start.X + (end.X-start.X)*float64(step)/5
-		y := start.Y + (end.Y-start.Y)*float64(step)/5
-		if err := s.mouse("mouseMoved", x, y, "", 0); err != nil {
-			return "", err
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	if err := s.mouse("mouseReleased", end.X, end.Y, "", 0); err != nil {
-		return "", err
-	}
-	out := fmt.Sprintf("dragged uid=%s to uid=%s", in.FromUID, in.ToUID)
-	suf, err := s.snapshotSuffix(pid, in.IncludeSnapshot)
-	if err != nil {
-		return "", err
-	}
-	return out + nl2(suf), nil
+	return "hover dispatched to uid=" + in.UID + nl2(suffix), nil
 }
 
 func (s *Server) evaluate(in evaluateIn) (string, error) {
+	if in.Function == "" {
+		return "", errors.New("function is required")
+	}
+	args := make([]any, 0, len(in.Args))
+	for _, v := range in.Args {
+		if m, ok := v.(map[string]any); ok {
+			if _, has := m["uid"]; has {
+				return "", errUnscopedTool
+			}
+		}
+		args = append(args, v)
+	}
 	pid, err := s.usePage(in.PageID)
 	if err != nil {
 		return "", err
 	}
-	if in.Function == "" {
-		return "", errors.New("function is required")
-	}
-	args := in.Args
 	var value any
-	var uidArg map[string]any
-	for _, a := range args {
+	plain := make([]any, len(args))
+	for i, a := range args {
 		if m, ok := a.(map[string]any); ok {
-			if _, has := m["uid"]; has {
-				uidArg = m
-				break
-			}
+			plain[i] = m["value"]
+		} else {
+			plain[i] = a
 		}
 	}
-	if uidArg != nil {
-		backend, err := s.uidNode(strAny(uidArg["uid"]))
-		if err != nil {
-			return "", err
-		}
-		value, err = s.callOnElement(backend, fmt.Sprintf("function(){ return (%s)(this); }", in.Function), nil)
-		if err != nil {
-			return "", err
-		}
-	} else {
-		plain := make([]any, len(args))
-		for i, a := range args {
-			if m, ok := a.(map[string]any); ok {
-				plain[i] = m["value"]
-			} else {
-				plain[i] = a
-			}
-		}
-		plainJSON, _ := json.Marshal(plain)
-		expr := fmt.Sprintf("(%s)(...%s)", in.Function, plainJSON)
-		resAny, err := s.call(map[string]any{"type": "eval", "expression": expr, "awaitPromise": true}, 0)
-		if err != nil {
-			return "", err
-		}
-		res, _ := resAny.(map[string]any)
-		value = res["value"]
+	plainJSON, _ := json.Marshal(plain)
+	expr := fmt.Sprintf("(%s)(...%s)", in.Function, plainJSON)
+	resAny, err := s.call(map[string]any{"type": "eval", "expression": expr, "awaitPromise": true}, 0)
+	if err != nil {
+		return "", err
 	}
+	res, _ := resAny.(map[string]any)
+	value = res["value"]
 	if ptrStr(in.FilePath) != "" {
 		b, _ := json.MarshalIndent(value, "", "  ")
 		if err := os.WriteFile(*in.FilePath, b, 0o644); err != nil {
@@ -668,45 +606,44 @@ func (s *Server) screenshot(in screenshotIn) (*mcp.CallToolResult, any, error) {
 	if format == "" {
 		format = "png"
 	}
-	if _, err := s.usePage(in.PageID); err != nil {
-		return nil, nil, err
+	if format != "png" && format != "jpeg" && format != "webp" {
+		return nil, nil, errors.New("screenshot format must be png, jpeg or webp")
 	}
-	params := map[string]any{"format": format}
+	cmd := map[string]any{"type": "screenshot", "format": format}
 	if in.Quality != nil && format != "png" {
-		params["quality"] = *in.Quality
+		if *in.Quality < 0 || *in.Quality > 100 {
+			return nil, nil, errors.New("screenshot quality must be 0 to 100")
+		}
+		cmd["quality"] = *in.Quality
 	}
-	if ptrStr(in.UID) != "" {
-		backend, err := s.uidNode(*in.UID)
+	if in.UID != nil {
+		if in.FullPage {
+			return nil, nil, errors.New("choose a uid or fullPage, not both")
+		}
+		pid, backend, err := s.useUIDPage(in.PageID, *in.UID)
 		if err != nil {
 			return nil, nil, err
 		}
-		b, err := s.elemBox(backend)
+		cmd["tabId"], cmd["backendNodeId"], cmd["snapshotId"] = s.pages[pid], backend, s.snapshots[pid]
+	} else {
+		pid, err := s.usePage(in.PageID)
 		if err != nil {
 			return nil, nil, err
 		}
-		params["clip"] = map[string]any{"x": b.Left, "y": b.Top, "width": b.Width, "height": b.Height, "scale": 1}
-	} else if in.FullPage {
-		resAny, err := s.call(map[string]any{"type": "eval", "expression": "({w: document.documentElement.scrollWidth, h: document.documentElement.scrollHeight})"}, 0)
-		if err != nil {
-			return nil, nil, err
-		}
-		res, _ := resAny.(map[string]any)
-		size, _ := res["value"].(map[string]any)
-		if size != nil && truthy(size["w"]) || size != nil && intVal(size["w"]) != 0 {
-			params["clip"] = map[string]any{"x": 0, "y": 0, "width": size["w"], "height": size["h"], "scale": 1}
-		}
+		cmd["tabId"], cmd["fullPage"] = s.pages[pid], in.FullPage
 	}
-	res, err := s.cdp("Page.captureScreenshot", params, 90)
+	res, err := s.call(cmd, 90)
 	if err != nil {
 		return nil, nil, err
 	}
-	data := strAny(res["data"])
-	if data == "" {
-		return nil, nil, errors.New("the browser returned no image data")
+	fields, _ := res.(map[string]any)
+	data, _ := fields["base64"].(string)
+	if fields["format"] != format || len(data) == 0 || len(data) > (4<<20)-4096 {
+		return nil, nil, errors.New("unconfirmed or oversized screenshot")
 	}
 	raw, err := base64.StdEncoding.DecodeString(data)
-	if err != nil {
-		raw = []byte(data)
+	if err != nil || http.DetectContentType(raw) != "image/"+format {
+		return nil, nil, errors.New("invalid screenshot data")
 	}
 	if ptrStr(in.FilePath) != "" {
 		if err := os.WriteFile(*in.FilePath, raw, 0o644); err != nil {
@@ -715,9 +652,6 @@ func (s *Server) screenshot(in screenshotIn) (*mcp.CallToolResult, any, error) {
 		return textResult(fmt.Sprintf("screenshot saved to %s (%d bytes)", *in.FilePath, len(raw))), nil, nil
 	}
 	mime := "image/" + format
-	if format == "jpeg" {
-		mime = "image/jpeg"
-	}
 	return &mcp.CallToolResult{Content: []mcp.Content{
 		&mcp.ImageContent{Data: raw, MIMEType: mime},
 	}}, nil, nil

@@ -132,84 +132,97 @@ func (s *Server) conversationFor(ctx context.Context, sessionID, cwd string) (*t
 	return s.conversationForReal(ctx, sessionID, cwd)
 }
 
-func (s *Server) conversationForReal(ctx context.Context, sessionID, cwd string) (*turn.Conversation, bool, error) {
-	var (
-		siteID   string
-		patience map[string]float64
-		tabID    int
-		hasTab   bool
-	)
+func (s *Server) touchSession(sessionID, cwd string) {
 	s.mutateState(func(state map[string]any) {
-		sessions := sessionsOf(state)
-		entry, _ := sessions[sessionID].(map[string]any)
-		if entry == nil {
-			entry = map[string]any{}
-		}
-		if cwd != "" {
-			entry["cwd"] = cwd
-		}
-		entry["touchedAt"] = nowUnix()
-		siteID = s.SessionSite(sessionID, entry)
-		entry["site"] = siteID
-		patience = PatienceFor(s.effortValue(sessionID, entry))
-		tabID, hasTab = intField(entry, "tabId")
-		sessions[sessionID] = entry
-		// Closed tabs leave dead entries; keep the file small. The current
-		// session was touched just now, so it is never the one dropped.
-		if len(sessions) > 20 {
-			keys := make([]string, 0, len(sessions))
-			for k := range sessions {
+		touchSessionState(state, sessionID, cwd)
+	})
+}
+
+func touchSessionState(state map[string]any, sessionID, cwd string) {
+	sessions := sessionsOf(state)
+	entry, _ := sessions[sessionID].(map[string]any)
+	if entry == nil {
+		entry = map[string]any{}
+	}
+	// Never adopt a pre-existing tab whose owner we cannot prove. Allocate
+	// once under the state lock before opening the first tab for a session.
+	if _, hasTab := entry["tabId"]; !hasTab && entry["tabNonce"] == nil {
+		entry["tabNonce"] = randHex(16)
+	}
+	if cwd != "" {
+		entry["cwd"] = cwd
+	}
+	entry["touchedAt"] = nowUnix()
+	sessions[sessionID] = entry
+	// Closed tabs leave dead entries; keep the file small. The current
+	// session was touched just now, so it is never the one dropped.
+	if len(sessions) > 20 {
+		keys := make([]string, 0, len(sessions))
+		for k := range sessions {
+			if k != sessionID {
 				keys = append(keys, k)
 			}
-			sort.Slice(keys, func(i, j int) bool {
-				ei, _ := sessions[keys[i]].(map[string]any)
-				ej, _ := sessions[keys[j]].(map[string]any)
-				return floatField(ei, "touchedAt") < floatField(ej, "touchedAt")
-			})
-			for _, k := range keys[:len(keys)-20] {
-				if k != sessionID {
-					delete(sessions, k)
-				}
-			}
 		}
-		// hands.py has no idea which thread it serves: the last turn's
-		// directory wins in the shared state file.
-		wd := strField(entry, "cwd")
-		if wd == "" {
-			wd, _ = os.Getwd()
+		sort.Slice(keys, func(i, j int) bool {
+			ei, _ := sessions[keys[i]].(map[string]any)
+			ej, _ := sessions[keys[j]].(map[string]any)
+			return floatField(ei, "touchedAt") < floatField(ej, "touchedAt")
+		})
+		for _, k := range keys[:len(sessions)-20] {
+			delete(sessions, k)
 		}
-		state["sessions"] = sessions
-		state["hands"] = map[string]any{"cwd": wd, "sessionId": sessionID, "updatedAt": nowUnix()}
-	})
+	}
+	// hands.py has no idea which thread it serves: the last turn's
+	// directory wins in the shared state file.
+	wd := strField(entry, "cwd")
+	if wd == "" {
+		wd, _ = os.Getwd()
+	}
+	state["sessions"] = sessions
+	state["hands"] = map[string]any{"cwd": wd, "sessionId": sessionID, "updatedAt": nowUnix()}
+}
 
-	site := s.siteByID(siteID)
+func (s *Server) conversationForReal(ctx context.Context, sessionID, cwd string) (*turn.Conversation, bool, error) {
+	if sessionID == "" {
+		return nil, false, errors.New("a browser conversation needs a session")
+	}
+	s.touchSession(sessionID, cwd)
+	entry := entryOf(s.loadState(), sessionID)
+	driver := s.driverFor(sessionID, entry)
+	if driver == nil {
+		return nil, false, errors.New("cannot verify the saved browser session owner; leaving the tab untouched")
+	}
+	siteID := s.SessionSite(sessionID, entry)
+	site := s.siteFor(sessionID)
+	patience := PatienceFor(s.effortValue(sessionID, entry))
 
-	if hasTab && s.Driver != nil {
-		conv, err := turn.Attach(ctx, s.Driver, tabID, 20.0, site, sessionID)
+	if tabID, ok := intField(entry, "tabId"); ok {
+		conv, err := turn.Attach(ctx, driver, tabID, 20.0, site, sessionID)
 		if err == nil {
 			conv.Patience = patience
+			s.stateUpdate(sessionID, map[string]any{"site": siteID}, nil)
 			return conv, false, nil
 		}
 		if errors.Is(err, turn.ErrTabClosed) {
 			s.logf("tab %d is gone (%v); opening a new chat", tabID, err)
 			s.stateUpdate(sessionID, nil, []string{"tabId", "spoke"})
-			conv2, oerr := turn.Open(ctx, s.Driver, site, sessionID, false)
+			conv2, oerr := turn.Open(ctx, driver, site, sessionID, false)
 			if oerr != nil {
 				return nil, true, oerr
 			}
 			conv2.Patience = patience
-			s.stateUpdate(sessionID, map[string]any{"tabId": conv2.TabID()}, nil)
+			s.stateUpdate(sessionID, map[string]any{"site": siteID, "tabId": conv2.TabID()}, []string{"spoke"})
 			return conv2, true, nil
 		}
 		return nil, false, err
 	}
 
-	conv2, err := turn.Open(ctx, s.Driver, site, sessionID, false)
+	conv2, err := turn.Open(ctx, driver, site, sessionID, false)
 	if err != nil {
 		return nil, false, err
 	}
 	conv2.Patience = patience
-	s.stateUpdate(sessionID, map[string]any{"tabId": conv2.TabID()}, nil)
+	s.stateUpdate(sessionID, map[string]any{"site": siteID, "tabId": conv2.TabID()}, nil)
 	return conv2, false, nil
 }
 
@@ -238,7 +251,7 @@ func (s *Server) compact(ctx context.Context, sessionID string, conv *turn.Conve
 		}
 		fresh = f
 	} else {
-		f, oerr := turn.Open(ctx, s.Driver, conv.Site, sessionID, false)
+		f, oerr := turn.Open(ctx, conv.Driver, conv.Site, sessionID, false)
 		if oerr != nil {
 			return false, "", fmt.Sprintf("the new chat did not accept the brief (%v)", oerr)
 		}
