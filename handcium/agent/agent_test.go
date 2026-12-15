@@ -642,5 +642,3 @@ func TestPromptWithNilPool(t *testing.T) {
 		t.Fatalf("prompt finish = %+v", done)
 	}
 }
-
-

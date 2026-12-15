@@ -420,4 +420,3 @@ func TestPoolStartHandlesToolsListError(t *testing.T) {
 		t.Fatalf("logs = %v, want log containing 'list failed'", logs)
 	}
 }
-
