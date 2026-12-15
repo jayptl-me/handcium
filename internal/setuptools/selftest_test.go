@@ -253,9 +253,15 @@ func (f *fakeDia) call(cmd map[string]any, _ time.Duration) (map[string]any, *Ca
 		return ok(map[string]any{"requests": list})
 	case "body":
 		return ok(map[string]any{"body": "<html>example</html>"})
-	case "create_tab":
+	case "ensure_window":
+		return ok(map[string]any{"windowId": 7})
+	case "claim":
 		f.openedOwnTab = true
-		return ok(map[string]any{"tabId": 2})
+		return ok(map[string]any{"tabId": 2, "windowId": 7, "ours": true, "ownerVerified": true})
+	case "detach":
+		return ok(map[string]any{"detached": []any{2}})
+	case "close_tab":
+		return ok(map[string]any{"closed": 2})
 	case "console":
 		return ok(map[string]any{"entries": []any{
 			map[string]any{"text": "dia-bridge console probe"}}})
