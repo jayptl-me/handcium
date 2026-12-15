@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/jayptl-me/handcium/internal/bridgecommand"
+	"github.com/jayptl-me/handcium/internal/lease"
 	"github.com/jayptl-me/handcium/internal/sysutil"
 )
 
@@ -147,6 +148,58 @@ func (c Config) call(cmd map[string]any, timeout time.Duration) (map[string]any,
 		return c.Call(cmd, timeout)
 	}
 	return HTTPCall(c, cmd, timeout)
+}
+
+// scopedCall sends one owner-scoped command for the selftest's own tab.
+// Legacy close_tab and detach are refused by the bridge (HTTP 409); the
+// old cleanup panicked on that refusal, aborting every later check and
+// leaking the probe tab. A scoped failure is reported as an ordinary
+// ok:false reply instead, so the tally still accounts for each check.
+func (c Config) scopedCall(cmd map[string]any, timeout time.Duration) map[string]any {
+	c = c.withDefaults()
+	if c.Call != nil {
+		res, cr := c.Call(cmd, timeout)
+		if cr != nil {
+			return map[string]any{"ok": false, "error": cr.Line}
+		}
+		if res == nil {
+			return map[string]any{"ok": false, "error": "no reply"}
+		}
+		return res
+	}
+	token := LoadToken(c)
+	if token == "" {
+		return map[string]any{"ok": false, "error": missingTokenLine(c)}
+	}
+	endpoint, err := lease.ScopedURL(c.BridgeURL)
+	if err != nil {
+		return map[string]any{"ok": false, "error": err.Error()}
+	}
+	payload := map[string]any{"cmd": lease.ScopedCommand(cmd), "timeout": timeout.Seconds()}
+	body := marshalNoEscape(payload)
+	req, err := http.NewRequest(http.MethodPost, endpoint, strings.NewReader(body))
+	if err != nil {
+		return map[string]any{"ok": false, "error": unreachableLine(c)}
+	}
+	req.Header.Set("content-type", "application/json")
+	bridgecommand.SetTokenHeader(req, token)
+	// Never replay a token-bearing command at a redirect target.
+	client := bridgecommand.ClientWithTimeout(timeout + 10*time.Second)
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resp, err := client.Do(req)
+	if err != nil {
+		return map[string]any{"ok": false, "error": unreachableLine(c)}
+	}
+	defer resp.Body.Close()
+	data, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode != 200 {
+		return map[string]any{"ok": false, "error": httpStatusLine(resp.StatusCode)}
+	}
+	var m map[string]any
+	if json.Unmarshal(data, &m) != nil || m["scopedProtocol"] != lease.ScopedProtocol {
+		return map[string]any{"ok": false, "error": "scoped reply unconfirmed"}
+	}
+	return m
 }
 
 func okRow(c Config, name string, res map[string]any, detail string) bool {
@@ -451,13 +504,22 @@ func runChecks(c Config, results *[]bool) (stop *CannotRun) {
 	}
 
 	// Bodies on a page we do not own can be refused, so verify retrieval
-	// on a tab this test opens and closes itself.
-	own := defaultCall(map[string]any{"type": "create_tab", "url": "https://example.com/", "active": true})
-	ownTab := resultMap(own)["tabId"]
+	// on a tab this test opens and closes itself. Claim, eval, detach
+	// and close ride the scoped protocol under one selftest owner, so
+	// cleanup can never fall back to the refused legacy path.
+	ownOwner := lease.NewAgentID()
+	ownWin := c.scopedCall(map[string]any{"type": "ensure_window", "agent": ownOwner, "requireOwner": true}, 20*time.Second)
+	var ownTab any
+	if ownWindow := resultMap(ownWin)["windowId"]; ownWindow != nil {
+		claimed := c.scopedCall(map[string]any{"type": "claim", "agent": ownOwner, "requireOwner": true,
+			"windowId": ownWindow, "url": "https://example.com/", "active": true}, 20*time.Second)
+		ownTab = resultMap(claimed)["tabId"]
+	}
+	var ownDetach map[string]any
 	if ownTab != nil {
 		c.Sleep(time.Second)
-		call(map[string]any{"type": "attach", "tabId": ownTab}, 20*time.Second)
-		call(map[string]any{"type": "eval",
+		c.scopedCall(map[string]any{"type": "attach", "agent": ownOwner, "requireOwner": true, "tabId": ownTab}, 20*time.Second)
+		c.scopedCall(map[string]any{"type": "eval", "agent": ownOwner, "requireOwner": true, "tabId": ownTab,
 			"expression": "fetch('/?dia-body=1',{cache:'no-store'}).then(r=>r.status)", "awaitPromise": true},
 			40*time.Second)
 		c.Sleep(time.Second)
@@ -484,7 +546,8 @@ func runChecks(c Config, results *[]bool) (stop *CannotRun) {
 			appendOK("read response body (own tab)",
 				map[string]any{"ok": false, "error": "probe request not captured"}, "")
 		}
-		defaultCall(map[string]any{"type": "close_tab", "tabId": ownTab})
+		ownDetach = c.scopedCall(map[string]any{"type": "detach", "agent": ownOwner, "requireOwner": true, "tabId": ownTab}, 20*time.Second)
+		c.scopedCall(map[string]any{"type": "close_tab", "agent": ownOwner, "requireOwner": true, "tabId": ownTab}, 20*time.Second)
 		if homeTab != nil {
 			call(map[string]any{"type": "attach", "tabId": homeTab}, 20*time.Second)
 			defaultCall(map[string]any{"type": "cdp", "method": "Page.bringToFront", "params": map[string]any{}})
@@ -537,8 +600,16 @@ func runChecks(c Config, results *[]bool) (stop *CannotRun) {
 		appendOK("screenshot", res, "")
 	}
 
-	res = defaultCall(map[string]any{"type": "detach"})
-	appendOK("detach (banner cleared)", res, "")
+	// The detach row reports the scoped detach of the selftest's own
+	// tab above. The live tab attached for the early checks is Jay's,
+	// so no scoped detach may touch it; its banner clears when that
+	// attachment ends with the worker, never by a sweep from here.
+	if ownDetach != nil {
+		appendOK("detach (banner cleared)", ownDetach, "")
+	} else {
+		appendOK("detach (banner cleared)",
+			map[string]any{"ok": false, "error": "no own tab was detached"}, "")
+	}
 	return nil
 }
 
