@@ -180,6 +180,9 @@ type Call struct {
 }
 
 func callAt(text string, at int) (*Call, int, bool) {
+	if at < 0 || at+4 > len(text) {
+		return nil, 0, false
+	}
 	blob := text[at+4:]
 	tries := 0
 	start := strings.Index(blob, "{")
@@ -220,14 +223,18 @@ func callAt(text string, at int) (*Call, int, bool) {
 }
 
 func findTool(text string, from int) int {
-	if from > len(text) {
-		return -1
+	if from < 0 {
+		from = 0
 	}
-	i := strings.Index(strings.ToUpper(text[from:]), "TOOL")
-	if i < 0 {
-		return -1
+	for i := from; i+4 <= len(text); i++ {
+		if (text[i] == 'T' || text[i] == 't') &&
+			(text[i+1] == 'O' || text[i+1] == 'o') &&
+			(text[i+2] == 'O' || text[i+2] == 'o') &&
+			(text[i+3] == 'L' || text[i+3] == 'l') {
+			return i
+		}
 	}
-	return from + i
+	return -1
 }
 
 // Parse is the tool call in a reply, or nil when it is an answer. Tolerant
@@ -443,6 +450,9 @@ func PlanEntries(args map[string]any) []PlanEntry {
 	}
 	entries := []PlanEntry{}
 	add := func(content, status string) {
+		if len(entries) >= 20 {
+			return
+		}
 		content = strings.TrimSpace(content)
 		status = strings.ToLower(strings.TrimSpace(status))
 		if content == "" {
@@ -463,8 +473,8 @@ func PlanEntries(args map[string]any) []PlanEntry {
 		}
 	case []any:
 		for _, item := range steps {
-			if len(entries) >= 20 {
-				break
+			if item == nil {
+				continue
 			}
 			if m, ok := item.(map[string]any); ok {
 				content, _ := m["step"].(string)
@@ -915,10 +925,11 @@ func Run(ctx context.Context, conv Conv, task string, opts Options) (Result, err
 		return Result{}, err
 	}
 	if final.Outcome != "completed" {
-		return Result{Outcome: final.Outcome, Seconds: final.Seconds, Steps: steps, Used: used}, nil
+		return Result{Outcome: final.Outcome, Text: final.Text, Seconds: final.Seconds,
+			Steps: steps, Used: used, Source: final.Source, Limit: final.Limit}, nil
 	}
 	return Result{Outcome: "max_steps", Text: Answer(final.Text), Seconds: final.Seconds,
-		Steps: steps, Used: used}, nil
+		Steps: steps, Used: used, Source: final.Source, Limit: final.Limit}, nil
 }
 
 func entriesToAny(entries []PlanEntry) []any {
