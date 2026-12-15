@@ -13,6 +13,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -56,6 +57,10 @@ type Server struct {
 	Out       io.Writer
 	StatePath string
 	Driver    turn.Driver
+
+	// T3 can multiplex sessions or resume one in a fresh process. Bind the
+	// browser driver to that session, not to the process or the current tab.
+	DriverForOwner func(owner string) turn.Driver
 
 	Catalog      func(site string) []Model
 	DefaultModel func(site string) string
@@ -119,7 +124,7 @@ func NewServer(out io.Writer) *Server {
 	return &Server{
 		Out: out, sessions: map[string]*Session{}, cancels: map[string]context.CancelFunc{},
 		active: map[string]*turn.Conversation{}, pending: map[string]*pendingBox{},
-		caps: map[string]any{}, protocol: ProtocolVersion, ctx: context.Background(),
+		caps: map[string]any{}, protocol: ProtocolVersion,
 	}
 }
 
@@ -128,8 +133,11 @@ func (s *Server) logf(format string, args ...any) {
 }
 
 func (s *Server) baseCtx() context.Context {
-	if s.ctx != nil {
-		return s.ctx
+	s.mu.Lock()
+	ctx := s.ctx
+	s.mu.Unlock()
+	if ctx != nil {
+		return ctx
 	}
 	return context.Background()
 }
@@ -211,19 +219,43 @@ func randHex(n int) string {
 
 func randID(prefix string, n int) string { return prefix + randHex(n) }
 
+// driverFor scopes commands within one trusted browser, not an authentication
+// boundary. A legacy tab without a nonce must not acquire a guessed owner.
+func (s *Server) driverFor(sessionID string, entry map[string]any) turn.Driver {
+	if s.DriverForOwner == nil {
+		return s.Driver
+	}
+	nonce := strField(entry, "tabNonce")
+	if sessionID == "" || len(nonce) != 32 {
+		return nil
+	}
+	if _, err := hex.DecodeString(nonce); err != nil {
+		return nil
+	}
+	sum := sha256.Sum256([]byte(nonce + ":" + sessionID))
+	return s.DriverForOwner("acp-" + hex.EncodeToString(sum[:16]))
+}
+
 // ---- serve --------------------------------------------------------------------
 
 // Serve reads newline JSON-RPC until EOF or ctx ends.
 func (s *Server) Serve(ctx context.Context, in io.Reader) error {
-	s.mu.Lock()
-	if s.ctx == nil {
-		s.ctx = ctx
+	if ctx == nil {
+		ctx = context.Background()
 	}
+	s.mu.Lock()
+	s.ctx = ctx
 	s.mu.Unlock()
 	s.logf("started, protocol %d", ProtocolVersion)
 	reader := bufio.NewReader(in)
 	for {
+		if ctx.Err() != nil {
+			break
+		}
 		line, err := reader.ReadString('\n')
+		if ctx.Err() != nil {
+			break
+		}
 		if line != "" {
 			s.HandleLine(line)
 		}
@@ -232,11 +264,6 @@ func (s *Server) Serve(ctx context.Context, in io.Reader) error {
 				s.logf("stdin read: %v", err)
 			}
 			break
-		}
-		select {
-		case <-ctx.Done():
-			break
-		default:
 		}
 	}
 	s.logf("stdin closed, exiting")
@@ -285,9 +312,13 @@ func (s *Server) HandleLine(line string) {
 		s.cancelSession(params)
 	case "":
 		// A response to something we asked.
-		if rid != nil {
+		if len(rid) > 0 {
+			var key string
+			if err := json.Unmarshal(rid, &key); err != nil {
+				key = string(rid)
+			}
 			s.mu.Lock()
-			box := s.pending[string(rid)]
+			box := s.pending[key]
 			s.mu.Unlock()
 			if box != nil {
 				var res any
@@ -409,11 +440,14 @@ func (s *Server) newSession(rid json.RawMessage, params map[string]any) {
 	s.sessions[sessionID] = sess
 	s.mu.Unlock()
 	site := s.SessionSite(sessionID, nil)
-	sess.Model = s.defaultModelFor(site)
+	model := s.defaultModelFor(site)
+	s.mu.Lock()
+	sess.Model = model
+	s.mu.Unlock()
 	s.logf("session/new -> %s in %s (mode %s)", sessionID, sess.CWD, defaultMode)
 	s.result(rid, map[string]any{
 		"sessionId":     sessionID,
-		"configOptions": s.ConfigOptions(defaultMode, sess.Model, "", defaultEffort, site),
+		"configOptions": s.ConfigOptions(defaultMode, model, "", defaultEffort, site),
 	})
 	s.update(sessionID, map[string]any{
 		"sessionUpdate":     "available_commands_update",
@@ -444,9 +478,12 @@ func (s *Server) applyMode(sessionID, value string) bool {
 
 func (s *Server) notifyConfig(sessionID string, sess *Session) {
 	site := s.SessionSite(sessionID, nil)
+	s.mu.Lock()
+	mode, truth := sess.Mode, sess.ModelTruth
+	s.mu.Unlock()
 	s.update(sessionID, map[string]any{
 		"sessionUpdate": "config_option_update",
-		"configOptions": s.ConfigOptions(sess.Mode, s.currentModel(sess, site), sess.ModelTruth,
+		"configOptions": s.ConfigOptions(mode, s.currentModel(sess, site), truth,
 			s.effortValue(sessionID, nil), site),
 	})
 }
@@ -475,11 +512,14 @@ func (s *Server) setConfigOption(rid json.RawMessage, params map[string]any) {
 			s.errorResp(rid, -32602, fmt.Sprintf("no such effort: %q; the efforts are %v", value, effortOrder))
 			return
 		}
+		s.mu.Lock()
 		sess.Effort = value
+		truth := sess.ModelTruth
+		s.mu.Unlock()
 		s.stateUpdate(sessionID, map[string]any{"effort": value}, nil)
 		s.logf("session/set_config_option %s: effort -> %s", sessionID, value)
 		site := s.SessionSite(sessionID, nil)
-		opts := s.ConfigOptions(s.sessionMode(sessionID), s.currentModel(sess, site), sess.ModelTruth, value, site)
+		opts := s.ConfigOptions(s.sessionMode(sessionID), s.currentModel(sess, site), truth, value, site)
 		s.result(rid, map[string]any{"configOptions": opts})
 		s.update(sessionID, map[string]any{"sessionUpdate": "config_option_update", "configOptions": opts})
 	case "model":
@@ -489,11 +529,14 @@ func (s *Server) setConfigOption(rid json.RawMessage, params map[string]any) {
 			s.errorResp(rid, -32602, fmt.Sprintf("no such mode: %q; the modes are %v", value, modeOrder))
 			return
 		}
+		s.mu.Lock()
 		sess.Mode = value
+		truth := sess.ModelTruth
+		s.mu.Unlock()
 		s.stateUpdate(sessionID, map[string]any{"mode": value}, nil)
 		site := s.SessionSite(sessionID, nil)
 		s.logf("session/set_config_option %s: mode -> %s", sessionID, value)
-		opts := s.ConfigOptions(value, s.currentModel(sess, site), sess.ModelTruth, s.effortValue(sessionID, nil), site)
+		opts := s.ConfigOptions(value, s.currentModel(sess, site), truth, s.effortValue(sessionID, nil), site)
 		s.result(rid, map[string]any{"configOptions": opts})
 		s.update(sessionID, map[string]any{"sessionUpdate": "config_option_update", "configOptions": opts})
 	}
@@ -533,8 +576,9 @@ func (s *Server) setModelOption(rid json.RawMessage, sess *Session, value string
 	}
 	s.mu.Unlock()
 	if tab == nil {
-		if tabID, ok := intField(entryOf(s.loadState(), sessionID), "tabId"); ok {
-			tab, _ = s.attachTab(ctx, tabID)
+		entry := entryOf(s.loadState(), sessionID)
+		if tabID, ok := intField(entry, "tabId"); ok {
+			tab, _ = s.attachTab(ctx, tabID, s.driverFor(sessionID, entry))
 		}
 	}
 	var got SwitchResult
@@ -551,9 +595,11 @@ func (s *Server) setModelOption(rid json.RawMessage, sess *Session, value string
 			got.Truth = "recorded_only"
 		}
 	}
+	s.mu.Lock()
 	sess.Site = site
 	sess.Model = slug
 	sess.ModelTruth = got.Truth
+	s.mu.Unlock()
 	// Persist site+model: T3 spawns a fresh process per turn, and the
 	// prompt path reads the site from this entry.
 	s.stateUpdate(sessionID, map[string]any{"model": slug, "site": site}, nil)
@@ -563,12 +609,12 @@ func (s *Server) setModelOption(rid json.RawMessage, sess *Session, value string
 	s.update(sessionID, map[string]any{"sessionUpdate": "config_option_update", "configOptions": opts})
 }
 
-func (s *Server) attachTab(ctx context.Context, tabID int) (turn.Tab, bool) {
+func (s *Server) attachTab(ctx context.Context, tabID int, driver turn.Driver) (turn.Tab, bool) {
 	if s.AttachTab != nil {
 		return s.AttachTab(ctx, tabID)
 	}
-	if s.Driver != nil {
-		tab, err := s.Driver.Attach(ctx, tabID)
+	if driver != nil {
+		tab, err := driver.Attach(ctx, tabID)
 		if err == nil {
 			return tab, true
 		}
@@ -652,7 +698,7 @@ func (s *Server) forgetSession(sessionID string) map[string]any {
 	if chat != "" {
 		s.logf("session/close %s: chat %.8s left on the server", sessionID, chat)
 	}
-	if err := s.closeTabByID(s.baseCtx(), tabID); err != nil {
+	if err := s.closeTabByID(s.baseCtx(), tabID, s.driverFor(sessionID, entry)); err != nil {
 		s.logf("session/close %s: tab %d would not close (%v)", sessionID, tabID, err)
 		return map[string]any{"closed": false, "why": fmt.Sprintf("the tab would not close (%v)", err),
 			"tab": tabID, "chat": kept}
@@ -662,32 +708,31 @@ func (s *Server) forgetSession(sessionID string) map[string]any {
 	return map[string]any{"closed": true, "tab": tabID, "chat": kept}
 }
 
-func (s *Server) closeTabByID(ctx context.Context, tabID int) error {
+func (s *Server) closeTabByID(ctx context.Context, tabID int, driver turn.Driver) error {
 	if s.CloseTabByID != nil {
 		return s.CloseTabByID(ctx, tabID)
 	}
-	if s.Driver != nil {
-		return s.Driver.CloseTab(ctx, tabID)
+	if driver != nil {
+		return driver.CloseTab(ctx, tabID)
 	}
 	return fmt.Errorf("no tab driver wired")
 }
 
-func (s *Server) siteFor(sessionID string) *sites.Site {
-	s.mu.Lock()
-	chosen := ""
-	if sess := s.sessions[sessionID]; sess != nil {
-		chosen = sess.Site
-	}
-	s.mu.Unlock()
+func (s *Server) siteByID(siteID string) *sites.Site {
 	if s.ResolveSite != nil {
-		if site, ok := s.ResolveSite(chosen); ok && site != nil {
+		if site, ok := s.ResolveSite(siteID); ok && site != nil {
 			return site
 		}
 	}
-	site, err := sites.Get(chosen)
+	site, err := sites.Get(siteID)
 	if err != nil {
 		def, _ := sites.Get("")
 		return def
 	}
 	return site
+}
+
+func (s *Server) siteFor(sessionID string) *sites.Site {
+	entry := entryOf(s.loadState(), sessionID)
+	return s.siteByID(s.SessionSite(sessionID, entry))
 }

@@ -19,6 +19,8 @@ import (
 	"sync"
 	"time"
 	"unicode"
+
+	"github.com/jayptl-me/handcium/internal/sysutil"
 )
 
 // CachedEntry is one picker row as a page showed it.
@@ -98,18 +100,14 @@ func SaveCache(c Cache) error {
 	if err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
+	return sysutil.WriteFileAtomic(path, data, 0o644)
 }
 
 // CacheEntries converts model rows to their cached form.
 func CacheEntries(entries []Entry) []CachedEntry {
 	out := make([]CachedEntry, len(entries))
 	for i, e := range entries {
-		out[i] = CachedEntry{Value: e.Value, Name: e.Name, Description: e.Description}
+		out[i] = CachedEntry(e)
 	}
 	return out
 }
@@ -680,7 +678,7 @@ func mergeCatalog(site string, static []Entry, c SiteCache) []Entry {
 			out = append(out, st)
 			continue
 		}
-		out = append(out, Entry{Value: ce.Value, Name: ce.Name, Description: ce.Description})
+		out = append(out, Entry(ce))
 	}
 	for _, st := range static {
 		if !seen[st.Value] {

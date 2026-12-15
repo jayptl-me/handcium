@@ -128,17 +128,44 @@ func (p *tomlParser) parseHeader(root map[string]any) (map[string]any, error) {
 		p.pos++
 	}
 	start := p.pos
-	depth := 1
+	inBasic := false
+	inLiteral := false
+	escaped := false
 	for !p.eof() {
 		c := p.s[p.pos]
 		if c == '\n' {
 			return nil, p.errAt("unterminated table header")
 		}
-		if c == ']' {
-			depth--
-			if depth == 0 {
-				break
+		if inBasic {
+			if escaped {
+				escaped = false
+			} else if c == '\\' {
+				escaped = true
+			} else if c == '"' {
+				inBasic = false
 			}
+			p.pos++
+			continue
+		}
+		if inLiteral {
+			if c == '\'' {
+				inLiteral = false
+			}
+			p.pos++
+			continue
+		}
+		if c == '"' {
+			inBasic = true
+			p.pos++
+			continue
+		}
+		if c == '\'' {
+			inLiteral = true
+			p.pos++
+			continue
+		}
+		if c == ']' {
+			break
 		}
 		p.pos++
 	}
@@ -166,13 +193,17 @@ func (p *tomlParser) parseHeader(root map[string]any) (map[string]any, error) {
 	if array {
 		return navigateTOMLArray(root, segs)
 	}
-	return navigateTOML(root, segs), nil
+	return navigateTOML(root, segs)
 }
 
-func navigateTOML(root map[string]any, segs []string) map[string]any {
+func navigateTOML(root map[string]any, segs []string) (map[string]any, error) {
 	node := root
 	for _, seg := range segs {
 		switch next := node[seg].(type) {
+		case nil:
+			m := map[string]any{}
+			node[seg] = m
+			node = m
 		case map[string]any:
 			node = next
 		case []any:
@@ -182,29 +213,34 @@ func navigateTOML(root map[string]any, segs []string) map[string]any {
 					continue
 				}
 			}
-			m := map[string]any{}
-			node[seg] = append(next, m)
-			node = m
+			return nil, fmt.Errorf("toml: %q is not a table", seg)
 		default:
-			m := map[string]any{}
-			node[seg] = m
-			node = m
+			return nil, fmt.Errorf("toml: %q is not a table", seg)
 		}
 	}
-	return node
+	return node, nil
 }
 
 func navigateTOMLArray(root map[string]any, segs []string) (map[string]any, error) {
 	if len(segs) == 0 {
 		return nil, fmt.Errorf("toml: empty table array header")
 	}
-	parent := navigateTOML(root, segs[:len(segs)-1])
+	parent, err := navigateTOML(root, segs[:len(segs)-1])
+	if err != nil {
+		return nil, err
+	}
 	last := segs[len(segs)-1]
 	m := map[string]any{}
 	switch existing := parent[last].(type) {
 	case nil:
 		parent[last] = []any{m}
 	case []any:
+		if len(existing) == 0 {
+			return nil, fmt.Errorf("toml: %q is not a table array", last)
+		}
+		if _, ok := existing[len(existing)-1].(map[string]any); !ok {
+			return nil, fmt.Errorf("toml: %q is not a table array", last)
+		}
 		parent[last] = append(existing, m)
 	default:
 		return nil, fmt.Errorf("toml: %q is not a table array", last)
@@ -277,6 +313,47 @@ func (p *tomlParser) parseKeySegment() (string, error) {
 	return p.s[start:p.pos], nil
 }
 
+func (p *tomlParser) decodeBasicEscape(b *strings.Builder) error {
+	if p.eof() {
+		return p.errAt("unterminated string")
+	}
+	e := p.s[p.pos]
+	p.pos++
+	switch e {
+	case 'n':
+		b.WriteByte('\n')
+	case 't':
+		b.WriteByte('\t')
+	case 'r':
+		b.WriteByte('\r')
+	case 'b':
+		b.WriteByte('\b')
+	case 'f':
+		b.WriteByte('\f')
+	case '"':
+		b.WriteByte('"')
+	case '\\':
+		b.WriteByte('\\')
+	case 'u', 'U':
+		n := 4
+		if e == 'U' {
+			n = 8
+		}
+		if p.pos+n > len(p.s) {
+			return p.errAt("bad unicode escape")
+		}
+		code, err := strconv.ParseInt(p.s[p.pos:p.pos+n], 16, 32)
+		if err != nil {
+			return p.errAt("bad unicode escape")
+		}
+		p.pos += n
+		b.WriteRune(rune(code))
+	default:
+		b.WriteByte(e)
+	}
+	return nil
+}
+
 func (p *tomlParser) parseBasicString() (string, error) {
 	p.pos++ // opening quote
 	var b strings.Builder
@@ -287,48 +364,75 @@ func (p *tomlParser) parseBasicString() (string, error) {
 		case '"':
 			return b.String(), nil
 		case '\\':
-			if p.eof() {
-				return "", p.errAt("unterminated string")
-			}
-			e := p.s[p.pos]
-			p.pos++
-			switch e {
-			case 'n':
-				b.WriteByte('\n')
-			case 't':
-				b.WriteByte('\t')
-			case 'r':
-				b.WriteByte('\r')
-			case 'b':
-				b.WriteByte('\b')
-			case 'f':
-				b.WriteByte('\f')
-			case '"':
-				b.WriteByte('"')
-			case '\\':
-				b.WriteByte('\\')
-			case 'u', 'U':
-				n := 4
-				if e == 'U' {
-					n = 8
-				}
-				if p.pos+n > len(p.s) {
-					return "", p.errAt("bad unicode escape")
-				}
-				code, err := strconv.ParseInt(p.s[p.pos:p.pos+n], 16, 32)
-				if err != nil {
-					return "", p.errAt("bad unicode escape")
-				}
-				p.pos += n
-				b.WriteRune(rune(code))
-			default:
-				b.WriteByte(e)
+			if err := p.decodeBasicEscape(&b); err != nil {
+				return "", err
 			}
 		case '\n':
 			return "", p.errAt("newline in string")
 		default:
 			b.WriteByte(c)
 		}
+	}
+	return "", p.errAt("unterminated string")
+}
+
+func (p *tomlParser) trimOpeningNewline() {
+	if strings.HasPrefix(p.s[p.pos:], "\r\n") {
+		p.pos += 2
+	} else if !p.eof() && p.s[p.pos] == '\n' {
+		p.pos++
+	}
+}
+
+func (p *tomlParser) parseMultilineBasicString() (string, error) {
+	p.pos += 3 // opening """
+	p.trimOpeningNewline()
+	var b strings.Builder
+	for !p.eof() {
+		c := p.s[p.pos]
+		if c == '"' {
+			q := 0
+			for p.pos+q < len(p.s) && p.s[p.pos+q] == '"' {
+				q++
+			}
+			if q < 3 {
+				for range q {
+					b.WriteByte('"')
+				}
+				p.pos += q
+				continue
+			}
+			if q <= 5 {
+				for range q - 3 {
+					b.WriteByte('"')
+				}
+				p.pos += q
+				return b.String(), nil
+			}
+			return "", p.errAt("invalid quotes in multiline string")
+		}
+		p.pos++
+		if c == '\\' {
+			if p.eof() {
+				return "", p.errAt("unterminated string")
+			}
+			j := p.pos
+			for j < len(p.s) && (p.s[j] == ' ' || p.s[j] == '\t') {
+				j++
+			}
+			if j < len(p.s) && (p.s[j] == '\n' || (p.s[j] == '\r' && j+1 < len(p.s) && p.s[j+1] == '\n')) {
+				p.pos = j
+				for !p.eof() && (p.s[p.pos] == ' ' || p.s[p.pos] == '\t' || p.s[p.pos] == '\r' || p.s[p.pos] == '\n') {
+					p.pos++
+				}
+				continue
+			}
+			if err := p.decodeBasicEscape(&b); err != nil {
+				return "", err
+			}
+			continue
+		}
+		b.WriteByte(c)
 	}
 	return "", p.errAt("unterminated string")
 }
@@ -350,14 +454,52 @@ func (p *tomlParser) parseLiteralString() (string, error) {
 	return s, nil
 }
 
+func (p *tomlParser) parseMultilineLiteralString() (string, error) {
+	p.pos += 3 // opening '''
+	p.trimOpeningNewline()
+	var b strings.Builder
+	for !p.eof() {
+		if p.s[p.pos] == '\'' {
+			q := 0
+			for p.pos+q < len(p.s) && p.s[p.pos+q] == '\'' {
+				q++
+			}
+			if q < 3 {
+				for range q {
+					b.WriteByte('\'')
+				}
+				p.pos += q
+				continue
+			}
+			if q <= 5 {
+				for range q - 3 {
+					b.WriteByte('\'')
+				}
+				p.pos += q
+				return b.String(), nil
+			}
+			return "", p.errAt("invalid quotes in multiline string")
+		}
+		b.WriteByte(p.s[p.pos])
+		p.pos++
+	}
+	return "", p.errAt("unterminated string")
+}
+
 func (p *tomlParser) parseValue() (any, error) {
 	if p.eof() {
 		return nil, p.errAt("expected a value")
 	}
 	switch p.s[p.pos] {
 	case '"':
+		if strings.HasPrefix(p.s[p.pos:], `"""`) {
+			return p.parseMultilineBasicString()
+		}
 		return p.parseBasicString()
 	case '\'':
+		if strings.HasPrefix(p.s[p.pos:], `'''`) {
+			return p.parseMultilineLiteralString()
+		}
 		return p.parseLiteralString()
 	case '[':
 		return p.parseArray()

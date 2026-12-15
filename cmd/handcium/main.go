@@ -6,18 +6,21 @@
 //	handcium agent          HANDCIUM ACP agent over stdio (T3 Code provider)
 //	handcium hands          tools server the web brain calls
 //	handcium setup|register|rotate-token|selftest
-//
 package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"github.com/jayptl-me/handcium/handcium/hands"
 	"github.com/jayptl-me/handcium/internal/bridge"
+	"github.com/jayptl-me/handcium/internal/lease"
 	"github.com/jayptl-me/handcium/internal/mcpserver"
 	"github.com/jayptl-me/handcium/internal/setuptools"
 )
@@ -32,7 +35,15 @@ func main() {
 	os.Exit(run(os.Args))
 }
 
+var runMCPServer = mcpserver.Run
+
+const usageFmt = "usage: %s [serve|bridge|agent|hands|models|setup|register|rotate-token|selftest]\n"
+
 func run(argv []string) int {
+	if len(argv) == 0 {
+		fmt.Fprintf(os.Stderr, usageFmt, "handcium")
+		return 2
+	}
 	prog := filepath.Base(argv[0])
 	prog = strings.TrimSuffix(prog, ".exe")
 	args := argv[1:]
@@ -43,10 +54,12 @@ func run(argv []string) int {
 	} else if len(args) == 0 && prog == "handcium" {
 		cmd = "serve"
 	}
-	ctx := context.Background()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	defer lease.RunExit()
 	switch cmd {
 	case "serve":
-		if err := mcpserver.Run(ctx); err != nil {
+		if err := runMCPServer(ctx); err != nil && !errors.Is(err, context.Canceled) {
 			fmt.Fprintln(os.Stderr, err)
 			return 1
 		}
@@ -83,7 +96,7 @@ func run(argv []string) int {
 	case "selftest":
 		return setuptools.RunSelftest(args)
 	default:
-		fmt.Fprintf(os.Stderr, "usage: %s [serve|bridge|agent|hands|setup|register|rotate-token|selftest]\n", prog)
+		fmt.Fprintf(os.Stderr, usageFmt, prog)
 		return 2
 	}
 }

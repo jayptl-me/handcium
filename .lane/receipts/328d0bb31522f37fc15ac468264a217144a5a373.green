@@ -1,0 +1,7 @@
+branch: stitch/fix-agent-routing-parsing-locking-model-jm0-c236e728-c851-41a7-9555-2b28346383ad
+head: 328d0bb31522f37fc15ac468264a217144a5a373
+base: ada7c4b4dbff302a544ce32a974d0cee72a5de81 (origin/dj/features after enforce-agent-stamping landing)
+merge-tree: git merge-tree --write-tree origin/dj/features <head> exit=0 (no conflicts)
+proof: go build ./... exit=0 ; go test ./handcium/agent/ -> ok github.com/jayptl-me/handcium/handcium/agent ; go-test exit=0 (at checked-out exact head)
+visual: NOT RUN - Go agent internals, no screen surface; no capture faked.
+verdict: MERGE (slices/handcium.md row 24; lead re-verified sequentially at exact head; rpc-serve twin re-check follows)

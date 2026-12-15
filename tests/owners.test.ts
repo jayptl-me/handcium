@@ -90,11 +90,12 @@ test("a release by A returns only A's tabs: not B's, not B's window tab", () => 
   expect(tabsForRelease(ownedTabs, owners, "agent-A")).toEqual([1]);
 });
 
-test("an agentless release returns every owned tab (legacy path, unchanged)", () => {
+test("an agentless release fails closed and returns no tabs", () => {
   const { ownedTabs, owners } = fixture();
-  // Probes call `release` with no agent and their live proofs must keep working.
-  expect(tabsForRelease(ownedTabs, owners, undefined).sort()).toEqual([1, 2, 3]);
-  expect(tabsForRelease(ownedTabs, owners, "").sort()).toEqual([1, 2, 3]);
+  expect(tabsForRelease(ownedTabs, owners, undefined)).toEqual([]);
+  expect(tabsForRelease(ownedTabs, owners, "")).toEqual([]);
+  expect(tabsForRelease(ownedTabs, owners, undefined, true)).toEqual([]);
+  expect(tabsForRelease(ownedTabs, owners, "", true)).toEqual([]);
 });
 
 test("a tab with no owner is not released by A: the legacy path or a person, never a guess", () => {
@@ -202,11 +203,17 @@ test("no bare ownedTabs.delete( anywhere in extension/*.js outside owners.js", (
   expect(lease).toContain("forgetTab(");
 });
 
-test("wiring: ensure_window records the tab it makes, and invents no window ownership", () => {
+test("wiring: ensure_window records the tab it makes and leases the window to this agent only", () => {
   const block = caseBlock("ensure_window");
   expect(block).toContain("recordOwner(");
-  // P1 records tabs only; window ownership is `ownedWindows` + releaseWindow, untouched.
-  expect(block).not.toContain("windowOwners");
+  // P2 (15 Dec 2026): a scoped ensure records the ephemeral window lease for
+  // the caller, allocated under the window lock. The lease map is never
+  // persisted - saveOwned below writes only the tab/window unions.
+  expect(block).toContain("windowOwners.set(");
+  expect(block).toContain("withWindowAllocLock(");
+  const saveStart = BACKGROUND.indexOf("function saveOwned()");
+  expect(saveStart).toBeGreaterThan(-1);
+  expect(BACKGROUND.slice(saveStart, BACKGROUND.indexOf("\n}", saveStart))).not.toContain("windowOwners");
 });
 
 // Worker-start adoption (5 Dec 2026, Jay's pick "Adopt at startup"). A restart wipes `owners`
@@ -282,8 +289,9 @@ test("an explicit includeRecovered closes recovered tabs - and never another age
   expect(tabsForRelease(ownedTabs, owners, "agent-A", true).sort()).toEqual([1, 3]);
   // Still never another live agent's tab, flag or no flag.
   expect(tabsForRelease(ownedTabs, owners, "agent-A", true)).not.toContain(2);
-  // No agent at all keeps the legacy path, flag or no flag.
-  expect(tabsForRelease(ownedTabs, owners, undefined, true).sort()).toEqual([1, 2, 3]);
+  // No agent at all fails closed, flag or no flag.
+  expect(tabsForRelease(ownedTabs, owners, undefined, true)).toEqual([]);
+  expect(tabsForRelease(ownedTabs, owners, "", true)).toEqual([]);
 });
 
 test("the reserved id cannot be claimed: recordOwner refuses `recovered`", () => {
@@ -319,8 +327,13 @@ test("wiring: the worker-start restore adopts, no command path adopts, and the B
   // An agent's release reaches the flag only through the command: `tabsForRelease` is handed
   // `cmd.includeRecovered`, so a plain release can never close a recovered tab (finding 2).
   expect(caseBlock("release")).toContain("tabsForRelease(ownedTabs, owners, cmd.agent, cmd.includeRecovered === true)");
+  // dom_click, dom_fill, and dom_key must require cmd.agent and never fall back to ownedTabs.has(tabId).
+  const domActBlock = caseBlock("dom_key");
+  expect(domActBlock).toContain("owners.get(tabId) === cmd.agent");
+  expect(domActBlock).not.toContain("ownedTabs.has(tabId)");
   // The behaviour change carries its own BUILD stamp (background.js:1-9): the last stamp must
   // not survive it, or a live test cannot tell which build answered.
   expect(BACKGROUND).not.toContain("2026-12-05-worker-lifecycle");
   expect(BACKGROUND).not.toContain("const BUILD = '2026-12-05-adopt-unattributed'");
+  expect(BACKGROUND).not.toContain("const BUILD = '2026-12-06-create-tab-agnostic'");
 });

@@ -1,10 +1,14 @@
 package core
 
 import (
+	"context"
 	"fmt"
-	"path/filepath"
+	"os"
+	"strconv"
 	"strings"
 	"time"
+
+	"github.com/jayptl-me/handcium/handcium/hands"
 )
 
 // Native hands: the same file and command tools, asked of the ACP client
@@ -79,36 +83,42 @@ func (n *Native) Can(family string) bool {
 	return false
 }
 
-func (n *Native) ask(method string, params map[string]any) any {
+func (n *Native) ask(method string, params map[string]any) (any, bool) {
 	if n.Request == nil {
 		n.Log(fmt.Sprintf("native %s fell back: no client request wired", method))
-		return nil
+		return nil, false
 	}
 	answer, err := n.Request(method, params, AskTimeout)
 	if err != nil {
 		n.Log(fmt.Sprintf("native %s fell back: %v", method, err))
-		return nil
+		return nil, false
 	}
 	if m, isMap := answer.(map[string]any); isMap {
 		if errValue, hasErr := m["error"]; hasErr && errValue != nil {
 			n.Log(fmt.Sprintf("native %s fell back: %v", method, errValue))
-			return nil
+			return nil, false
 		}
 		if result, hasResult := m["result"]; hasResult {
-			return result
+			return result, true
 		}
 	}
-	return answer
+	return answer, true
 }
 
-func absPath(workdir, path string) string {
-	if filepath.IsAbs(path) {
-		return path
+func (n *Native) resolveCtx(ctx context.Context) (context.Context, error) {
+	if ctx != nil {
+		if _, err := hands.WorkingDir(ctx); err == nil {
+			return ctx, nil
+		}
 	}
-	if workdir == "" {
-		workdir = "."
+	if n.WorkDir == "" {
+		return nil, fmt.Errorf("working directory is not set")
 	}
-	return filepath.Join(workdir, path)
+	st, err := os.Stat(n.WorkDir)
+	if err != nil || !st.IsDir() {
+		return nil, fmt.Errorf("working directory %q is not a usable directory", n.WorkDir)
+	}
+	return hands.WithContext(context.Background(), n.WorkDir, n.SessionID), nil
 }
 
 func intArg(args map[string]any, key string, fallback int) int {
@@ -117,35 +127,70 @@ func intArg(args map[string]any, key string, fallback int) int {
 		return int(v)
 	case int:
 		return v
+	case int64:
+		return int(v)
 	case string:
-		return atoiSafe(v)
+		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil {
+			return n
+		}
 	}
 	return fallback
 }
 
+func isZeroExit(v any) bool {
+	switch n := v.(type) {
+	case int:
+		return n == 0
+	case int64:
+		return n == 0
+	case float64:
+		return n == 0
+	default:
+		return false
+	}
+}
+
 // ReadFile asks the client for a file, or returns nil to fall back.
 func (n *Native) ReadFile(path string, startLine, maxLines int) map[string]any {
+	return n.readFile(context.TODO(), path, startLine, maxLines)
+}
+
+func (n *Native) readFile(ctx context.Context, path string, startLine, maxLines int) map[string]any {
 	if !n.Can("read") {
 		return nil
 	}
-	full := absPath(n.WorkDir, path)
-	got := n.ask(FSRead, map[string]any{
+	hctx, err := n.resolveCtx(ctx)
+	if err != nil {
+		return map[string]any{"ok": false, "error": err.Error()}
+	}
+	full, err := hands.ResolveRead(hctx, path)
+	if err != nil {
+		return map[string]any{"ok": false, "error": err.Error()}
+	}
+	got, ok := n.ask(FSRead, map[string]any{
 		"sessionId": n.SessionID, "path": full, "line": 1, "limit": 100000,
 	})
+	if !ok {
+		n.FellBack++
+		return nil
+	}
 	m, isMap := got.(map[string]any)
 	if !isMap {
 		n.FellBack++
 		return nil
 	}
-	content, hasContent := m["content"]
-	if !hasContent {
+	content, isStr := m["content"].(string)
+	if !isStr {
 		n.FellBack++
 		return nil
 	}
-	lines := strings.Split(fmt.Sprint(content), "\n")
-	// Python splitlines drops a trailing empty piece; match line counts.
-	if len(lines) > 0 && lines[len(lines)-1] == "" && strings.HasSuffix(fmt.Sprint(content), "\n") {
-		lines = lines[:len(lines)-1]
+	var lines []string
+	if content != "" {
+		lines = strings.Split(content, "\n")
+		// Python splitlines drops a trailing empty piece; match line counts.
+		if len(lines) > 0 && lines[len(lines)-1] == "" && strings.HasSuffix(content, "\n") {
+			lines = lines[:len(lines)-1]
+		}
 	}
 	first := startLine - 1
 	if first < 0 {
@@ -154,11 +199,14 @@ func (n *Native) ReadFile(path string, startLine, maxLines int) map[string]any {
 	if maxLines <= 0 {
 		maxLines = 2000
 	}
-	end := first + maxLines
-	if end > len(lines) {
-		end = len(lines)
+	var chunk []string
+	if first < len(lines) {
+		end := len(lines)
+		if maxLines < len(lines)-first {
+			end = first + maxLines
+		}
+		chunk = lines[first:end]
 	}
-	chunk := lines[first:end]
 	n.Routed++
 	return map[string]any{
 		"ok": true, "path": full, "start_line": first + 1,
@@ -169,14 +217,25 @@ func (n *Native) ReadFile(path string, startLine, maxLines int) map[string]any {
 
 // WriteFile asks the client to write a file, or returns nil to fall back.
 func (n *Native) WriteFile(path, content string) map[string]any {
+	return n.writeFile(context.TODO(), path, content)
+}
+
+func (n *Native) writeFile(ctx context.Context, path, content string) map[string]any {
 	if !n.Can("write") {
 		return nil
 	}
-	full := absPath(n.WorkDir, path)
-	got := n.ask(FSWrite, map[string]any{
+	hctx, err := n.resolveCtx(ctx)
+	if err != nil {
+		return map[string]any{"ok": false, "error": err.Error()}
+	}
+	full, err := hands.Resolve(hctx, path)
+	if err != nil {
+		return map[string]any{"ok": false, "error": err.Error()}
+	}
+	_, ok := n.ask(FSWrite, map[string]any{
 		"sessionId": n.SessionID, "path": full, "content": content,
 	})
-	if got == nil {
+	if !ok {
 		n.FellBack++
 		return nil
 	}
@@ -189,14 +248,33 @@ func (n *Native) WriteFile(path, content string) map[string]any {
 // RunCommand asks the client's terminal to run one command, or nil to fall
 // back. timeoutS is accepted for parity; each ask is bounded by AskTimeout.
 func (n *Native) RunCommand(command string, timeoutS float64) map[string]any {
+	return n.runCommand(context.TODO(), command, timeoutS)
+}
+
+func (n *Native) runCommand(ctx context.Context, command string, timeoutS float64) map[string]any {
 	_ = timeoutS
 	if !n.Can("terminal") {
 		return nil
 	}
-	made := n.ask(TermCreate, map[string]any{
+	hctx, err := n.resolveCtx(ctx)
+	if err != nil {
+		return map[string]any{"ok": false, "error": err.Error()}
+	}
+	if refused := hands.CheckCommand(hctx, command); refused != nil {
+		return refused
+	}
+	cwd, err := hands.WorkingDir(hctx)
+	if err != nil || cwd == "" {
+		cwd = n.WorkDir
+	}
+	made, ok := n.ask(TermCreate, map[string]any{
 		"sessionId": n.SessionID, "command": command, "args": []any{},
-		"cwd": n.WorkDir, "env": []any{}, "outputByteLimit": 200000,
+		"cwd": cwd, "env": []any{}, "outputByteLimit": 200000,
 	})
+	if !ok {
+		n.FellBack++
+		return nil
+	}
 	madeMap, _ := made.(map[string]any)
 	tid := ""
 	if madeMap != nil {
@@ -210,14 +288,20 @@ func (n *Native) RunCommand(command string, timeoutS float64) map[string]any {
 	}
 	var exitCode any
 	var out any
+	var outOK bool
 	func() {
-		defer func() { n.ask(TermRelease, map[string]any{"sessionId": n.SessionID, "terminalId": tid}) }()
-		done := n.ask(TermWait, map[string]any{"sessionId": n.SessionID, "terminalId": tid})
-		if dm, isMap := done.(map[string]any); isMap {
-			exitCode = dm["exitCode"]
+		defer func() { _, _ = n.ask(TermRelease, map[string]any{"sessionId": n.SessionID, "terminalId": tid}) }()
+		if done, doneOK := n.ask(TermWait, map[string]any{"sessionId": n.SessionID, "terminalId": tid}); doneOK {
+			if dm, isMap := done.(map[string]any); isMap {
+				exitCode = dm["exitCode"]
+			}
 		}
-		out = n.ask(TermOutput, map[string]any{"sessionId": n.SessionID, "terminalId": tid})
+		out, outOK = n.ask(TermOutput, map[string]any{"sessionId": n.SessionID, "terminalId": tid})
 	}()
+	if !outOK {
+		n.FellBack++
+		return nil
+	}
 	outMap, isMap := out.(map[string]any)
 	if !isMap {
 		n.FellBack++
@@ -227,7 +311,7 @@ func (n *Native) RunCommand(command string, timeoutS float64) map[string]any {
 	output, _ := outMap["output"].(string)
 	truncated, _ := outMap["truncated"].(bool)
 	return map[string]any{
-		"ok": exitCode == 0, "command": command, "exit_code": exitCode,
+		"ok": isZeroExit(exitCode), "command": command, "exit_code": exitCode,
 		"stdout": output, "truncated": truncated, "routed": "client terminal",
 	}
 }
@@ -240,6 +324,12 @@ var RoutedNames = map[string]string{
 // Call routes one tool call to the client, or returns nil so the caller uses
 // the in-process hands.
 func (n *Native) Call(name string, arguments map[string]any) map[string]any {
+	return n.CallContext(context.TODO(), name, arguments)
+}
+
+// CallContext routes one tool call to the client using ctx for hands
+// confinement checks, or returns nil so the caller uses the in-process hands.
+func (n *Native) CallContext(ctx context.Context, name string, arguments map[string]any) map[string]any {
 	if _, ok := RoutedNames[name]; !ok {
 		return nil
 	}
@@ -250,18 +340,18 @@ func (n *Native) Call(name string, arguments map[string]any) map[string]any {
 	switch name {
 	case "read_file":
 		path, _ := args["path"].(string)
-		return n.ReadFile(path, intArg(args, "start_line", 1), intArg(args, "max_lines", 2000))
+		return n.readFile(ctx, path, intArg(args, "start_line", 1), intArg(args, "max_lines", 2000))
 	case "write_file":
 		path, _ := args["path"].(string)
 		content, _ := args["content"].(string)
-		return n.WriteFile(path, content)
+		return n.writeFile(ctx, path, content)
 	default:
 		command, _ := args["command"].(string)
 		timeout := 100.0
 		if v, isNum := args["timeout_s"].(float64); isNum {
 			timeout = v
 		}
-		return n.RunCommand(command, timeout)
+		return n.runCommand(ctx, command, timeout)
 	}
 }
 

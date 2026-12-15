@@ -5,14 +5,14 @@
 // chrome-devtools-mcp. Tools Dia cannot support stay present and fail with an
 // explicit message instead of silently missing.
 //
-// Every bridge command carries this process's agent id (internal/lease), so the
-// extension can hand back only the tabs this server opened.
+// One Server per stdio session. Its opaque, non-persistent owner scopes
+// every browser command and the disconnect release to that session alone.
 package mcpserver
 
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -29,16 +29,15 @@ import (
 
 	"github.com/jayptl-me/handcium/internal/bridgecommand"
 	"github.com/jayptl-me/handcium/internal/lease"
+	"github.com/jayptl-me/handcium/internal/sysutil"
 )
 
 const serverName = "handcium"
 const serverVersion = "0.1.0"
 
-const instructions = "Controls the Dia browser the user already has open. Tool names, pageId routing " +
-	"and uid element references follow chrome-devtools-mcp. Start with list_pages, " +
-	"then take_snapshot to get uids. Page calls focus the tab, because Dia freezes " +
-	"background tabs. Claim a page with dia_claim, and call dia_close_session when " +
-	"finished: it closes this session's tabs and detaches."
+const instructions = "Controls only pages claimed by this session in Dia. Start with dia_claim or new_page, " +
+	"then list_pages and take_snapshot. End with dia_close_session and check failedToClose and failedToDetach. " +
+	"Global diagnostics, debugger-free DOM commands and CDP methods outside the scoped allowlist are unavailable."
 
 // Server holds all mutable server state. mu serializes tool execution: Python
 // used a thread-local caller tab because FastMCP ran tools on many threads and
@@ -47,6 +46,9 @@ const instructions = "Controls the Dia browser the user already has open. Tool n
 // clients call tools sequentially anyway.
 type Server struct {
 	mu sync.Mutex
+
+	owner         string
+	releaseOnExit bool
 
 	bridgeURL   string
 	callTimeout float64 // seconds, DIA_CALL_TIMEOUT
@@ -59,6 +61,8 @@ type Server struct {
 	tabToPage map[int64]int64 // tabId -> pageId
 	nextPage  int64
 
+	nextUID     int64                      // never recycle a uid after a fresh snapshot
+	snapshots   map[int64]string           // pageId -> last verified worker snapshot
 	uids        map[string]int64           // "page_uid" -> backendNodeId
 	netIDs      map[int64][]string         // pageId -> requestIds in full-list order
 	consoleIDs  map[int64][]map[string]any // pageId -> entries
@@ -79,11 +83,13 @@ func New() *Server {
 		}
 	}
 	s := &Server{
+		owner:       lease.NewAgentID(),
 		bridgeURL:   bridgeURL,
 		callTimeout: callTimeout,
 		nextPage:    1,
 		pages:       map[int64]int64{},
 		tabToPage:   map[int64]int64{},
+		snapshots:   map[int64]string{},
 		uids:        map[string]int64{},
 		netIDs:      map[int64][]string{},
 		consoleIDs:  map[int64][]map[string]any{},
@@ -102,7 +108,7 @@ func (s *Server) defaultSpawnBridge() {
 	cmd.Stdout = io.Discard
 	cmd.Stderr = io.Discard
 	cmd.Stdin = nil
-	detach(cmd)
+	sysutil.DetachProcess(cmd)
 	if err := cmd.Start(); err != nil {
 		return
 	}
@@ -113,16 +119,21 @@ func (s *Server) defaultSpawnBridge() {
 // bridge transport
 // ---------------------------------------------------------------------------
 
+// No redirects, including health probes: a redirect must never move the
+// local token or re-submit a command outside the versioned endpoint.
+func localClient(timeout time.Duration) *http.Client {
+	client := bridgecommand.Client()
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	client.Timeout = timeout
+	return client
+}
+
 func (s *Server) bridgeAlive() bool {
-	if bridgecommand.URLRefusal(s.bridgeURL) != "" {
+	if _, err := lease.ScopedURL(s.bridgeURL); err != nil {
 		return false
 	}
-	resp, err := bridgecommand.Client().Get(s.bridgeURL + "/health")
-	if err != nil {
-		return false
-	}
-	defer resp.Body.Close()
-	return resp.StatusCode == http.StatusOK
+	res := bridgecommand.ProbeHealth(context.Background(), localClient(3*time.Second), strings.TrimRight(s.bridgeURL, "/")+"/health")
+	return res.Status == bridgecommand.HealthOK
 }
 
 func (s *Server) ensureBridge() {
@@ -142,11 +153,14 @@ func (s *Server) ensureBridge() {
 // bridgeToken reads the token per call so a rotation takes effect without a
 // restart; the value is never logged.
 func bridgeToken() string {
-	candidates := []string{}
-	if v := os.Getenv("DIA_BRIDGE_TOKEN"); v != "" {
+	if v := strings.TrimSpace(os.Getenv("DIA_BRIDGE_TOKEN")); v != "" {
 		return v
 	}
-	if v := os.Getenv("DIA_BRIDGE_TOKEN_FILE"); v != "" {
+	candidates := []string{}
+	if v := strings.TrimSpace(os.Getenv("DIA_BRIDGE_TOKEN_PATH")); v != "" {
+		candidates = append(candidates, v)
+	}
+	if v := strings.TrimSpace(os.Getenv("DIA_BRIDGE_TOKEN_FILE")); v != "" {
 		candidates = append(candidates, v)
 	}
 	candidates = append(candidates, ".bridge-token")
@@ -159,87 +173,137 @@ func bridgeToken() string {
 		)
 	}
 	for _, p := range candidates {
-		b, err := os.ReadFile(p)
-		if err == nil {
-			return strings.TrimSpace(string(b))
+		if tok, ok := readTokenFile(p); ok {
+			return tok
 		}
 	}
 	return ""
 }
 
+func readTokenFile(p string) (string, bool) {
+	root, err := os.OpenRoot(filepath.Dir(p))
+	if err != nil {
+		return "", false
+	}
+	defer func() { _ = root.Close() }()
+	b, err := root.ReadFile(filepath.Base(p))
+	if err != nil {
+		return "", false
+	}
+	return strings.TrimSpace(string(b)), true
+}
+
+// closeOnExit is per client, not the process-global lease exit hook. Do
+// not replay an explicit release, even if its outcome was unconfirmed.
+func (s *Server) closeOnExit() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.releaseOnExit {
+		s.releaseOnExit = false
+		lease.SendExit(s.bridgeURL, bridgeToken(), s.owner)
+	}
+}
+
 func (s *Server) bridge(cmd map[string]any, timeout float64) (map[string]any, error) {
-	if refused := bridgecommand.URLRefusal(s.bridgeURL); refused != "" {
-		return nil, errors.New(refused)
+	endpoint, err := lease.ScopedURL(s.bridgeURL)
+	if err != nil {
+		return nil, err
+	}
+	scoped, err := s.scopedCommand(cmd)
+	if err != nil {
+		return nil, err
+	}
+	if os.Getenv("DIA_WAKE") == "1" {
+		if age := s.pollerAge(); age == nil || *age > 10 {
+			wakeDia()
+		}
 	}
 	if !s.bridgeAlive() {
 		s.ensureBridge()
 	}
-	window := timeout
-	if window <= 0 {
-		window = s.callTimeout
+	token := bridgeToken()
+	if token == "" {
+		return nil, errors.New(bridgecommand.TokenRefusal(""))
 	}
-	payload := map[string]any{
-		"cmd":     lease.Stamp(cmd, lease.AgentID),
-		"timeout": window,
-	}
-	// A process that has reached this line may own a tab, so it must give it
-	// back even when killed rather than asked to detach. Armed once.
-	lease.ArmExit(func() {
-		lease.SendExit(s.bridgeURL, bridgeToken(), lease.AgentID)
-	})
-	body, _ := json.Marshal(payload)
-	req, err := http.NewRequest(http.MethodPost, s.bridgeURL+"/request", bytes.NewReader(body))
+	body, err := json.Marshal(map[string]any{"cmd": scoped, "timeout": timeout})
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("content-type", "application/json")
-	req.Header.Set("x-bridge-token", bridgeToken())
-	client := *bridgecommand.Client()
-	client.Timeout = time.Duration(window+10) * time.Second
-	resp, err := client.Do(req)
+	req, err := bridgecommand.NewRequestWithToken(http.MethodPost, endpoint, bytes.NewReader(body), token)
 	if err != nil {
-		return nil, fmt.Errorf("bridge unreachable (%s). Check that Dia is running with "+
-			"the Handcium extension loaded: chrome://extensions, Developer mode, Load unpacked.", err)
+		return nil, err
+	}
+	switch cmd["type"] {
+	case "claim", "ensure_window":
+		s.releaseOnExit = true
+	case "release":
+		s.releaseOnExit = false
+	}
+	resp, err := localClient(time.Duration(timeout+10) * time.Second).Do(req)
+	if err != nil {
+		return nil, errors.New("ERR_SCOPED_UNCONFIRMED: bridge did not confirm the command; do not replay")
 	}
 	defer resp.Body.Close()
-	raw, _ := io.ReadAll(resp.Body)
-	out := map[string]any{}
-	_ = json.Unmarshal(raw, &out)
-	if resp.StatusCode != http.StatusOK {
-		said := strings.TrimSpace(strAny(out["error"]))
-		if (resp.StatusCode == 401 || resp.StatusCode == 403) &&
-			(strings.Contains(strings.ToLower(said), "token") || said == "") {
-			return nil, errors.New(bridgecommand.TokenRefusal(said))
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		return nil, errors.New(bridgecommand.TokenRefusal(""))
+	}
+	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed {
+		return nil, errors.New("ERR_SCOPED_CAPABILITY: this bridge does not support scoped browser commands")
+	}
+	const maxReceipt = 16 << 20
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxReceipt+1))
+	if err != nil || len(raw) > maxReceipt {
+		return nil, errors.New("ERR_SCOPED_UNCONFIRMED: unreadable bridge receipt; do not replay")
+	}
+	var out map[string]any
+	if json.Unmarshal(raw, &out) != nil || out["scopedProtocol"] != lease.ScopedProtocol {
+		return nil, errors.New("ERR_SCOPED_UNCONFIRMED: missing versioned bridge receipt; do not replay")
+	}
+	ok, typed := out["ok"].(bool)
+	if !typed || resp.StatusCode != http.StatusOK || !ok {
+		message := strAny(out["error"])
+		if message == "" {
+			message = "scoped browser command was not confirmed; do not replay"
 		}
-		if said == "" {
-			said = fmt.Sprintf("bridge refused the command (HTTP %d).", resp.StatusCode)
+		if code, _ := out["code"].(string); code != "" {
+			message = code + ": " + message
 		}
-		return nil, errors.New(said)
+		return nil, errors.New(message)
+	}
+	// The authenticated bridge correlates the worker ACK and result. Require
+	// its actual dispatch receipt, not merely a versioned success flag.
+	var receipt struct {
+		Lease int64
+	}
+	id, _ := out["id"].(string)
+	if _, err := hex.DecodeString(id); len(id) != 12 || err != nil ||
+		json.Unmarshal(raw, &receipt) != nil || receipt.Lease <= 0 {
+		return nil, errors.New("ERR_SCOPED_UNCONFIRMED: missing dispatch receipt; do not replay")
+	}
+	if _, has := out["result"]; !has || out["error"] != nil || out["code"] != nil {
+		return nil, errors.New("ERR_SCOPED_UNCONFIRMED: conflicting or missing result; do not replay")
 	}
 	return out, nil
 }
 
 func (s *Server) health() map[string]any {
-	if bridgecommand.URLRefusal(s.bridgeURL) != "" {
+	if _, err := lease.ScopedURL(s.bridgeURL); err != nil {
 		return nil
 	}
-	resp, err := bridgecommand.Client().Get(s.bridgeURL + "/health")
-	if err != nil {
+	res := bridgecommand.ProbeHealth(context.Background(), localClient(3*time.Second), strings.TrimRight(s.bridgeURL, "/")+"/health")
+	if res.Status != bridgecommand.HealthOK {
 		return nil
 	}
-	defer resp.Body.Close()
-	out := map[string]any{}
-	_ = json.NewDecoder(resp.Body).Decode(&out)
-	return out
+	return res.Data
 }
 
 func (s *Server) pollerAge() *float64 {
-	h := s.health()
-	if h == nil {
+	health := s.health()
+	if health == nil {
 		return nil
 	}
-	if f, ok := numVal(h["last_poll_seconds_ago"]); ok {
-		return &f
+	if age, ok := numVal(health["last_poll_seconds_ago"]); ok {
+		return &age
 	}
 	return nil
 }
@@ -259,84 +323,128 @@ func wakeDia() bool {
 	return cmd.Run() == nil
 }
 
-// tabAgnostic mirrors TAB_AGNOSTIC in the extension: commands that carry their
-// own tab handling. Everything else must name the caller's tab, or the
-// extension uses whichever tab it touched last and two servers read each
-// other's page (measured 3 Dec 2026).
-var tabAgnostic = map[string]bool{
-	"status": true, "list_tabs": true, "claim": true, "release": true,
-	"attach": true, "detach": true, "new_window": true, "list_windows": true,
-	"close_window": true, "ensure_window": true, "tidy_windows": true,
-	"create_tab": true, "close_tab": true, "activate_tab": true,
-	"reload_extension": true,
+// scopedCommand is the sole wire shape for MCP. Do not infer isolation
+// from a separate status probe: a different worker can take the next call.
+func (s *Server) scopedCommand(cmd map[string]any) (map[string]any, error) {
+	if !lease.ValidOwner(s.owner) {
+		return nil, errors.New("scoped browser commands require a live owner")
+	}
+	for _, field := range []string{"agent", "requireOwner", "force", "includeRecovered", "id", "lease"} {
+		if _, supplied := cmd[field]; supplied {
+			return nil, fmt.Errorf("reserved browser command field: %s", field)
+		}
+	}
+	op := lease.Stamp(cmd, s.owner)
+	switch op["type"] {
+	case "status", "list_tabs", "ensure_window", "claim", "release":
+		// Every window command is owner-verified: ensure leases a window to
+		// this server's owner only, and claim/release act only inside it.
+		op["requireOwner"] = true
+		if _, has := op["tabId"]; has {
+			return nil, errUnscopedTool
+		}
+		if _, supplied := op["windowId"]; supplied || op["type"] == "claim" {
+			if !validBrowserID(op["windowId"]) {
+				return nil, errors.New("a verified window is required")
+			}
+		}
+	case "attach", "activate_tab", "close_tab", "detach", "eval", "navigate", "snapshot", "cdp",
+		"screenshot", "uid_click", "uid_hover", "uid_fill":
+		if op["type"] == "cdp" {
+			switch op["method"] {
+			case "Input.insertText", "Input.dispatchKeyEvent", "Input.dispatchMouseEvent", "Page.reload":
+			default:
+				return nil, errUnscopedTool
+			}
+		}
+		if _, named := op["tabId"]; !named && s.attachedTab != nil {
+			switch op["type"] {
+			case "eval", "navigate", "snapshot", "cdp":
+				op["tabId"] = *s.attachedTab
+			}
+		}
+		if !validBrowserID(op["tabId"]) {
+			return nil, errors.New("scoped browser command requires a specific owned tab")
+		}
+		switch op["type"] {
+		case "screenshot", "uid_click", "uid_hover", "uid_fill":
+			if s.attachedTab == nil || *s.attachedTab != intVal(op["tabId"]) ||
+				s.current == nil || s.pages[*s.current] != *s.attachedTab {
+				return nil, errors.New("no verified target for the requested page")
+			}
+			if op["type"] == "uid_fill" {
+				fields, _ := op["fields"].([]scopedFillField)
+				want := s.snapshots[*s.current]
+				if len(fields) == 0 || len(fields) > 32 || want == "" || op["snapshotId"] != want {
+					return nil, errors.New("fill requires verified fields from one fresh snapshot")
+				}
+			} else if _, has := op["backendNodeId"]; has || op["type"] != "screenshot" {
+				want := s.snapshots[*s.current]
+				if !validBrowserID(op["backendNodeId"]) || want == "" || op["snapshotId"] != want {
+					return nil, errors.New("this element requires a fresh snapshot of the same page")
+				}
+			}
+		}
+		op["requireOwner"] = true
+	default:
+		return nil, errUnscopedTool
+	}
+	return lease.ScopedCommand(op), nil
 }
 
-func (s *Server) tabbed(cmd map[string]any) map[string]any {
-	t, _ := cmd["type"].(string)
-	if tabAgnostic[t] {
-		return cmd
-	}
-	if _, has := cmd["tabId"]; has {
-		return cmd
-	}
-	tab := s.attachedTab
-	if tab == nil {
-		return cmd
-	}
-	out := make(map[string]any, len(cmd)+1)
-	for k, v := range cmd {
-		out[k] = v
-	}
-	out["tabId"] = *tab
-	return out
+func validBrowserID(v any) bool {
+	n, ok := numVal(v)
+	return ok && n > 0 && n <= math.MaxInt32 && n == math.Trunc(n)
 }
 
 func (s *Server) call(cmd map[string]any, timeout float64) (any, error) {
-	cmd = s.tabbed(cmd)
-	window := timeout
-	if window <= 0 {
-		window = s.callTimeout
+	if timeout <= 0 {
+		timeout = s.callTimeout
 	}
-	if age := s.pollerAge(); age == nil || *age > 10 {
-		wakeDia()
-	}
-	res, err := s.bridge(cmd, window)
+	res, err := s.bridge(cmd, timeout)
 	if err != nil {
 		return nil, err
 	}
-	// Retry only what the bridge proves never started and can no longer start:
-	// a second send of a click that did run would click twice.
-	if !truthy(res["ok"]) && strings.Contains(strAny(res["error"]), "timeout waiting for extension") &&
-		res["started"] == false && truthy(res["withdrawn"]) {
-		wakeDia()
-		res, err = s.bridge(cmd, math.Max(45, window))
-		if err != nil {
-			return nil, err
+	// A successful transport alone is not evidence of acting on the right tab.
+	fields, _ := res["result"].(map[string]any)
+	switch cmd["type"] {
+	case "status":
+		if fields["scopedProtocol"] != lease.ScopedProtocol || fields["scopedBrowserCommands"] != true {
+			return nil, errors.New("unconfirmed scoped browser status")
 		}
-	}
-	if !truthy(res["ok"]) {
-		msg := strAny(res["error"])
-		if msg == "" {
-			msg = "unknown bridge error"
+		return map[string]any{
+			"build": fields["build"], "scopedProtocol": lease.ScopedProtocol, "scopedBrowserCommands": true,
+		}, nil
+	case "attach", "activate_tab":
+		if fields["tabId"] != float64(intVal(cmd["tabId"])) ||
+			(cmd["type"] == "attach" && fields["ownerVerified"] != true) {
+			return nil, errors.New("unconfirmed target tab")
 		}
-		if strings.Contains(msg, "timeout waiting for extension") {
-			state := "It never started."
-			if truthy(res["started"]) {
-				state = "It started, so it may still finish: check the page before repeating it."
-			}
-			if stale := bridgecommand.PollDiagnosis(s.health()); stale != "" {
-				return nil, fmt.Errorf("Dia's extension did not answer. %s", stale)
-			}
-			return nil, fmt.Errorf("Dia's extension did not answer in time. %s Its worker may be parked: "+
-				"call status to wake it (the 1-minute alarm also does), then call again. If it "+
-				"never answers, reload the extension in chrome://extensions.", state)
+	case "snapshot", "screenshot", "uid_click", "uid_hover", "uid_fill":
+		if fields["tabId"] != float64(intVal(cmd["tabId"])) || fields["ownerVerified"] != true {
+			return nil, errors.New("unconfirmed target for scoped action; do not replay")
 		}
-		return nil, errors.New(msg)
+		if cmd["type"] == "snapshot" && fields["snapshotId"] != res["id"] {
+			return nil, errors.New("unconfirmed snapshot identity")
+		}
+		if snapshot, has := cmd["snapshotId"]; has && fields["snapshotId"] != snapshot {
+			return nil, errors.New("unconfirmed snapshot; do not replay")
+		}
+		if id, has := cmd["backendNodeId"]; has && fields["backendNodeId"] != float64(intVal(id)) {
+			return nil, errors.New("unconfirmed element; do not replay")
+		}
+	case "close_tab":
+		if fields["closed"] != float64(intVal(cmd["tabId"])) {
+			return nil, errors.New("unconfirmed tab close")
+		}
 	}
 	return res["result"], nil
 }
 
 func (s *Server) cdp(method string, params map[string]any, timeout float64) (map[string]any, error) {
+	if err := cdpMethodRefusal(method); err != nil {
+		return nil, err
+	}
 	if params == nil {
 		params = map[string]any{}
 	}
@@ -377,12 +485,17 @@ func (s *Server) listTabs() ([]map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
-	tabs, _ := res.([]any)
+	tabs, ok := res.([]any)
+	if !ok {
+		return nil, errors.New("unconfirmed scoped tab list")
+	}
 	out := make([]map[string]any, 0, len(tabs))
 	for _, t := range tabs {
-		if m, ok := t.(map[string]any); ok {
-			out = append(out, m)
+		m, ok := t.(map[string]any)
+		if !ok || m["ownerVerified"] != true || m["ours"] != true || !validBrowserID(m["tabId"]) {
+			return nil, errors.New("unverified tab in scoped tab list")
 		}
+		out = append(out, m)
 	}
 	return out, nil
 }
@@ -400,6 +513,7 @@ func (s *Server) refreshPages() (map[int64]int64, error) {
 		if !live[tabID] {
 			delete(s.tabToPage, tabID)
 			delete(s.pages, pid)
+			s.forgetSnapshot(pid)
 		}
 	}
 	for _, t := range tabs {
@@ -424,15 +538,21 @@ func (s *Server) usePage(pageID *int64) (int64, error) {
 	if pageID != nil {
 		if _, has := pages[*pageID]; !has {
 			return 0, fmt.Errorf("unknown pageId %d: that page is closed or was never opened. "+
-				"Call list_pages for the current ids.", *pageID)
+				"Call list_pages for the current ids", *pageID)
 		}
 	}
 	var pid int64
 	if pageID != nil {
 		pid = *pageID
 	} else if s.current != nil {
-		if _, has := pages[*s.current]; has {
-			pid = *s.current
+		if _, has := pages[*s.current]; !has {
+			return 0, errors.New("the selected page is no longer available; choose a page explicitly")
+		}
+		pid = *s.current
+	} else if s.attachedTab != nil {
+		pid = s.tabToPage[*s.attachedTab]
+		if pid == 0 {
+			return 0, errors.New("the attached tab is no longer available; choose a page explicitly")
 		}
 	}
 	if pid == 0 {
@@ -450,7 +570,6 @@ func (s *Server) usePage(pageID *int64) (int64, error) {
 		if _, err := s.call(map[string]any{"type": "attach", "tabId": tabID}, 30); err != nil {
 			return 0, err
 		}
-		s.attachedTab = &tabID
 	}
 	s.attachedTab = &tabID
 	// Background rule: a tab only needs to be shown once to keep running
@@ -505,10 +624,44 @@ func (s *Server) pagesText() (string, error) {
 	return "## Pages\n" + body, nil
 }
 
+func (s *Server) forgetSnapshot(pageID int64) {
+	delete(s.snapshots, pageID)
+	prefix := fmt.Sprintf("%d_", pageID)
+	for uid := range s.uids {
+		if strings.HasPrefix(uid, prefix) {
+			delete(s.uids, uid)
+		}
+	}
+}
+
+// Resolve the UID's own page before any attach, activation or click. Never
+// substitute a different current tab for a stale or mismatched UID.
+func (s *Server) lookupUIDPage(requested *int64, uid string) (int64, int64, error) {
+	prefix, _, ok := strings.Cut(uid, "_")
+	page, err := strconv.ParseInt(prefix, 10, 64)
+	backend, has := s.uids[uid]
+	if !ok || err != nil || !has || s.snapshots[page] == "" ||
+		(requested != nil && *requested != page) {
+		return 0, 0, errors.New("unknown or expired uid; take a fresh snapshot of the requested page")
+	}
+	return page, backend, nil
+}
+
+func (s *Server) useUIDPage(requested *int64, uid string) (int64, int64, error) {
+	page, backend, err := s.lookupUIDPage(requested, uid)
+	if err != nil {
+		return 0, 0, err
+	}
+	if _, err := s.usePage(&page); err != nil {
+		return 0, 0, err
+	}
+	return page, backend, nil
+}
+
 func (s *Server) uidNode(uid string) (int64, error) {
 	backend, has := s.uids[uid]
 	if !has {
-		return 0, fmt.Errorf("unknown uid %q. Call take_snapshot first and use a uid from it.", uid)
+		return 0, fmt.Errorf("unknown uid %q. Call take_snapshot first and use a uid from it", uid)
 	}
 	return backend, nil
 }
@@ -557,13 +710,16 @@ func (s *Server) callOnElement(backendNodeID int64, function string, args []any)
 		if desc == "" {
 			desc = strAny(dm["text"])
 		}
+		if desc == "" {
+			desc = "script evaluation failed"
+		}
 		return nil, errors.New(desc)
 	}
 	result, _ := res["result"].(map[string]any)
 	return result["value"], nil
 }
 
-type box struct{ X, Y, Width, Height float64 }
+type box struct{ X, Y, Left, Top, Width, Height float64 }
 
 func (s *Server) elemBox(backendNodeID int64) (box, error) {
 	if err := s.ensureDOM(); err != nil {
@@ -587,11 +743,15 @@ func (s *Server) elemBox(backendNodeID int64) (box, error) {
 	}
 	xs := []float64{quad[0], quad[2], quad[4], quad[6]}
 	ys := []float64{quad[1], quad[3], quad[5], quad[7]}
+	minX, maxX := minF(xs), maxF(xs)
+	minY, maxY := minF(ys), maxF(ys)
 	return box{
-		X:      (minF(xs) + maxF(xs)) / 2,
-		Y:      (minF(ys) + maxF(ys)) / 2,
-		Width:  maxF(xs) - minF(xs),
-		Height: maxF(ys) - minF(ys),
+		X:      (minX + maxX) / 2,
+		Y:      (minY + maxY) / 2,
+		Left:   minX,
+		Top:    minY,
+		Width:  maxX - minX,
+		Height: maxY - minY,
 	}, nil
 }
 
@@ -626,12 +786,24 @@ var keyCodes = map[string]struct {
 var modifiers = map[string]int{"Alt": 1, "Control": 2, "Meta": 4, "Shift": 8}
 
 func (s *Server) pressKey(key string) error {
-	parts := strings.Split(key, "+")
 	mods := 0
-	for _, p := range parts[:len(parts)-1] {
-		mods |= modifiers[p]
+	var base string
+	if key == "+" {
+		base = "+"
+	} else if strings.HasSuffix(key, "++") {
+		base = "+"
+		if prefix := key[:len(key)-2]; prefix != "" {
+			for _, p := range strings.Split(prefix, "+") {
+				mods |= modifiers[p]
+			}
+		}
+	} else {
+		parts := strings.Split(key, "+")
+		for _, p := range parts[:len(parts)-1] {
+			mods |= modifiers[p]
+		}
+		base = parts[len(parts)-1]
 	}
-	base := parts[len(parts)-1]
 	kc, has := keyCodes[base]
 	code, text := 0, ""
 	if has {
@@ -639,13 +811,16 @@ func (s *Server) pressKey(key string) error {
 	} else if len([]rune(base)) == 1 {
 		r := []rune(base)[0]
 		code, text = int(r), base
+		if r >= 'a' && r <= 'z' {
+			code = int(r - 'a' + 'A')
+		}
 	}
 	common := map[string]any{
 		"key": base, "code": base,
 		"windowsVirtualKeyCode": code, "nativeVirtualKeyCode": code,
 		"modifiers": mods,
 	}
-	if text != "" && mods == 0 {
+	if text != "" && mods&^modifiers["Shift"] == 0 {
 		common["text"] = text
 	}
 	down := cloneMap(common)
@@ -660,21 +835,22 @@ func (s *Server) pressKey(key string) error {
 }
 
 func (s *Server) snapshotText(pageID int64) (string, error) {
-	res, err := s.call(map[string]any{"type": "snapshot"}, 0)
+	s.forgetSnapshot(pageID)
+	tab := s.pages[pageID]
+	if tab <= 0 || s.attachedTab == nil || *s.attachedTab != tab || s.current == nil || *s.current != pageID {
+		return "", errors.New("snapshot requires the selected page")
+	}
+	res, err := s.call(map[string]any{"type": "snapshot", "tabId": tab}, 0)
 	if err != nil {
 		return "", err
 	}
 	m, _ := res.(map[string]any)
-	elements, _ := m["elements"].([]any)
-	prefix := fmt.Sprintf("%d:", pageID)
-	_ = prefix
-	for k := range s.uids {
-		if strings.HasPrefix(k, fmt.Sprintf("%d_", pageID)) {
-			delete(s.uids, k)
-		}
+	elements, ok := m["elements"].([]any)
+	if !ok {
+		return "", errors.New("unconfirmed snapshot elements")
 	}
+	s.snapshots[pageID] = strAny(m["snapshotId"])
 	lines := []string{"## Latest page snapshot"}
-	index := 0
 	for _, elAny := range elements {
 		el, _ := elAny.(map[string]any)
 		backend, has := numVal(el["backendNodeId"])
@@ -686,10 +862,13 @@ func (s *Server) snapshotText(pageID int64) (string, error) {
 			if err != nil {
 				continue
 			}
-			backend, has = float64(n), true
+			backend = float64(n)
 		}
-		index++
-		uid := fmt.Sprintf("%d_%d", pageID, index)
+		if !validBrowserID(backend) {
+			continue
+		}
+		s.nextUID++
+		uid := fmt.Sprintf("%d_%d", pageID, s.nextUID)
 		s.uids[uid] = int64(backend)
 		role := strAny(el["role"])
 		if role == "" {
@@ -705,7 +884,7 @@ func (s *Server) snapshotText(pageID int64) (string, error) {
 }
 
 func unsupported(what, why, alternative string) error {
-	return fmt.Errorf("%s is not available when driving Dia. %s Use %s instead.", what, why, alternative)
+	return fmt.Errorf("%s is not available when driving Dia. %s Use %s instead", what, why, alternative)
 }
 
 // num clamps a caller number like run-limits.js; non-numbers take the default.
@@ -806,6 +985,3 @@ func maxF(xs []float64) float64 {
 	}
 	return m
 }
-
-var _ = base64.StdEncoding
-var _ = context.Background

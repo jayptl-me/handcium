@@ -1,6 +1,7 @@
 package setuptools
 
 import (
+	"bytes"
 	"fmt"
 	"net"
 	"net/http"
@@ -252,9 +253,15 @@ func (f *fakeDia) call(cmd map[string]any, _ time.Duration) (map[string]any, *Ca
 		return ok(map[string]any{"requests": list})
 	case "body":
 		return ok(map[string]any{"body": "<html>example</html>"})
-	case "create_tab":
+	case "ensure_window":
+		return ok(map[string]any{"windowId": 7})
+	case "claim":
 		f.openedOwnTab = true
-		return ok(map[string]any{"tabId": 2})
+		return ok(map[string]any{"tabId": 2, "windowId": 7, "ours": true, "ownerVerified": true})
+	case "detach":
+		return ok(map[string]any{"detached": []any{2}})
+	case "close_tab":
+		return ok(map[string]any{"closed": 2})
 	case "console":
 		return ok(map[string]any{"entries": []any{
 			map[string]any{"text": "dia-bridge console probe"}}})
@@ -377,4 +384,129 @@ func TestSelftestScreenshotWritten(t *testing.T) {
 	if err != nil || string(data) != "hello" {
 		t.Fatalf("screenshot = %q err=%v", data, err)
 	}
+}
+
+func TestCannotRunErrorAndSelftestMain(t *testing.T) {
+	cr := &CannotRun{Line: "bridge unreachable", Reason: "without a bridge"}
+	if got := cr.Error(); got != "bridge unreachable" {
+		t.Fatalf("CannotRun.Error() = %q, want %q", got, "bridge unreachable")
+	}
+
+	// Missing token -> exit 1, nothing on stderr.
+	cfg, _ := selftestCfg(t, "http://127.0.0.1:9777")
+	if rc := SelftestMain(nil, cfg); rc != 1 {
+		t.Fatalf("missing token rc=%d, want 1", rc)
+	}
+
+	// Stop error -> exit 1 and stop.Line written to Err.
+	cfg, root := selftestCfg(t, "http://127.0.0.1:9777")
+	writeFile(t, filepath.Join(root, ".bridge-token"), "stub-token\n")
+	cfg.Call = func(cmd map[string]any, timeout time.Duration) (map[string]any, *CannotRun) {
+		return nil, &CannotRun{Line: "bridge down line", Reason: "without a bridge"}
+	}
+	if rc := SelftestMain(nil, cfg); rc != 1 {
+		t.Fatalf("stop error rc=%d, want 1", rc)
+	}
+	if !strings.Contains(cfg.Err.(*bytes.Buffer).String(), "bridge down line") {
+		t.Fatalf("expected stop.Line on stderr, got: %q", cfg.Err.(*bytes.Buffer).String())
+	}
+
+	// Full green run -> exit 0.
+	cfg, root = selftestCfg(t, "http://127.0.0.1:9777")
+	writeFile(t, filepath.Join(root, ".bridge-token"), "stub-token\n")
+	cfg.Call = (&fakeDia{fetchValue: 200, requests: requestsOK}).call
+	cfg.ScreenshotPath = filepath.Join(t.TempDir(), "shot.png")
+	if rc := SelftestMain(nil, cfg); rc != 0 {
+		t.Fatalf("green SelftestMain rc=%d, want 0\nout:\n%s", rc, outText(cfg))
+	}
+}
+
+func TestHTTPCallSurfacesBad200Bodies(t *testing.T) {
+	t.Run("malformed JSON on HTTP 200 returns CannotRun", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{not valid json`))
+		}))
+		t.Cleanup(srv.Close)
+
+		cfg, root := selftestCfg(t, srv.URL)
+		writeFile(t, filepath.Join(root, ".bridge-token"), selftestToken+"\n")
+		res, stop := HTTPCall(cfg, map[string]any{"type": "status"}, 5*time.Second)
+		if stop == nil {
+			t.Fatalf("expected *CannotRun for malformed HTTP 200 JSON, got res=%#v", res)
+		}
+	})
+
+	t.Run("truncated HTTP 200 body returns CannotRun", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hj, ok := w.(http.Hijacker)
+			if !ok {
+				t.Fatal("ResponseWriter does not support hijacking")
+			}
+			conn, buf, err := hj.Hijack()
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, _ = buf.WriteString("HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{\"ok\":true")
+			_ = buf.Flush()
+			_ = conn.Close()
+		}))
+		t.Cleanup(srv.Close)
+
+		cfg, root := selftestCfg(t, srv.URL)
+		writeFile(t, filepath.Join(root, ".bridge-token"), selftestToken+"\n")
+		res, stop := HTTPCall(cfg, map[string]any{"type": "status"}, 5*time.Second)
+		if stop == nil {
+			t.Fatalf("expected *CannotRun for truncated HTTP 200 body, got res=%#v", res)
+		}
+	})
+
+	t.Run("empty HTTP 200 body returns empty map", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+		t.Cleanup(srv.Close)
+
+		cfg, root := selftestCfg(t, srv.URL)
+		writeFile(t, filepath.Join(root, ".bridge-token"), selftestToken+"\n")
+		res, stop := HTTPCall(cfg, map[string]any{"type": "status"}, 5*time.Second)
+		if stop != nil || res == nil || len(res) != 0 {
+			t.Fatalf("empty 200 body: res=%#v stop=%v, want empty map and nil stop", res, stop)
+		}
+	})
+}
+
+func TestSelftestScreenshotDecodeAndWriteErrorsFail(t *testing.T) {
+	t.Run("invalid base64 fails screenshot check", func(t *testing.T) {
+		cfg, root := selftestCfg(t, "http://127.0.0.1:9777")
+		base := &fakeDia{fetchValue: 200, requests: requestsOK}
+		cfg.Call = func(cmd map[string]any, timeout time.Duration) (map[string]any, *CannotRun) {
+			if cmd["type"] == "shot" {
+				return map[string]any{"ok": true, "result": map[string]any{"base64": "%%%not-base64%%%"}}, nil
+			}
+			return base.call(cmd, timeout)
+		}
+		cfg.ScreenshotPath = filepath.Join(t.TempDir(), "shot.png")
+		writeFile(t, filepath.Join(root, ".bridge-token"), "stub-token\n")
+		code, _ := SelftestRun(cfg)
+		out := outText(cfg)
+		line := rowLine(t, out, "screenshot")
+		if !strings.HasPrefix(line, "[FAIL]") || code != 1 {
+			t.Fatalf("invalid base64 must fail screenshot row: code=%d line=%q\n%s", code, line, out)
+		}
+	})
+
+	t.Run("write failure fails screenshot check", func(t *testing.T) {
+		cfg, root := selftestCfg(t, "http://127.0.0.1:9777")
+		cfg.Call = (&fakeDia{fetchValue: 200, requests: requestsOK}).call
+		// Point ScreenshotPath at a directory so os.WriteFile fails.
+		cfg.ScreenshotPath = t.TempDir()
+		writeFile(t, filepath.Join(root, ".bridge-token"), "stub-token\n")
+		code, _ := SelftestRun(cfg)
+		out := outText(cfg)
+		line := rowLine(t, out, "screenshot")
+		if !strings.HasPrefix(line, "[FAIL]") || code != 1 {
+			t.Fatalf("write error must fail screenshot row: code=%d line=%q\n%s", code, line, out)
+		}
+	})
 }

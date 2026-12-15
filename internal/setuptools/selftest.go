@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"github.com/jayptl-me/handcium/internal/bridgecommand"
+	"github.com/jayptl-me/handcium/internal/lease"
+	"github.com/jayptl-me/handcium/internal/sysutil"
 )
 
 // Checks is one name per self-test row, in run order: 18, like the tally.
@@ -100,7 +102,7 @@ func HTTPCall(c Config, cmd map[string]any, timeout time.Duration) (map[string]a
 	if refusal := bridgecommand.BridgeURLRefusal(url); refusal != "" {
 		return nil, &CannotRun{Line: refusal, Reason: "without the bridge"}
 	}
-	client := &http.Client{Transport: &http.Transport{Proxy: nil}, Timeout: timeout + 10*time.Second}
+	client := bridgecommand.ClientWithTimeout(timeout + 10*time.Second)
 	req, err := http.NewRequest(http.MethodPost, url, strings.NewReader(body))
 	if err != nil {
 		return nil, &CannotRun{Line: unreachableLine(c), Reason: "without the bridge"}
@@ -112,7 +114,6 @@ func HTTPCall(c Config, cmd map[string]any, timeout time.Duration) (map[string]a
 		return nil, &CannotRun{Line: unreachableLine(c), Reason: "without the bridge"}
 	}
 	defer resp.Body.Close()
-	data, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode == 403 {
 		return nil, &CannotRun{Line: refusedTokenLine(c), Reason: "with a token the bridge refuses"}
 	}
@@ -120,9 +121,21 @@ func HTTPCall(c Config, cmd map[string]any, timeout time.Duration) (map[string]a
 		return nil, &CannotRun{Line: httpStatusLine(resp.StatusCode),
 			Reason: fmt.Sprintf("while the bridge answers HTTP %d", resp.StatusCode)}
 	}
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, &CannotRun{
+			Line:   fmt.Sprintf("could not read the bridge response (%v)", err),
+			Reason: "while reading the bridge response",
+		}
+	}
 	var m map[string]any
 	if len(bytes.TrimSpace(data)) > 0 {
-		_ = json.Unmarshal(data, &m)
+		if err := json.Unmarshal(data, &m); err != nil {
+			return nil, &CannotRun{
+				Line:   fmt.Sprintf("the bridge returned invalid JSON (%v)", err),
+				Reason: "while the bridge returns invalid JSON",
+			}
+		}
 	}
 	if m == nil {
 		m = map[string]any{}
@@ -137,12 +150,56 @@ func (c Config) call(cmd map[string]any, timeout time.Duration) (map[string]any,
 	return HTTPCall(c, cmd, timeout)
 }
 
-func truncateRunes(s string, n int) string {
-	r := []rune(s)
-	if len(r) > n {
-		return string(r[:n])
+// scopedCall sends one owner-scoped command for the selftest's own tab.
+// Legacy close_tab and detach are refused by the bridge (HTTP 409); the
+// old cleanup panicked on that refusal, aborting every later check and
+// leaking the probe tab. A scoped failure is reported as an ordinary
+// ok:false reply instead, so the tally still accounts for each check.
+func (c Config) scopedCall(cmd map[string]any, timeout time.Duration) map[string]any {
+	c = c.withDefaults()
+	if c.Call != nil {
+		res, cr := c.Call(cmd, timeout)
+		if cr != nil {
+			return map[string]any{"ok": false, "error": cr.Line}
+		}
+		if res == nil {
+			return map[string]any{"ok": false, "error": "no reply"}
+		}
+		return res
 	}
-	return s
+	token := LoadToken(c)
+	if token == "" {
+		return map[string]any{"ok": false, "error": missingTokenLine(c)}
+	}
+	endpoint, err := lease.ScopedURL(c.BridgeURL)
+	if err != nil {
+		return map[string]any{"ok": false, "error": err.Error()}
+	}
+	payload := map[string]any{"cmd": lease.ScopedCommand(cmd), "timeout": timeout.Seconds()}
+	body := marshalNoEscape(payload)
+	req, err := http.NewRequest(http.MethodPost, endpoint, strings.NewReader(body))
+	if err != nil {
+		return map[string]any{"ok": false, "error": unreachableLine(c)}
+	}
+	req.Header.Set("content-type", "application/json")
+	bridgecommand.SetTokenHeader(req, token)
+	// Never replay a token-bearing command at a redirect target.
+	client := bridgecommand.ClientWithTimeout(timeout + 10*time.Second)
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resp, err := client.Do(req)
+	if err != nil {
+		return map[string]any{"ok": false, "error": unreachableLine(c)}
+	}
+	defer resp.Body.Close()
+	data, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode != 200 {
+		return map[string]any{"ok": false, "error": httpStatusLine(resp.StatusCode)}
+	}
+	var m map[string]any
+	if json.Unmarshal(data, &m) != nil || m["scopedProtocol"] != lease.ScopedProtocol {
+		return map[string]any{"ok": false, "error": "scoped reply unconfirmed"}
+	}
+	return m
 }
 
 func okRow(c Config, name string, res map[string]any, detail string) bool {
@@ -157,7 +214,7 @@ func okRow(c Config, name string, res map[string]any, detail string) bool {
 		fmt.Fprintf(c.Out, "[%s] %s\n", mark, name)
 	}
 	if !good {
-		fmt.Fprintf(c.Out, "         %s\n", truncateRunes(fmt.Sprint(orEmpty(res["error"])), 200))
+		fmt.Fprintf(c.Out, "         %s\n", sysutil.TruncateRunes(fmt.Sprint(orEmpty(res["error"])), 200))
 	}
 	return good
 }
@@ -263,7 +320,7 @@ func extensionLine(res map[string]any) string {
 	if errText == "" {
 		errText = "no error given"
 	}
-	return "no Dia extension is answering (" + truncateRunes(errText, 120) +
+	return "no Dia extension is answering (" + sysutil.TruncateRunes(errText, 120) +
 		") - load it in Dia at chrome://extensions, Developer mode, Load unpacked, choose the " +
 		"extension folder, then run this again"
 }
@@ -335,13 +392,13 @@ func runChecks(c Config, results *[]bool) (stop *CannotRun) {
 	if !attached && noExtension(res) {
 		panic(&CannotRun{Line: extensionLine(res), Reason: "without Dia"})
 	}
-	appendOK("attach to live tab", res, truncateRunes(marshalNoEscape(res["result"]), 110))
+	appendOK("attach to live tab", res, sysutil.TruncateRunes(marshalNoEscape(res["result"]), 110))
 	if !attached {
 		line := orEmptyStr(res["error"])
 		if line == "" {
 			line = "attach failed"
 		}
-		panic(&CannotRun{Line: truncateRunes(line, 200), Reason: "without an attached tab"})
+		panic(&CannotRun{Line: sysutil.TruncateRunes(line, 200), Reason: "without an attached tab"})
 	}
 
 	res = defaultCall(map[string]any{"type": "cdp", "method": "Page.bringToFront", "params": map[string]any{}})
@@ -357,7 +414,7 @@ func runChecks(c Config, results *[]bool) (stop *CannotRun) {
 
 	res = defaultCall(map[string]any{"type": "eval", "expression": "JSON.stringify({title:document.title," +
 		"url:location.href,w:innerWidth,h:innerHeight,els:document.querySelectorAll('*').length})"})
-	appendOK("eval / read page state", res, truncateRunes(pythonStr(resultValue(res)), 150))
+	appendOK("eval / read page state", res, sysutil.TruncateRunes(pythonStr(resultValue(res)), 150))
 
 	res = defaultCall(map[string]any{"type": "snapshot"})
 	els, _ := resultMap(res)["elements"].([]any)
@@ -380,7 +437,7 @@ func runChecks(c Config, results *[]bool) (stop *CannotRun) {
 	appendOK("fill input via native setter", res, pythonStr(resultValue(res)))
 
 	res = defaultCall(map[string]any{"type": "click", "selector": "#dia-bridge-btn"})
-	appendOK("click element", res, truncateRunes(marshalNoEscape(res["result"]), 100))
+	appendOK("click element", res, sysutil.TruncateRunes(marshalNoEscape(res["result"]), 100))
 
 	res = defaultCall(map[string]any{"type": "eval",
 		"expression": "document.getElementById('dia-bridge-out').textContent"})
@@ -407,9 +464,9 @@ func runChecks(c Config, results *[]bool) (stop *CannotRun) {
 		// answer is the check, and its error text is the useful line.
 		appendOK("fetch completes on focused tab",
 			map[string]any{"ok": false, "error": "the page returned no HTTP status"},
-			truncateRunes(pythonStr(fetchValue), 40))
+			sysutil.TruncateRunes(pythonStr(fetchValue), 40))
 	} else {
-		appendOK("fetch completes on focused tab", res, truncateRunes(pythonStr(fetchValue), 40))
+		appendOK("fetch completes on focused tab", res, sysutil.TruncateRunes(pythonStr(fetchValue), 40))
 	}
 
 	c.Sleep(time.Second)
@@ -443,17 +500,26 @@ func runChecks(c Config, results *[]bool) (stop *CannotRun) {
 			fmt.Sprintf("%d requests; no response was captured", len(reqs)))
 	} else {
 		appendOK("network capture", res, fmt.Sprintf("%d requests; last with status=%s status=%v",
-			len(reqs), truncateRunes(fmt.Sprint(target["url"]), 60), target["status"]))
+			len(reqs), sysutil.TruncateRunes(fmt.Sprint(target["url"]), 60), target["status"]))
 	}
 
 	// Bodies on a page we do not own can be refused, so verify retrieval
-	// on a tab this test opens and closes itself.
-	own := defaultCall(map[string]any{"type": "create_tab", "url": "https://example.com/", "active": true})
-	ownTab := resultMap(own)["tabId"]
+	// on a tab this test opens and closes itself. Claim, eval, detach
+	// and close ride the scoped protocol under one selftest owner, so
+	// cleanup can never fall back to the refused legacy path.
+	ownOwner := lease.NewAgentID()
+	ownWin := c.scopedCall(map[string]any{"type": "ensure_window", "agent": ownOwner, "requireOwner": true}, 20*time.Second)
+	var ownTab any
+	if ownWindow := resultMap(ownWin)["windowId"]; ownWindow != nil {
+		claimed := c.scopedCall(map[string]any{"type": "claim", "agent": ownOwner, "requireOwner": true,
+			"windowId": ownWindow, "url": "https://example.com/", "active": true}, 20*time.Second)
+		ownTab = resultMap(claimed)["tabId"]
+	}
+	var ownDetach map[string]any
 	if ownTab != nil {
 		c.Sleep(time.Second)
-		call(map[string]any{"type": "attach", "tabId": ownTab}, 20*time.Second)
-		call(map[string]any{"type": "eval",
+		c.scopedCall(map[string]any{"type": "attach", "agent": ownOwner, "requireOwner": true, "tabId": ownTab}, 20*time.Second)
+		c.scopedCall(map[string]any{"type": "eval", "agent": ownOwner, "requireOwner": true, "tabId": ownTab,
 			"expression": "fetch('/?dia-body=1',{cache:'no-store'}).then(r=>r.status)", "awaitPromise": true},
 			40*time.Second)
 		c.Sleep(time.Second)
@@ -475,12 +541,13 @@ func runChecks(c Config, results *[]bool) (stop *CannotRun) {
 				}
 			}
 			appendOK("read response body (own tab)", res,
-				fmt.Sprintf("%d chars: %s", len(body), truncateRunes(fmt.Sprintf("%q", body), 60)))
+				fmt.Sprintf("%d chars: %s", len(body), sysutil.TruncateRunes(fmt.Sprintf("%q", body), 60)))
 		} else {
 			appendOK("read response body (own tab)",
 				map[string]any{"ok": false, "error": "probe request not captured"}, "")
 		}
-		defaultCall(map[string]any{"type": "close_tab", "tabId": ownTab})
+		ownDetach = c.scopedCall(map[string]any{"type": "detach", "agent": ownOwner, "requireOwner": true, "tabId": ownTab}, 20*time.Second)
+		c.scopedCall(map[string]any{"type": "close_tab", "agent": ownOwner, "requireOwner": true, "tabId": ownTab}, 20*time.Second)
 		if homeTab != nil {
 			call(map[string]any{"type": "attach", "tabId": homeTab}, 20*time.Second)
 			defaultCall(map[string]any{"type": "cdp", "method": "Page.bringToFront", "params": map[string]any{}})
@@ -512,22 +579,37 @@ func runChecks(c Config, results *[]bool) (stop *CannotRun) {
 	}
 	if data != "" {
 		raw, err := base64.StdEncoding.DecodeString(data)
-		if err == nil {
+		if err != nil {
+			appendOK("screenshot",
+				map[string]any{"ok": false, "error": fmt.Sprintf("invalid screenshot base64: %v", err)},
+				"")
+		} else {
 			path := c.ScreenshotPath
 			if path == "" {
 				path = "/tmp/dia-live-selftest.png"
 			}
-			_ = os.WriteFile(path, raw, 0o644)
-			appendOK("screenshot", res, fmt.Sprintf("%d bytes -> %s", len(raw), path))
-		} else {
-			appendOK("screenshot", res, "")
+			if err := os.WriteFile(path, raw, 0o600); err != nil {
+				appendOK("screenshot",
+					map[string]any{"ok": false, "error": fmt.Sprintf("could not write screenshot %s: %v", path, err)},
+					"")
+			} else {
+				appendOK("screenshot", res, fmt.Sprintf("%d bytes -> %s", len(raw), path))
+			}
 		}
 	} else {
 		appendOK("screenshot", res, "")
 	}
 
-	res = defaultCall(map[string]any{"type": "detach"})
-	appendOK("detach (banner cleared)", res, "")
+	// The detach row reports the scoped detach of the selftest's own
+	// tab above. The live tab attached for the early checks is Jay's,
+	// so no scoped detach may touch it; its banner clears when that
+	// attachment ends with the worker, never by a sweep from here.
+	if ownDetach != nil {
+		appendOK("detach (banner cleared)", ownDetach, "")
+	} else {
+		appendOK("detach (banner cleared)",
+			map[string]any{"ok": false, "error": "no own tab was detached"}, "")
+	}
 	return nil
 }
 

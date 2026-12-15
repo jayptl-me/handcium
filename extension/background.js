@@ -6,14 +6,18 @@
 // "which build is running" on 3 Dec 2026 and a live sweep contradicted the
 // code on disk. The `status` reply's `browser` field is the second,
 // shape-level way to tell them apart; this string is the first.
-const BUILD = '2026-12-06-create-tab-agnostic';
+const BUILD = '2026-12-15-cookie-scope-cdp-allowlist';
+const SCOPED_PROTOCOL = 'handcium.scoped.v1';
+// Only locally validated envelopes receive this symbol; JSON cannot provide it.
+const SCOPED_WORK = Symbol('scoped browser work');
+const scopedSnapshots = new Map(); // tabId -> latest live, caller-visible node set
 
 // Dia Live Bridge — command channel.
 // The extension long-polls the local bridge for commands and executes them against a
 // live Dia tab through chrome.debugger (CDP 1.3). No launch flag, no restart.
 //
 // Commands: status, list_tabs, attach, detach, eval, cdp, navigate, snapshot,
-//           click, click_text, fill, network, body, console, shot,
+//           click, fill, network, body, console, shot,
 //           batch, wait_for, type, editor_set, press, reload_extension
 //           act, find, scroll, drag, mouse  (real input; 2026-11-26)
 //           claim, release  (work in our own tab, never Jay's; 2026-11-26)
@@ -27,13 +31,26 @@ const BUILD = '2026-12-06-create-tab-agnostic';
 // straight into Monaco/CodeMirror), `type` (one instant Input.insertText instead
 // of per-key events) and `press` (a shortcut instead of hunting a button).
 
-import { batchRefusal, isWhatsAppUrl, needsWhatsAppPage } from './whatsapp-guard.js';
+import { batchRefusal, isWhatsAppUrl } from './whatsapp-guard.js';
 import { domActRefusal, domActBatchRefusal, isActablePage, SEND_LABEL, SEND_ICON } from './dom-act-guard.js';
 import { collectBudgetMs, commandLimitMs, frozenTabRefusal, runWithLimit, scrollSteps, scrollWaitMs } from './run-limits.js';
 import { isEmptyShell, isWebPage, pageKind, isClosableOrphan, sweepableEmpty, tidyDecision } from './page-kind.js';
-import { loadClaimedWindows, planWindowReuse, releaseWindow } from './window-lease.js';
-import { adoptUnattributed, forgetTab, recordOwner, tabsForRelease, unattributedFor } from './owners.js';
+import { loadClaimedWindows, planAgentWindow, planWindowReuse, releaseWindow } from './window-lease.js';
+import { adoptUnattributed, forgetTab, ownsLiveTab, recordOwner, RECOVERED_OWNER, requireCleanupAgent, tabsForRelease, unattributedFor } from './owners.js';
 import { resolveCommandTab } from './command-tab.js';
+import {
+  cdpMethodRefusal,
+  cookieDomainRefusal,
+  cookieTabRefusal,
+  cookieValuesForExport,
+} from './cdp-guard.js';
+import {
+  buildInterceptCommand,
+  clearTabCapture,
+  deleteTabState,
+  getTabState,
+  recordDebuggerEvent,
+} from './tab-state.js';
 
 const BRIDGE = 'http://127.0.0.1:9777';
 // Our own pages, so a window holding one of them can be told from a person's window.
@@ -64,8 +81,6 @@ let lastTabId = null;        // the most recently attached, for a command that n
 // B had just attached. An identified caller now resolves to its own tab, or to a refusal
 // (extension/command-tab.js). Callers with no identity keep `lastTabId`, for the probes.
 const lastTabFor = new Map();  // agent id -> tab id
-let lastDialog = null;
-let lastDrag = null;         // drag data captured from Input.dragIntercepted
 // Tabs this extension opened. Driving a tab Jay opened himself is a different
 // act: it moves under him and keystrokes land where he is typing. So the rules
 // are his: work in our own tab, refuse his unless it is named (force), and only
@@ -84,6 +99,21 @@ const owners = new Map();   // tabId -> agentId
 // nothing in it, because a probe opened one per chat and only closed the tab. Remembering the
 // window ids is what lets a later pass find them again after a worker restart.
 const ownedWindows = new Set();
+// Which live agent leases which owned window (15 Dec 2026, P2): windowId ->
+// agent, beside ownedWindows. Ephemeral by design, exactly like `owners`:
+// never persisted, so a worker restart starts with no leases and a scoped
+// ensure allocates fresh under the cap instead of trusting a stored id.
+const windowOwners = new Map();
+// Window allocation is serialized on this promise chain (15 Dec 2026, P2):
+// prune, decide and create run as one unit, so two helpers ensuring at the
+// same instant cannot both pass the cap check, and a duplicate ensure from
+// one helper reuses the lease the first call just recorded.
+let windowAllocChain = Promise.resolve();
+function withWindowAllocLock(fn) {
+  const run = windowAllocChain.then(fn, fn);
+  windowAllocChain = run.then(() => {}, () => {});
+  return run;
+}
 // Storage that survives a reload. `session` does not: measured 3 Dec 2026, after a
 // reload_extension the extension had forgotten the window it made a minute earlier, so
 // `tidy_windows` could no longer recognise it and the shell stayed on Jay's screen. Local
@@ -110,9 +140,8 @@ const ownedReady = chrome.storage.local.get(['ownedTabs', 'ownedWindows'])
     // shared window. Re-owning them under `recovered` is bookkeeping only: nothing is closed
     // here, the union is not touched, a tab with a live owner is attributed and left alone, and
     // only ids already in `ownedTabs` (tabs this extension opened) can be claimed. One pass per
-    // worker start - this restore chain runs once at module load, never on a command. The legacy
-    // release closes a recovered tab; an agent's plain release reports it and closes none, and
-    // closes it only when the caller explicitly sends `includeRecovered` (5 Dec 2026, fix round 2).
+    // worker start - this restore chain runs once at module load, never on a command.
+    // A recovered tab is reported, not evidence of a current live owner.
     adoptUnattributed(ownedTabs, owners);
     saveOwned();   // a window or tab that closed while we were asleep is dropped from the list
   })
@@ -124,7 +153,7 @@ const ownedReady = chrome.storage.local.get(['ownedTabs', 'ownedWindows'])
 async function pruneStaleWindows() {
   await ownedReady;
   const plan = await planWindowReuse(chrome, [...ownedWindows], (id) => ownedTabs.has(id));
-  for (const id of plan.drop) ownedWindows.delete(id);
+  for (const id of plan.drop) { ownedWindows.delete(id); windowOwners.delete(id); }
   if (plan.drop.length) saveOwned();
   return plan;
 }
@@ -134,13 +163,12 @@ function saveOwned() {
     .set({ ownedTabs: [...ownedTabs], ownedWindows: [...ownedWindows] })
     .catch(() => {});
 }
-const net = new Map();       // requestId -> record
-const consoleLog = [];       // {level, text, ts, stack?}
-const MAX_LOG = 500;
-let mockRules = [];          // [{urlPattern, status, body, headers, contentType}]
+// Per-tab CDP capture and interception state keyed by tabId so concurrent
+// attached sessions cannot read or clear each other's network, console,
+// dialog, drag, init-script, or mock-rule state.
+const tabStates = new Map(); // tabId -> {net, consoleLog, mockRules, lastDialog, lastDrag, initScripts}
 let screencast = null;       // {frames: [{ts, data}], format, quality, maxWidth}
 let videoActive = false;     // frames go to the offscreen muxer instead of the caller
-let initScripts = [];        // ids from Page.addScriptToEvaluateOnNewDocument
 
 async function post(path, payload) {
   return fetch(BRIDGE + path, {
@@ -151,13 +179,21 @@ async function post(path, payload) {
 }
 
 // ---------- CDP send ----------
-async function send(method, params = {}) {
-  if (attachedTabId == null) throw new Error('not attached to a tab');
-  return chrome.debugger.sendCommand({ tabId: attachedTabId }, method, params);
+async function sendTo(tabId, method, params = {}) {
+  if (tabId == null) throw new Error('not attached to a tab');
+  return chrome.debugger.sendCommand({ tabId }, method, params);
 }
 
-async function attach(tabId) {
-  if (attached.has(tabId)) { lastTabId = tabId; attachedTabId = tabId; return { tabId, already: true }; }
+async function send(method, params = {}) {
+  return sendTo(attachedTabId, method, params);
+}
+
+async function attach(tabId, requiredOwner = null) {
+  // An explicitly scoped command must not redirect another command's legacy selection.
+  if (attached.has(tabId)) {
+    if (requiredOwner == null) lastTabId = attachedTabId = tabId;
+    return { tabId, already: true };
+  }
   // A tab created a moment ago has no URL yet: chrome.tabs.create resolves
   // before the navigation commits, so asking too early reads url '' and looks
   // like an unattachable page (proved 2026-11-26, claim failed on it).
@@ -170,6 +206,8 @@ async function attach(tabId) {
     if (!tab) throw new Error('no such tab: ' + tabId);
   }
   if (!/^(https?|file|about):/i.test(tab.url || '')) throw new Error('cannot attach to ' + (tab.url || 'unknown').slice(0, 40));
+  // A navigation wait above may outlive the lease. Check again before the debugger call.
+  if (requiredOwner != null && !owns(requiredOwner, tabId)) throw new Error('tab ownership changed before attach');
   try {
     await chrome.debugger.attach({ tabId }, '1.3');
   } catch (e) {
@@ -181,6 +219,7 @@ async function attach(tabId) {
     // site (2 Dec 2026 08:01) gave up on a tab it could have driven. Adopt it instead: this
     // worker's own `attached` map still has to learn the tab, because the map is per worker.
     if (/Another debugger is already attached/i.test(m)) {
+      if (requiredOwner != null) throw new Error('cannot prove this debugger belongs to this session');
       attached.set(tabId, true);
       attachedTabId = tabId;
       lastTabId = tabId;
@@ -193,25 +232,32 @@ async function attach(tabId) {
     }
     throw e;
   }
+  if (requiredOwner != null && !owns(requiredOwner, tabId)) throw new Error('tab ownership changed during attach');
   attached.set(tabId, true);
-  attachedTabId = tabId;
-  lastTabId = tabId;
-  await send('Runtime.enable');
-  await send('Network.enable', { maxTotalBufferSize: 100000000, maxResourceBufferSize: 20000000 });
-  await send('Page.enable');
-  await send('Log.enable');
-  await send('DOM.enable');
+  if (requiredOwner == null) lastTabId = attachedTabId = tabId;
+  // A timed-out setup may resume after a later command selected another tab.
+  // Pin each enable to this tab; never consult the shared selection after an await.
+  const enable = (method, params = {}) => {
+    if (!attached.has(tabId) || (requiredOwner != null && !owns(requiredOwner, tabId))) {
+      throw new Error('attachment changed during setup');
+    }
+    return chrome.debugger.sendCommand({ tabId }, method, params);
+  };
+  await enable('Runtime.enable');
+  await enable('Network.enable', { maxTotalBufferSize: 100000000, maxResourceBufferSize: 20000000 });
+  await enable('Page.enable');
+  await enable('Log.enable');
+  await enable('DOM.enable');
   return { tabId, url: tab.url, title: tab.title };
 }
 
-async function detachTab(tabId) {
-  if (!attached.has(tabId)) return { tabId, detached: false };
-  try { await chrome.debugger.detach({ tabId }); } catch (e) {}
+function clearAttachment(tabId) {
+  scopedSnapshots.delete(tabId);
   attached.delete(tabId);
+  deleteTabState(tabStates, tabId);
   forgetLastTab(tabId);
   if (lastTabId === tabId) lastTabId = attached.keys().next().value ?? null;
   if (attachedTabId === tabId) attachedTabId = lastTabId;
-  return { tabId, detached: true };
 }
 
 // A tab that is gone is nobody's last tab. Called wherever a tab stops being attached, so a reused
@@ -220,73 +266,72 @@ function forgetLastTab(tabId) {
   for (const [agent, tab] of lastTabFor) if (tab === tabId) lastTabFor.delete(agent);
 }
 
-async function detach() {
-  const ids = [...attached.keys()];
-  for (const id of ids) await detachTab(id);
-  attachedTabId = null;
-  return { detached: true, tabs: ids };
+function owns(agent, tabId) {
+  return ownsLiveTab(ownedTabs, owners, agent, tabId);
+}
+
+async function detachOwned(agent, tabId, receipt) {
+  if (!owns(agent, tabId)) throw new Error('cannot detach a tab outside this session');
+  if (!attached.has(tabId)) return;
+  try {
+    await chrome.debugger.detach({ tabId });
+  } catch (e) {
+    receipt.failedToDetach.push(tabId);
+    return;
+  }
+  clearAttachment(tabId);
+  receipt.detached.push(tabId);
+}
+
+// A caller-supplied window id is never evidence. Derive the window from the live tab,
+// and distinguish an unreadable snapshot from a window containing only this tab.
+async function closeOwned(agent, tabId, receipt) {
+  if (!owns(agent, tabId)) throw new Error('cannot close a tab outside this session');
+  const tab = await chrome.tabs.get(tabId);
+  if (tab?.id !== tabId || !Number.isSafeInteger(tab.windowId) || tab.windowId < 0) {
+    throw new Error('cannot verify the tab window');
+  }
+  const wid = tab.windowId;
+  const readWindow = async () => {
+    const win = await chrome.windows.get(wid, { populate: true });
+    if (win?.id !== wid || !Array.isArray(win.tabs) || !win.tabs.some(t => t.id === tabId)
+        || !owns(agent, tabId)) throw new Error('cannot verify the tab in its window');
+    return win;
+  };
+  let win = await readWindow();
+  if (attached.has(tabId)) {
+    await detachOwned(agent, tabId, receipt);
+    if (receipt.failedToDetach.includes(tabId)) throw new Error('could not detach this tab');
+    // A sibling may have arrived, or the tab moved, during debugger teardown.
+    win = await readWindow();
+  }
+  if (!owns(agent, tabId)) throw new Error('tab ownership changed during cleanup');
+  if (ownedWindows.has(wid) && win.tabs.length === 1 && win.focused === false) {
+    // Dia parks a start page if the last tab is closed separately. Never sweep a window
+    // after releasing its last proven owner: a new occupant could be somebody else's tab.
+    await chrome.windows.remove(wid);
+    ownedWindows.delete(wid);
+    windowOwners.delete(wid);
+    return { windowClosed: wid };
+  }
+  await chrome.tabs.remove(tabId);
+  const sharedWith = win.tabs.filter(t => t.id !== tabId && ownedTabs.has(t.id)
+    && owners.has(t.id) && owners.get(t.id) !== RECOVERED_OWNER
+    && owners.get(t.id) !== agent).map(t => t.id);
+  return { windowKept: wid, sharedWith };
 }
 
 // ---------- event capture ----------
 chrome.debugger.onEvent.addListener((source, method, params) => {
-  if (!attached.has(source.tabId)) return;
+  const tabId = source && source.tabId;
+  if (!attached.has(tabId)) return;
+  if (['Page.frameNavigated', 'Page.navigatedWithinDocument', 'DOM.documentUpdated',
+    'Runtime.executionContextsCleared'].includes(method)) scopedSnapshots.delete(tabId);
   try {
-    if (method === 'Network.requestWillBeSent') {
-      const r = net.get(params.requestId) || { requestId: params.requestId };
-      r.url = params.request.url;
-      r.method = params.request.method;
-      r.type = params.type;
-      r.reqHeaders = params.request.headers;
-      net.set(params.requestId, r);
-    } else if (method === 'Network.responseReceived') {
-      const r = net.get(params.requestId) || { requestId: params.requestId };
-      r.status = params.response.status;
-      r.statusText = params.response.statusText;
-      r.mimeType = params.response.mimeType;
-      r.respHeaders = params.response.headers;
-      if (!r.url) r.url = params.response.url;
-      net.set(params.requestId, r);
-    } else if (method === 'Network.loadingFinished') {
-      const r = net.get(params.requestId);
-      if (r) { r.finished = true; r.encodedBytes = params.encodedDataLength; }
-    } else if (method === 'Network.loadingFailed') {
-      const r = net.get(params.requestId);
-      if (r) { r.failed = params.errorText; }
-    } else if (method === 'Runtime.consoleAPICalled') {
-      const text = (params.args || [])
-        .map((a) => (a.value !== undefined ? String(a.value) : (a.description || a.type)))
-        .join(' ');
-      // A console line without its stack is half a diagnostic: "TypeError" alone
-      // never says which line threw. CDP hands the stack with the event, so it is
-      // kept rather than fetched later (by then it is gone).
-      const stack = (params.stackTrace && params.stackTrace.callFrames || [])
-        .map((f) => `${f.functionName || '(anonymous)'} ${f.url}:${f.lineNumber + 1}:${f.columnNumber + 1}`);
-      push({ level: params.type, text, ts: Date.now(), ...(stack.length ? { stack } : {}) });
-    } else if (method === 'Log.entryAdded') {
-      push({ level: params.entry.level || 'log', text: params.entry.text, url: params.entry.url, ts: Date.now() });
-    } else if (method === 'Runtime.exceptionThrown') {
-      const d = params.exceptionDetails;
-      const desc = d.exception?.description || d.text || 'exception';
-      push({
-        level: 'error',
-        text: desc.slice(0, 400),
-        ts: Date.now(),
-        url: d.url,
-        line: d.lineNumber != null ? d.lineNumber + 1 : null,
-        stack: (d.stackTrace?.callFrames || []).map((f) => `${f.functionName || '(anonymous)'} ${f.url}:${f.lineNumber + 1}:${f.columnNumber + 1}`),
-      });
-    } else if (method === 'Page.javascriptDialogOpening') {
-      lastDialog = {
-        type: params.type,
-        message: params.message,
-        defaultPrompt: params.defaultPrompt || '',
-        url: params.url,
-      };
-    } else if (method === 'Input.dragIntercepted') {
-      // HTML5 draggable elements never fire 'drop' from plain mouse events:
-      // the browser hands the drag data here instead, and only we can finish it.
-      lastDrag = params.data;
-    } else if (method === 'Page.screencastFrame') {
+    if (recordDebuggerEvent(tabStates, tabId, method, params)) {
+      return;
+    }
+    if (method === 'Page.screencastFrame') {
       if (screencast) {
         screencast.frames.push({ ts: Date.now(), data: params.data, sessionId: params.sessionId });
         if (screencast.frames.length > (screencast.maxFrames || 600)) screencast.frames.shift();
@@ -296,9 +341,9 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
       if (videoActive) {
         chrome.runtime.sendMessage({ target: 'offscreen', type: 'frame', data: params.data }).catch(() => {});
       }
-      send('Page.screencastFrameAck', { sessionId: params.sessionId }).catch(() => {});
+      sendTo(tabId, 'Page.screencastFrameAck', { sessionId: params.sessionId }).catch(() => {});
     } else if (method === 'Fetch.requestPaused') {
-      handleIntercept(params).catch(() => {});
+      handleIntercept(tabId, params).catch(() => {});
     }
   } catch (e) {}
 });
@@ -306,27 +351,11 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
 // Mocking a response means holding the browser's request open until we answer it.
 // Nothing else can bend the network from inside an extension: the request has to
 // be paused at the browser, then either fulfilled with our own body or let through.
-async function handleIntercept(p) {
-  const rule = mockRules.find((r) => {
-    if (!r.urlPattern) return false;
-    if (r.urlPattern.startsWith('*') || r.urlPattern.includes('*')) {
-      const rx = new RegExp('^' + r.urlPattern.split('*').map(escapeRx).join('.*') + '$');
-      return rx.test(p.request.url);
-    }
-    return p.request.url.includes(r.urlPattern);
-  });
-  if (!rule) return send('Fetch.continueRequest', { requestId: p.requestId });
-  const body = rule.body == null ? '' : String(rule.body);
-  return send('Fetch.fulfillRequest', {
-    requestId: p.requestId,
-    responseCode: Number(rule.status || 200),
-    responseHeaders: Object.entries(rule.headers || { 'content-type': rule.contentType || 'application/json' })
-      .map(([name, value]) => ({ name, value: String(value) })),
-    body: btoa(unescape(encodeURIComponent(body))),
-  });
+async function handleIntercept(tabId, p) {
+  const st = tabStates.get(tabId);
+  const reply = buildInterceptCommand(st ? st.mockRules : [], p);
+  return sendTo(tabId, reply.method, reply.params);
 }
-
-function escapeRx(s) { return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }
 
 // chrome.runtime.sendMessage has no timeout: if the offscreen page is not
 // listening the promise simply never settles, and a one-line command hangs the
@@ -339,39 +368,35 @@ function toOffscreen(msg, ms = 5000) {
   ]);
 }
 
-function push(entry) {
-  consoleLog.push(entry);
-  if (consoleLog.length > MAX_LOG) consoleLog.splice(0, consoleLog.length - MAX_LOG);
-}
-
 chrome.debugger.onDetach.addListener((source, reason) => {
+  scopedSnapshots.delete(source.tabId);
   if (!attached.has(source.tabId)) return;
-  attached.delete(source.tabId);
-  forgetLastTab(source.tabId);
-  if (lastTabId === source.tabId) lastTabId = attached.keys().next().value ?? null;
-  if (attachedTabId === source.tabId) attachedTabId = lastTabId;
+  clearAttachment(source.tabId);
   post('/report', { stage: 'detached', reason });
 });
 
 chrome.tabs.onRemoved.addListener(async (tabId) => {
+  scopedSnapshots.delete(tabId);
+  deleteTabState(tabStates, tabId);
   await ownedReady; // a wake restore must not re-add a tab that just closed
   forgetTab(ownedTabs, owners, tabId);
-  forgetLastTab(tabId);
+  if (attached.has(tabId)) clearAttachment(tabId);
+  else forgetLastTab(tabId);
   saveOwned();
 });
 
 // ---------- helpers ----------
-async function evaluate(expression, awaitPromise = false) {
-  const r = await send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise });
+async function evaluate(expression, awaitPromise = false, sendTo = send) {
+  const r = await sendTo('Runtime.evaluate', { expression, returnByValue: true, awaitPromise });
   if (r.exceptionDetails) {
     throw new Error(r.exceptionDetails.exception?.description || r.exceptionDetails.text || 'evaluate failed');
   }
   return r.result?.value;
 }
 
-async function summarizeA11y() {
+async function summarizeA11y(sendTo = send) {
   // Compact, agent-friendly element map: role + name + backendNodeId, no layout noise.
-  const { nodes } = await send('Accessibility.getFullAXTree');
+  const { nodes } = await sendTo('Accessibility.getFullAXTree');
   return nodes
     .filter((n) => !n.ignored && n.role && n.name && n.name.value && n.backendDOMNodeId)
     .map((n) => ({ role: n.role.value, name: String(n.name.value).slice(0, 120), backendNodeId: n.backendDOMNodeId }))
@@ -669,14 +694,49 @@ async function requireWebPage(type, tabId) {
   }
 }
 
+async function removeEmptyShellSiblings(windowId, keepTabId, { requireOwner = false, agent = null } = {}) {
+  const sibs = await chrome.tabs.query({ windowId }).catch(() => []);
+  for (const s of sibs) {
+    if (s.id !== keepTabId && ownedTabs.has(s.id) && isEmptyShell(s.url, OUR_ORIGIN)) {
+      if (requireOwner && (!owns(agent, s.id) || s.url !== SHELL_URL)) continue;
+      try { await chrome.tabs.remove(s.id); } catch (e) { continue; }
+      if (!requireOwner || owns(agent, s.id)) forgetTab(ownedTabs, owners, s.id);
+    }
+  }
+  saveOwned();
+}
+
 async function run(cmd) {
+  if (cmd[SCOPED_WORK]?.done) throw new Error('scoped request expired');
+  if (['screenshot', 'uid_click', 'uid_fill', 'uid_hover'].includes(cmd.type) && !cmd[SCOPED_WORK]) {
+    throw new Error('operation requires the scoped protocol');
+  }
+  // A refused cleanup must not first replace the caller's last tab with the foreign id.
+  const cleanup = ['release', 'detach', 'close_tab', 'close_window'].includes(cmd.type);
+  // ACP names its exact tab. Verify even tab-agnostic operations such as activate_tab
+  // and tab_go before they touch the browser. A claim has no existing target to prove.
+  const verifyOwner = cmd.requireOwner === true
+    && (cmd.tabId != null || cmd.type === 'attach' || !TAB_AGNOSTIC.has(cmd.type));
+  if (cleanup || verifyOwner) {
+    await ownedReady;
+    requireCleanupAgent(cmd.agent);
+    if (verifyOwner && !owns(cmd.agent, cmd.tabId)) throw new Error('command requires a tab owned by this session');
+  }
+  // Never reattach to chase a UID. It must still belong to this exact snapshot.
+  if (cmd[SCOPED_WORK] && cmd.backendNodeId != null) requireSnapshotNode(cmd);
+  if (cmd.type === 'uid_fill') {
+    for (const field of cmd.fields) requireSnapshotNode(cmd, field.backendNodeId);
+  }
   // One command, one tab. Dia can hold two service-worker instances at once, each
   // with its own `attachedTabId` (measured 2026-11-27: one held a closed tab, the
   // other the live one), so a bare command failed about half the time with
   // "No tab with given id 489952354". A caller that names a tabId is now attached
   // to that tab here, on whichever instance answered, and the command just works.
   if (cmd.tabId != null && !TAB_AGNOSTIC.has(cmd.type) && !attached.has(cmd.tabId)) {
-    await attach(cmd.tabId);
+    await attach(cmd.tabId, verifyOwner ? cmd.agent : null);
+    if (verifyOwner && (!owns(cmd.agent, cmd.tabId) || !attached.has(cmd.tabId))) {
+      throw new Error('tab ownership changed during automatic attach');
+    }
   }
   // A command that names a tab is that tab's command; one that does not is the caller's own last
   // tab, never another agent's - or a refusal when it has none (extension/command-tab.js).
@@ -686,20 +746,34 @@ async function run(cmd) {
     tabAgnostic: TAB_AGNOSTIC.has(cmd.type),
     lastForAgent: lastTabFor,
     isAttached: (id) => attached.has(id),
-    legacyLast: lastTabId,
   });
-  if (pick.record) lastTabFor.set(pick.record, pick.tabId);
-  attachedTabId = pick.tabId;
+  if (!cleanup && !(verifyOwner && cmd.type === 'attach')) {
+    if (pick.record) lastTabFor.set(pick.record, pick.tabId);
+    if (!cmd.requireOwner) attachedTabId = pick.tabId;
+  }
   if (pick.refusal) throw new Error(pick.refusal);
+  // runWithLimit stops waiting, not the browser operation. Scoped CDP actions must never
+  // follow a later command's selected tab, even if an earlier attach resumed after timeout.
+  const sendTo = !verifyOwner ? send : (method, params = {}) => {
+    if (cmd[SCOPED_WORK]?.done) throw new Error('scoped request expired');
+    if (!owns(cmd.agent, cmd.tabId) || !attached.has(cmd.tabId)) throw new Error('lost scoped attachment');
+    return chrome.debugger.sendCommand({ tabId: cmd.tabId }, method, params);
+  };
+  if (cmd.type === 'navigate' || cmd.type === 'tab_go' || (cmd.type === 'cdp' && cmd.method === 'Page.reload')) {
+    scopedSnapshots.delete(cmd.tabId);
+  }
   switch (cmd.type) {
-    case 'status':
+    case 'status': {
+      if (cmd.requireOwner) return { build: BUILD, scopedBrowserCommands: true, scopedProtocol: SCOPED_PROTOCOL };
       // `browser` is diagnostics only. It used to be described as how a Dia-only rule stays
       // Dia-only; measured 3 Dec 2026, Dia reports a stock Chrome UA (UA-CH brand `Chromium`),
       // so `browser` can never be 'dia' there and no guard may depend on it. The evidence for
       // a start-page shell is the URL (page-kind.js; measured 3 Dec 2026).
-      return { build: BUILD, attachedTabId, attached: [...attached.keys()],
+      const st = attachedTabId != null ? tabStates.get(attachedTabId) : null;
+      return { build: BUILD, scopedBrowserCommands: true, scopedProtocol: SCOPED_PROTOCOL,
+               attachedTabId, attached: [...attached.keys()],
                browser: /\bDia\//i.test(navigator.userAgent || '') ? 'dia' : 'chromium',
-               network: net.size, console: consoleLog.length,
+               network: st ? st.net.size : 0, console: st ? st.consoleLog.length : 0,
                // Lifecycle, so a reload that loses the poller can be read instead of guessed:
                // how long THIS worker has been alive, what last woke it, and which alarms the
                // browser still holds. Diagnostic only (row 16, 4 Dec 2026).
@@ -710,45 +784,78 @@ async function run(cmd) {
                  (list) => (list || []).map((a) => ({
                    name: a.name, scheduledTime: a.scheduledTime, periodInMinutes: a.periodInMinutes ?? null,
                  }))).catch(() => null) };
+    }
 
     case 'list_tabs': {
       const tabs = await chrome.tabs.query({});
       return tabs
-        .filter((t) => /^(https?|file):/i.test(t.url || ''))
-        .map((t) => ({ tabId: t.id, title: t.title, url: t.url, active: t.active, windowId: t.windowId, ours: ownedTabs.has(t.id) }));
+        .filter((t) => !cmd.requireOwner || owns(cmd.agent, t.id))
+        .filter((t) => /^(https?|file):/i.test(t.url || '') || (cmd.requireOwner && t.url === 'about:blank'))
+        .map((t) => ({ tabId: t.id, title: t.title, url: t.url, active: t.active, windowId: t.windowId,
+          ours: ownedTabs.has(t.id), ...(cmd.requireOwner ? { ownerVerified: true } : {}) }));
     }
 
     // Open a tab of our own and attach to it in one step.
     case 'claim': {
+      if (cmd.requireOwner) {
+        requireCleanupAgent(cmd.agent);
+        if (!Number.isSafeInteger(cmd.windowId) || cmd.windowId <= 0) throw new Error('claim requires a managed window id');
+        const win = await chrome.windows.get(cmd.windowId, { populate: true });
+        // A recovered-owned tab (worker-restart adoption) does not poison the window:
+        // refusing it would make every claim into a restarted worker's window fail
+        // forever, with no in-band cleanup able to clear the leftover. Recovered tabs
+        // stay recovered: they are never granted to this caller, the shell cleanup
+        // below skips any shell this caller does not own, and release reports them
+        // as unattributed instead of closing them.
+        if (win?.id !== cmd.windowId || !ownedWindows.has(win.id) || !Array.isArray(win.tabs)
+            || !win.tabs.length || !win.tabs.every(t => t.windowId === win.id && ownedTabs.has(t.id)
+              && owners.has(t.id))) {
+          throw new Error('claim requires a live managed window');
+        }
+        // A recorded lease is authoritative (15 Dec 2026, P2): a window leased
+        // to another session is refused even before its tabs are considered.
+        // No entry means no live lease this worker knows of (legacy window),
+        // and the checks above are the whole rule there.
+        const leasedTo = windowOwners.get(win.id);
+        if (leasedTo !== undefined && leasedTo !== cmd.agent) {
+          throw new Error('claim requires a window leased to this session');
+        }
+      }
       // Background by default: an agent never takes the owner's screen unless asked.
       const tab = await chrome.tabs.create({
         url: cmd.url || SHELL_URL,
         active: cmd.active === true,
         ...(cmd.windowId != null ? { windowId: cmd.windowId } : {}),
       });
+      if (cmd.requireOwner && (!Number.isSafeInteger(tab?.id) || tab.id <= 0 || tab.windowId !== cmd.windowId
+          || !ownedWindows.has(tab.windowId) || ownedTabs.has(tab.id))) {
+        throw new Error('claim did not create a new tab in the requested window');
+      }
       ownedTabs.add(tab.id); saveOwned();
       recordOwner(owners, tab.id, cmd.agent);
       // A window has to be born with a tab, so `ensure_window` leaves an about:blank in it.
       // That placeholder would keep the window alive after the real chat's tab closes, which
       // is the same empty-window problem one layer down. Drop it now that a real tab is here.
       if (cmd.windowId != null) {
-        const sibs = await chrome.tabs.query({ windowId: cmd.windowId }).catch(() => []);
-        for (const s of sibs) {
-          if (s.id !== tab.id && ownedTabs.has(s.id) && isEmptyShell(s.url, OUR_ORIGIN)) {
-            forgetTab(ownedTabs, owners, s.id);
-            try { await chrome.tabs.remove(s.id); } catch (e) {}
-          }
-        }
-        saveOwned();
+        await removeEmptyShellSiblings(cmd.windowId, tab.id, { requireOwner: !!cmd.requireOwner, agent: cmd.agent });
       }
-      const r = await attach(tab.id);
+      if (cmd.requireOwner && !owns(cmd.agent, tab.id)) throw new Error('claim ownership changed');
+      const r = await attach(tab.id, cmd.requireOwner ? cmd.agent : null);
+      if (cmd.requireOwner) {
+        const live = await chrome.tabs.get(tab.id);
+        if (live?.id !== tab.id || live.windowId !== cmd.windowId || !ownedWindows.has(cmd.windowId)
+            || !owns(cmd.agent, tab.id) || !attached.has(tab.id)) {
+          throw new Error('claim attachment not confirmed');
+        }
+      }
       // The tab this caller claimed is therefore its last named tab (4 Dec 2026): an unnamed
       // command from the same agent resolves to it, and never to another agent's tab.
       if (cmd.agent) lastTabFor.set(cmd.agent, tab.id);
       // The window is a lease, not a home (3 Dec 2026, H31): Dia parks a start page in a
       // window whose last tab closes rather than closing it, so the caller is told which
       // window it borrowed and can give it back in `release`.
-      return { ...r, tabId: tab.id, windowId: tab.windowId, ours: true };
+      return { ...r, tabId: tab.id, windowId: tab.windowId, ours: true,
+        ...(cmd.requireOwner ? { ownerVerified: true } : {}) };
     }
 
     // The one window our chats live in: reuse the window we already made, or make it once.
@@ -756,6 +863,35 @@ async function run(cmd) {
     // measurement that made a window look necessary only needs the tab to be front *once*
     // (`probe_parallel_tabs.py`: a tab shown once keeps running in the background).
     case 'ensure_window': {
+      if (cmd.requireOwner) {
+        // Scoped path (15 Dec 2026, P2): one leased window per agent, cap 2,
+        // allocated under the lock so prune, decide and create cannot
+        // interleave. A duplicate ensure reuses the caller's own lease; a
+        // caller at the cap is refused, never handed another agent's window.
+        // The legacy path below is unchanged for unscoped callers.
+        requireCleanupAgent(cmd.agent);
+        return withWindowAllocLock(async () => {
+          const plan = await pruneStaleWindows();
+          const decision = planAgentWindow({ kept: plan.kept, windowOwners, agent: cmd.agent });
+          if (decision.refused) {
+            return { refused: true, reason: decision.reason, fix: decision.fix, windows: plan.kept };
+          }
+          if (decision.reuse != null) return { windowId: decision.reuse, reused: true };
+          const win = await chrome.windows.create({
+            url: cmd.url || SHELL_URL,
+            focused: false,
+            width: 1100,
+            height: 800,
+          });
+          ownedWindows.add(win.id);
+          windowOwners.set(win.id, cmd.agent);
+          const tab = (win.tabs && win.tabs[0]) || null;
+          if (tab) ownedTabs.add(tab.id);
+          if (tab) recordOwner(owners, tab.id, cmd.agent);
+          saveOwned();
+          return { windowId: win.id, reused: false, tabId: tab ? tab.id : null };
+        });
+      }
       const plan = await pruneStaleWindows();
       if (plan.reuse != null) return { windowId: plan.reuse, reused: true };
       const win = await chrome.windows.create({
@@ -782,6 +918,35 @@ async function run(cmd) {
     // the tool refusing does. force:true is for `probe_window_cap.py`'s control and for a
     // measurement Jay has asked for — never for a normal session.
     case 'new_window': {
+      if (cmd.requireOwner) {
+        // Scoped path (15 Dec 2026, P2): the same cap-2 per-agent rule as
+        // ensure_window, always unfocused. The >= 1 refusal below stays for
+        // unscoped callers, who hold no lease to allocate against.
+        requireCleanupAgent(cmd.agent);
+        return withWindowAllocLock(async () => {
+          const plan = await pruneStaleWindows();
+          const decision = planAgentWindow({ kept: plan.kept, windowOwners, agent: cmd.agent });
+          if (decision.refused) {
+            return { refused: true, reason: decision.reason, fix: decision.fix, windows: plan.kept };
+          }
+          if (decision.reuse != null) return { windowId: decision.reuse, tabId: null, url: cmd.url || SHELL_URL };
+          const win = await chrome.windows.create({
+            url: cmd.url || SHELL_URL,
+            focused: false,
+            width: cmd.width || 1100,
+            height: cmd.height || 800,
+          });
+          const tab = (win.tabs && win.tabs[0]) || null;
+          ownedWindows.add(win.id);
+          windowOwners.set(win.id, cmd.agent);
+          if (tab) {
+            ownedTabs.add(tab.id);
+            recordOwner(owners, tab.id, cmd.agent);
+          }
+          saveOwned();
+          return { windowId: win.id, tabId: tab ? tab.id : null, url: (tab && tab.url) || cmd.url };
+        });
+      }
       const plan = await pruneStaleWindows();
       if (plan.kept.length >= 1 && cmd.force !== true) {
         return {
@@ -800,7 +965,10 @@ async function run(cmd) {
       });
       const tab = (win.tabs && win.tabs[0]) || null;
       ownedWindows.add(win.id);
-      if (tab) ownedTabs.add(tab.id);
+      if (tab) {
+        ownedTabs.add(tab.id);
+        recordOwner(owners, tab.id, cmd.agent);
+      }
       saveOwned();
       return { windowId: win.id, tabId: tab ? tab.id : null, url: (tab && tab.url) || cmd.url };
     }
@@ -825,12 +993,14 @@ async function run(cmd) {
           if (his.length === 0 && empty) {
             for (const t of tabs) forgetTab(ownedTabs, owners, t.id);
             ownedWindows.delete(wid);
+            windowOwners.delete(wid);
             saveOwned();
             await chrome.windows.remove(wid);
             closed.push(wid);
           }
         } catch (e) {
           ownedWindows.delete(wid);
+          windowOwners.delete(wid);
           saveOwned();
         }
       }
@@ -840,9 +1010,8 @@ async function run(cmd) {
       // serves (`shell.html`), or a `chrome://start-page/<guid>` shell, which is a Chromium
       // fork's own URL and one plain Chrome cannot display. about:blank and a New Tab are
       // reported and left alone: in any browser those can be a window a person just opened.
-      // The URL is the evidence; `browser` below is reported for diagnostics only, because Dia
-      // reports a stock Chrome UA (page-kind.js; measured 3 Dec 2026).
-      const browser = /\bDia\//i.test(navigator.userAgent || '') ? 'dia' : 'chromium';
+      // The URL is the evidence, because Dia reports a stock Chrome UA (page-kind.js;
+      // measured 3 Dec 2026).
       const orphans = [];
       for (const w of await chrome.windows.getAll({ populate: true })) {
         if (ownedWindows.has(w.id)) continue;
@@ -851,7 +1020,7 @@ async function run(cmd) {
         const u = tabs[0].url || '';
         if (isWebPage(u)) continue;
         orphans.push({ windowId: w.id, tabId: tabs[0].id, url: u, focused: !!w.focused,
-                       kind: pageKind(u, OUR_ORIGIN), closable: isClosableOrphan(u, OUR_ORIGIN, browser) });
+                       kind: pageKind(u, OUR_ORIGIN), closable: isClosableOrphan(u, OUR_ORIGIN) });
       }
       if (cmd.orphans === true) {
         for (const o of orphans) {
@@ -862,7 +1031,7 @@ async function run(cmd) {
             const again = await chrome.windows.get(o.windowId, { populate: true });
             const now = again.tabs || [];
             if ((now[0] && (now[0].url || '')) !== o.url) continue;
-            if (!tidyDecision({ focused: !!again.focused, tabCount: now.length, url: o.url }, OUR_ORIGIN, browser)) continue;
+            if (!tidyDecision({ focused: !!again.focused, tabCount: now.length, url: o.url }, OUR_ORIGIN)) continue;
             forgetTab(ownedTabs, owners, o.tabId);
             saveOwned();
             await chrome.windows.remove(o.windowId);
@@ -894,69 +1063,75 @@ async function run(cmd) {
       });
     }
 
-    // Close one window, and only if every tab in it is ours (or it is empty). A window that
-    // holds even one tab of Jay's is refused, not emptied: his work is not a side effect of
-    // our clean-up.
+    // Only a positively identified private window containing this caller's tabs.
     case 'close_window': {
-      await ownedReady;
       const win = await chrome.windows.get(cmd.windowId, { populate: true });
-      const his = (win.tabs || []).filter((t) => !ownedTabs.has(t.id));
-      if (his.length && cmd.force !== true) {
-        return { closed: false, why: 'that window holds ' + his.length + ' of his tabs',
-                 windowId: cmd.windowId, keptTabs: his.map((t) => t.id) };
+      if (win?.id !== cmd.windowId || !ownedWindows.has(cmd.windowId) || win.focused !== false
+          || !Array.isArray(win.tabs) || !win.tabs.length || !win.tabs.every(t => owns(cmd.agent, t.id))) {
+        return { closed: false, why: 'not a verified private window of this session', windowId: cmd.windowId };
       }
-      for (const t of win.tabs || []) forgetTab(ownedTabs, owners, t.id);
-      ownedWindows.delete(cmd.windowId);
-      saveOwned();
       await chrome.windows.remove(cmd.windowId);
+      for (const t of win.tabs) {
+        if (!owns(cmd.agent, t.id)) continue;
+        clearAttachment(t.id);
+        forgetTab(ownedTabs, owners, t.id);
+      }
+      ownedWindows.delete(cmd.windowId);
+      windowOwners.delete(cmd.windowId);
+      saveOwned();
       return { closed: true, windowId: cmd.windowId };
     }
 
-    // Close every tab we opened (never one of his) and detach. With `windowId`, also give
-    // back the window `claim` leased (3 Dec 2026, H31): Dia parks a start page in a window
-    // whose last tab closes rather than closing it, and that window is then neither all ours
-    // (the tidy sweep refuses it) nor provably ours (the orphan sweep cannot tell). It is
-    // removed only when every tab left in it is ours, a page this extension serves, or Dia's
-    // parked start page; one tab of his and it is refused, never emptied.
-    //
-    // THE CLAIM IS NOT DROPPED ON EVERY PATH (P7, 4 Dec 2026). It used to be, and that was right
-    // on 3 Dec when one session owned the window: a refused window must stop being ours so
-    // `tidy_windows`' orphan sweep can see it, instead of skipping it as still claimed. P5 gave
-    // every page hand ONE shared window, so a refusal now has two causes: another agent's tab in
-    // it (the window is still in service - keep the claim, or the next `ensure_window` opens a
-    // second window, measured) or Jay's page / a leftover start page (give it up). `releaseWindow`
-    // makes that split; this comment records it so the next reader does not restore the old line.
+    // Exit and idle releases may omit windowId. Clean up only proven live owner tabs;
+    // never turn a failed tab close into a wider window sweep.
     case 'release': {
-      const closed = [];
-      // Only the tabs this caller owns (pagehands P1): a release by one agent used to close all
-      // 14 servers' tabs. No agent at all keeps the legacy path, for the probes. `releaseWindow`
-      // keeps its own arguments and its own guard.
-      // `cmd.includeRecovered` is the one way an identified caller closes a tab a worker-start
-      // adoption re-owned (5 Dec 2026, fix round 2, finding 2): opted in by name, never implied,
-      // and it still never reaches another live agent's tab - `tabsForRelease` filters by owner.
+      const receipt = { closed: [], detached: [], failedToClose: [], failedToDetach: [] };
+      if (cmd.windowId != null) receipt.windowRemoved = false;
       for (const id of tabsForRelease(ownedTabs, owners, cmd.agent, cmd.includeRecovered === true)) {
-        try { if (attachedTabId === id) await detach(); await chrome.tabs.remove(id); closed.push(id); }
-        catch (e) {}
-        forgetTab(ownedTabs, owners, id);
+        // includeRecovered is a legacy selector, never a grant over a recovered id.
+        if (!owns(cmd.agent, id)) continue;
+        try {
+          const result = await closeOwned(cmd.agent, id, receipt);
+          receipt.closed.push(id);
+          if (owns(cmd.agent, id)) {
+            clearAttachment(id);
+            forgetTab(ownedTabs, owners, id);
+          }
+          if (cmd.windowId != null && result.windowClosed === cmd.windowId) receipt.windowRemoved = true;
+          if (result.windowKept === cmd.windowId && result.sharedWith?.length) receipt.sharedWith = result.sharedWith;
+        } catch (e) {
+          receipt.failedToClose.push(id);
+        }
       }
-      // Tabs that are ours but have no owner: a reload empties `owners` while the union is
-      // restored, so a caller believes it cleaned up while two tabs stay open (measured 4 Dec,
-      // run 1 of logs/read-race-ext-live.log). Reported, never closed: another agent's tab is
-      // attributed, and an id in this list is the caller's to close by name.
+      // Give a leased window back through releaseWindow when this caller's
+      // tabs are all closed (15 Dec 2026, P3): closeOwned only removes a
+      // window whose single tab it just closed, so a window left holding
+      // only Dia's parked start page keeps its lease slot spent. Wired only
+      // for the caller's own leased, unfocused window with zero failed
+      // closes; releaseWindow re-reads the window and re-checks ownership
+      // per remaining tab before removing anything.
+      if (cmd.windowId != null && !receipt.failedToClose.length
+          && windowOwners.get(cmd.windowId) === cmd.agent && ownedWindows.has(cmd.windowId)) {
+        const liveWin = await chrome.windows.get(cmd.windowId, { populate: true }).catch(() => null);
+        if (liveWin?.id === cmd.windowId && liveWin.focused === false) {
+          const given = await releaseWindow(chrome, cmd.windowId,
+            { ownedTabs, ownedWindows, windowOwners, owners, ourOrigin: OUR_ORIGIN, agent: cmd.agent });
+          if (given.windowRemoved) receipt.windowRemoved = true;
+          if (given.sharedWith?.length) receipt.sharedWith = given.sharedWith;
+          if (!ownedWindows.has(cmd.windowId)) windowOwners.delete(cmd.windowId);
+        }
+      }
+      if (receipt.windowRemoved === false) {
+        receipt.why = receipt.failedToClose.length ? 'cleanup incomplete' : 'no verified last private tab';
+      }
       const unattributed = unattributedFor(ownedTabs, owners, cmd.agent);
       saveOwned();
-      if (attachedTabId != null) await detach();
-      if (cmd.windowId == null) return { closed, unattributed };
-      const lease = await releaseWindow(chrome, cmd.windowId, {
-        ownedTabs, ownedWindows, owners, ourOrigin: OUR_ORIGIN, agent: cmd.agent,
-      });
-      saveOwned();
-      return { closed, unattributed, ...lease };
+      return { ...receipt, unattributed };
     }
 
     case 'attach': {
       let tabId = cmd.tabId;
-      if (!tabId) {
+      if (!verifyOwner && !tabId) {
         const tabs = (await chrome.tabs.query({}))
           .filter((t) => /^(https?|file):/i.test(t.url || '') && ownedTabs.has(t.id));
         if (!tabs.length) throw new Error('no tab of our own is open — use claim, or attach with a tabId and force:true');
@@ -966,12 +1141,17 @@ async function run(cmd) {
         const t = await chrome.tabs.get(tabId).catch(() => null);
         throw new Error('refusing to drive a tab we did not open: ' + JSON.stringify((t && (t.title || t.url)) || tabId) + ' — pass force:true only once Jay has named this tab');
       }
-      net.clear();
-      consoleLog.length = 0;
-      lastDialog = null;
-      const attachedNow = await attach(tabId);
+      // These diagnostics are per-tab (tab-state.js). A scoped attach must not clear
+      // this tab's capture on every re-attach; only a legacy attach starts it fresh.
+      if (!verifyOwner) {
+        clearTabCapture(tabStates, tabId);
+      }
+      const attachedNow = await attach(tabId, verifyOwner ? cmd.agent : null);
+      if (verifyOwner && (!owns(cmd.agent, tabId) || !attached.has(tabId))) {
+        throw new Error('tab ownership changed during attach');
+      }
       if (cmd.agent) lastTabFor.set(cmd.agent, tabId);
-      return attachedNow;
+      return verifyOwner ? { ...attachedNow, ownerVerified: true } : attachedNow;
     }
 
     case 'create_tab': {
@@ -981,11 +1161,25 @@ async function run(cmd) {
       // when the window is not raised. Measured 3 Dec 2026 while checking parallel use — the
       // MCP server's `new_page` went through here with active:true.
       let windowId = cmd.windowId;
+      if (cmd.requireOwner) {
+        // Scoped path (15 Dec 2026, P2): the tab must land in a window leased
+        // to this caller. No first-owned-window fallback, no fresh shared
+        // window: an unnamed or foreign windowId is refused before any tab
+        // is made. The legacy fallback below is unchanged for unscoped calls.
+        requireCleanupAgent(cmd.agent);
+        const liveWin = (Number.isSafeInteger(windowId) && windowId > 0)
+          ? await chrome.windows.get(windowId).catch(() => null) : null;
+        if (!liveWin || liveWin.id !== windowId || !ownedWindows.has(windowId)
+            || windowOwners.get(windowId) !== cmd.agent) {
+          throw new Error('create_tab requires a window leased to this session');
+        }
+      }
       if (windowId == null) {
         for (const id of [...ownedWindows]) {
           const w = await chrome.windows.get(id).catch(() => null);
           if (w) { windowId = id; break; }
           ownedWindows.delete(id);
+          windowOwners.delete(id);
         }
         if (windowId == null) {
           const win = await chrome.windows.create({ url: SHELL_URL, focused: false,
@@ -1008,47 +1202,20 @@ async function run(cmd) {
       recordOwner(owners, tab.id, cmd.agent);
       if (cmd.agent) lastTabFor.set(cmd.agent, tab.id);
       // Drop the about:blank a fresh window is born with, so it cannot keep the window alive.
-      const sibs = await chrome.tabs.query({ windowId }).catch(() => []);
-      for (const s of sibs) {
-        if (s.id !== tab.id && ownedTabs.has(s.id) && isEmptyShell(s.url, OUR_ORIGIN)) {
-          forgetTab(ownedTabs, owners, s.id);
-          try { await chrome.tabs.remove(s.id); } catch (e) {}
-        }
-      }
-      saveOwned();
+      await removeEmptyShellSiblings(windowId, tab.id);
       return { tabId: tab.id, url: tab.url || cmd.url, title: tab.title || '', ours: true,
                windowId };
     }
 
     case 'close_tab': {
-      if (!ownedTabs.has(cmd.tabId) && cmd.force !== true) {
-        const t = await chrome.tabs.get(cmd.tabId).catch(() => null);
-        throw new Error('refusing to close a tab we did not open: ' + JSON.stringify((t && (t.title || t.url)) || cmd.tabId) + ' — pass force:true only once Jay has named this tab');
-      }
-      // Read the window BEFORE the tab goes. The first version of this read it afterwards,
-      // `chrome.tabs.get` threw on the id it had just removed, and the cleanup silently did
-      // nothing — which is how 32 empty Dia windows survived their tabs (3 Dec 2026).
-      const before = await chrome.tabs.get(cmd.tabId).catch(() => null);
-      const wid = before ? before.windowId : null;
-      let lastOfOurs = false;
-      if (wid != null && ownedWindows.has(wid)) {
-        const win = await chrome.windows.get(wid, { populate: true }).catch(() => ({ tabs: [] }));
-        lastOfOurs = ((win.tabs || []).filter((t) => t.id !== cmd.tabId)).length === 0;
-      }
-      if (lastOfOurs) {
-        // Dia answers a closed last tab by putting a start page in the window instead of
-        // closing it, so the window has to be removed while it is still empty.
-        ownedWindows.delete(wid);
+      const result = await closeOwned(cmd.agent, cmd.tabId, { detached: [], failedToDetach: [] });
+      if (owns(cmd.agent, cmd.tabId)) {
+        clearAttachment(cmd.tabId);
         forgetTab(ownedTabs, owners, cmd.tabId);
-        saveOwned();
-        await detachTab(cmd.tabId);
-        await chrome.windows.remove(wid);
-        return { closed: cmd.tabId, windowClosed: wid };
       }
-      await chrome.tabs.remove(cmd.tabId);
-      forgetTab(ownedTabs, owners, cmd.tabId); saveOwned();
-      await detachTab(cmd.tabId);
-      return { closed: cmd.tabId };
+      // onRemoved may have forgotten the tab before windows.remove resolved.
+      saveOwned();
+      return { closed: cmd.tabId, ...result };
     }
 
     // Navigate, reload, back or forward without the debugger, so it works when another
@@ -1061,6 +1228,7 @@ async function run(cmd) {
         throw new Error('refusing to move a tab we did not open; pass force:true only once the owner named this tab');
       }
       const before = await chrome.tabs.get(tabId);
+      if (verifyOwner && !owns(cmd.agent, tabId)) throw new Error('tab ownership changed before navigation');
       if (cmd.url) {
         let u;
         try { u = new URL(cmd.url); } catch (e) { throw new Error('tab_go url is not a valid URL'); }
@@ -1095,6 +1263,7 @@ async function run(cmd) {
 
     case 'activate_tab': {
       const tab = await chrome.tabs.get(cmd.tabId);
+      if (verifyOwner && !owns(cmd.agent, cmd.tabId)) throw new Error('tab ownership changed before activation');
       await chrome.tabs.update(cmd.tabId, { active: true });
       // Raising the window takes the owner's screen; only when the caller asks for it.
       if (cmd.focus === true && tab.windowId != null) await chrome.windows.update(tab.windowId, { focused: true });
@@ -1106,37 +1275,78 @@ async function run(cmd) {
         accept: cmd.accept !== false,
         ...(cmd.promptText != null ? { promptText: cmd.promptText } : {}),
       });
-      lastDialog = null;
+      const st = attachedTabId != null ? tabStates.get(attachedTabId) : null;
+      if (st) st.lastDialog = null;
       return { handled: true };
     }
 
-    case 'last_dialog':
-      return { dialog: lastDialog };
+    case 'last_dialog': {
+      const st = attachedTabId != null ? tabStates.get(attachedTabId) : null;
+      return { dialog: st ? st.lastDialog : null };
+    }
 
-    case 'detach':
-      return cmd.tabId != null ? detachTab(cmd.tabId) : detach();
+    case 'detach': {
+      const receipt = { detached: [], failedToDetach: [] };
+      const ids = cmd.tabId != null ? [cmd.tabId] : tabsForRelease(ownedTabs, owners, cmd.agent);
+      for (const id of ids) await detachOwned(cmd.agent, id, receipt);
+      return receipt;
+    }
 
     case 'eval':
       // Await promises by default: `fetch(...).then(...)` otherwise serialises as
       // {} and looks like an empty result rather than a result not yet arrived.
-      return { value: await evaluate(cmd.expression, cmd.awaitPromise !== false) };
+      return { value: await evaluate(cmd.expression, cmd.awaitPromise !== false, sendTo) };
 
-    case 'cdp':
-      return { result: await send(cmd.method, cmd.params || {}) };
+    case 'cdp': {
+      const refusal = cdpMethodRefusal(cmd.method);
+      if (refusal) throw new Error(refusal);
+      return { result: await sendTo(cmd.method, cmd.params || {}) };
+    }
+
+    case 'upload_file': {
+      if (!Array.isArray(cmd.files) || !cmd.files.length) throw new Error('upload_file needs files');
+      if (cmd.backendNodeId == null || !Number.isFinite(Number(cmd.backendNodeId))) {
+        throw new Error('upload_file needs backendNodeId');
+      }
+      const backendNodeId = Number(cmd.backendNodeId);
+      const files = cmd.files.map((f) => String(f));
+      await sendTo('DOM.setFileInputFiles', { files, backendNodeId });
+      return { uploaded: true, files: files.length, backendNodeId };
+    }
 
     case 'navigate': {
-      const r = await send('Page.navigate', { url: cmd.url });
+      const r = await sendTo('Page.navigate', { url: cmd.url });
       return { frameId: r.frameId, errorText: r.errorText || null };
     }
 
     case 'snapshot': {
-      const els = await summarizeA11y();
+      const scope = cmd[SCOPED_WORK];
+      const current = scope && { id: scope.id, agent: cmd.agent, nodes: new Set() };
+      if (current) scopedSnapshots.set(cmd.tabId, current);
+      const els = await summarizeA11y(sendTo);
       const max = Math.max(1, Number(cmd.max || 400));
       const out = els.slice(0, max).map((e) => ({
         ref: 'e' + e.backendNodeId, role: e.role, name: e.name,
       }));
-      return { count: els.length, shown: out.length, truncated: els.length > out.length, elements: out };
+      const result = { count: els.length, shown: out.length, truncated: els.length > out.length, elements: out };
+      if (!current) return result;
+      if (scope.done || scopedSnapshots.get(cmd.tabId) !== current || !owns(cmd.agent, cmd.tabId)
+          || !attached.has(cmd.tabId)) throw new Error('snapshot changed; request a new snapshot');
+      for (const row of els.slice(0, out.length)) current.nodes.add(row.backendNodeId);
+      return { ...result, tabId: cmd.tabId, ownerVerified: true, snapshotId: current.id };
     }
+
+    case 'screenshot':
+      return scopedScreenshot(cmd, sendTo);
+
+    case 'uid_click':
+      return scopedClick(cmd, sendTo);
+
+    case 'uid_fill':
+      return scopedFill(cmd, sendTo);
+
+    case 'uid_hover':
+      return scopedHover(cmd, sendTo);
 
     // One command for every kind of interaction: click, dblclick, rightclick,
     // hover, focus, scroll-to, select, check, uncheck — by ref, selector, or the
@@ -1206,16 +1416,17 @@ async function run(cmd) {
       // intercepted the browser reports the drag data, and the drop is ours to
       // dispatch; without interception only plain mouse-mail UI moves.
       if (cmd.html5 || cmd.mode === 'html5') {
-        lastDrag = null;
+        const st = getTabState(tabStates, attachedTabId);
+        st.lastDrag = null;
         await send('Input.setInterceptDrags', { enabled: true });
         try {
           await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: a.x, y: a.y, buttons: 0 });
           await send('Input.dispatchMouseEvent', { type: 'mousePressed', x: a.x, y: a.y, button: 'left', buttons: 1, clickCount: 1 });
           await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: a.x + 8, y: a.y + 8, button: 'left', buttons: 1 });
           const deadline = Date.now() + 1500;
-          while (!lastDrag && Date.now() < deadline) await new Promise((r) => setTimeout(r, 40));
-          if (!lastDrag) throw new Error('the browser reported no drag — element may not be draggable');
-          const data = lastDrag;
+          while (!st.lastDrag && Date.now() < deadline) await new Promise((r) => setTimeout(r, 40));
+          if (!st.lastDrag) throw new Error('the browser reported no drag — element may not be draggable');
+          const data = st.lastDrag;
           const over = { x: b.x, y: b.y, data, modifiers: 0 };
           await send('Input.dispatchDragEvent', { type: 'dragEnter', ...over });
           await send('Input.dispatchDragEvent', { type: 'dragOver', ...over });
@@ -1282,12 +1493,6 @@ async function run(cmd) {
       return { clicked: r, target };
     }
 
-    case 'click_text': {
-      const target = await resolveTarget({ text: cmd.text });
-      const r = await perform('click', target, cmd);
-      return { clicked: r, target };
-    }
-
     // A <select> is not an input: calling an input's value setter on one throws
     // "Illegal invocation" (proved 2026-11-26), so it takes its own path.
     case 'fill': {
@@ -1313,7 +1518,8 @@ async function run(cmd) {
 
     case 'network': {
       const limit = cmd.limit || 50;
-      const rows = [...net.values()]
+      const st = attachedTabId != null ? tabStates.get(attachedTabId) : null;
+      const rows = [...(st ? st.net.values() : [])]
         .filter((r) => (cmd.filter ? (r.url || '').includes(cmd.filter) : true))
         .filter((r) => (cmd.failedOnly ? !!r.failed : true))
         .slice(-limit)
@@ -1339,14 +1545,19 @@ async function run(cmd) {
     // Console with the things that make an error actionable: level filter, the
     // throwing frame, and an explicit clear instead of guessing at the buffer.
     case 'console': {
-      if (cmd.clear) { consoleLog.length = 0; return { cleared: true }; }
-      let rows = consoleLog.slice();
+      const st = attachedTabId != null ? getTabState(tabStates, attachedTabId) : null;
+      if (cmd.clear) {
+        if (st) st.consoleLog.length = 0;
+        return { cleared: true };
+      }
+      const log = st ? st.consoleLog : [];
+      let rows = log.slice();
       if (cmd.level) {
         const want = Array.isArray(cmd.level) ? cmd.level : String(cmd.level).split(',');
         rows = rows.filter((e) => want.includes(e.level));
       }
       if (cmd.grep) rows = rows.filter((e) => (e.text || '').includes(cmd.grep));
-      return { total: consoleLog.length, entries: rows.slice(-(cmd.limit || 100)) };
+      return { total: log.length, entries: rows.slice(-(cmd.limit || 100)) };
     }
 
     // ---------- proof kit ----------
@@ -1398,9 +1609,14 @@ async function run(cmd) {
 
     // ---------- session and network control ----------
     case 'cookies': {
+      if (attachedTabId == null) throw new Error('not attached to a tab');
+      const tab = await chrome.tabs.get(attachedTabId);
+      const tabRefusal = cookieTabRefusal(tab && tab.url);
+      if (tabRefusal) throw new Error(tabRefusal);
+
       const action = cmd.action || 'get';
       if (action === 'get') {
-        const r = await send('Storage.getCookies', {});
+        const r = await send('Network.getCookies', { urls: [tab.url] });
         const list = (r.cookies || []).filter((c) =>
           (cmd.domain ? (c.domain || '').includes(cmd.domain) : true) &&
           (cmd.name ? c.name === cmd.name : true));
@@ -1410,11 +1626,13 @@ async function run(cmd) {
             name: c.name, domain: c.domain, path: c.path, httpOnly: c.httpOnly,
             secure: c.secure, expires: c.expires, size: (c.value || '').length,
           })),
-          ...(cmd.values ? { values: list.map((c) => ({ name: c.name, value: c.value })) } : {}),
+          ...(cmd.values ? { values: cookieValuesForExport(list) } : {}),
         };
       }
       if (action === 'set') {
         if (!cmd.name || !cmd.domain) throw new Error('cookies set needs name and domain');
+        const domainRefusal = cookieDomainRefusal(tab.url, cmd.domain);
+        if (domainRefusal) throw new Error(domainRefusal);
         const r = await send('Network.setCookie', {
           name: cmd.name, value: cmd.value == null ? '' : String(cmd.value), domain: cmd.domain,
           path: cmd.path || '/', secure: !!cmd.secure, httpOnly: !!cmd.httpOnly,
@@ -1423,8 +1641,16 @@ async function run(cmd) {
         return { saved: r.success !== false, name: cmd.name, domain: cmd.domain };
       }
       if (action === 'clear') {
-        await send('Network.clearBrowserCookies');
-        return { cleared: true };
+        const r = await send('Network.getCookies', { urls: [tab.url] });
+        const list = r.cookies || [];
+        for (const c of list) {
+          await send('Network.deleteCookies', {
+            name: c.name,
+            ...(c.domain ? { domain: c.domain } : { url: tab.url }),
+            ...(c.path ? { path: c.path } : {}),
+          });
+        }
+        return { cleared: true, count: list.length };
       }
       throw new Error('cookies action must be get, set or clear');
     }
@@ -1477,12 +1703,14 @@ async function run(cmd) {
     // Serve our own reply instead of the real one, so a broken API is testable
     // without unplugging anything. Rules are matched against the request URL.
     case 'mock': {
+      if (attachedTabId == null) throw new Error('not attached to a tab');
+      const st = getTabState(tabStates, attachedTabId);
       if (cmd.clear || (Array.isArray(cmd.rules) && !cmd.rules.length)) {
-        mockRules = [];
+        st.mockRules = [];
         await send('Fetch.disable').catch(() => {});
         return { cleared: true, rules: 0 };
       }
-      mockRules = (cmd.rules || []).map((r) => ({
+      st.mockRules = (cmd.rules || []).map((r) => ({
         urlPattern: r.urlPattern || r.url || r.contains,
         status: r.status || 200,
         body: r.body,
@@ -1490,22 +1718,24 @@ async function run(cmd) {
         headers: r.headers,
       }));
       await send('Fetch.enable', { patterns: [{ urlPattern: '*' }] });
-      return { rules: mockRules.length, patterns: mockRules.map((r) => r.urlPattern) };
+      return { rules: st.mockRules.length, patterns: st.mockRules.map((r) => r.urlPattern) };
     }
 
     // A script that runs before any page script on every load — the only way to
     // stub something the page reads at parse time.
     case 'inject': {
+      if (attachedTabId == null) throw new Error('not attached to a tab');
+      const st = getTabState(tabStates, attachedTabId);
       if (cmd.clear) {
-        for (const id of initScripts) await send('Page.removeScriptToEvaluateOnNewDocument', { identifier: id }).catch(() => {});
-        initScripts = [];
+        for (const id of st.initScripts) await send('Page.removeScriptToEvaluateOnNewDocument', { identifier: id }).catch(() => {});
+        st.initScripts = [];
         return { cleared: true };
       }
       if (!cmd.code) throw new Error('inject needs code');
       const r = await send('Page.addScriptToEvaluateOnNewDocument', { source: String(cmd.code) });
-      initScripts.push(r.identifier);
+      st.initScripts.push(r.identifier);
       if (cmd.run) await evaluate(String(cmd.code));
-      return { installed: initScripts.length, identifier: r.identifier, ranNow: !!cmd.run };
+      return { installed: st.initScripts.length, identifier: r.identifier, ranNow: !!cmd.run };
     }
 
     // Page recording, two ways. `mode:"frames"` (default) hands the caller the
@@ -1531,7 +1761,19 @@ async function run(cmd) {
           startedAt: Date.now(),
         };
         if (mode === 'video') {
-          if (!(await chrome.offscreen.hasDocument().catch(() => false))) {
+          const offscreenUrl = chrome.runtime.getURL('offscreen.html');
+          let hasOffscreen = false;
+          if (typeof chrome.runtime.getContexts === 'function') {
+            const contexts = await chrome.runtime.getContexts({
+              contextTypes: ['OFFSCREEN_DOCUMENT'],
+              documentUrls: [offscreenUrl],
+            });
+            hasOffscreen = contexts.length > 0;
+          } else {
+            const matchedClients = await clients.matchAll();
+            hasOffscreen = matchedClients.some((c) => c.url === offscreenUrl);
+          }
+          if (!hasOffscreen) {
             await chrome.offscreen.createDocument({
               url: 'offscreen.html',
               reasons: ['BLOBS'],
@@ -1605,7 +1847,16 @@ async function run(cmd) {
       for (const c of list) {
         const t0 = Date.now();
         const step = { type: c.type };
-        try { step.result = await run(c); step.ok = true; }
+        // A child cannot change owners or drop an explicit owner check.
+        try {
+          const stepCmd = { ...c, agent: cmd.agent };
+          if (cmd.requireOwner === true) {
+            stepCmd.requireOwner = true;
+            if (stepCmd.tabId == null && !TAB_AGNOSTIC.has(c.type)) stepCmd.tabId = cmd.tabId;
+          }
+          step.result = await run(stepCmd);
+          step.ok = true;
+        }
         catch (e) { step.ok = false; step.error = String((e && e.message) || e); }
         step.ms = Date.now() - t0;
         steps.push(step);
@@ -1737,6 +1988,7 @@ async function run(cmd) {
       if (tabId == null) throw new Error('dom_send needs tabId');
       await requireWhatsApp('dom_send', tabId);
       if (cmd.confirm !== true) return { tabId, sent: false, why: 'needs confirm:true — composing is not sending' };
+      await chrome.scripting.executeScript({ target: { tabId }, files: ['dom-page.js'] });
       const [res] = await chrome.scripting.executeScript({
         target: { tabId },
         func: () => {
@@ -1744,13 +1996,7 @@ async function run(cmd) {
             || document.querySelector('#main footer span[data-icon="send"]')?.closest('button')
             || document.querySelector('button[aria-label*="Send"]');
           if (!btn) return { sent: false, why: 'no send button on screen' };
-          const r = btn.getBoundingClientRect();
-          const o = { bubbles: true, cancelable: true, view: window,
-                      clientX: Math.round(r.left + r.width / 2), clientY: Math.round(r.top + r.height / 2) };
-          for (const t of ['pointerover', 'pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) {
-            const Ev = t.startsWith('pointer') ? PointerEvent : MouseEvent;
-            btn.dispatchEvent(new Ev(t, o));
-          }
+          globalThis.__diaDom.clickElement(btn);
           return { sent: true };
         },
       });
@@ -1762,8 +2008,8 @@ async function run(cmd) {
     case 'dom_open_chat': {
       const tabId = cmd.tabId != null ? cmd.tabId : attachedTabId;
       if (tabId == null || !cmd.title) throw new Error('dom_open_chat needs tabId and title');
-      const tab = await chrome.tabs.get(tabId);
-      if (!/^https:\/\/web\.whatsapp\.com\//.test(tab.url || '')) throw new Error('dom_open_chat is for web.whatsapp.com only');
+      await requireWhatsApp('dom_open_chat', tabId);
+      await chrome.scripting.executeScript({ target: { tabId }, files: ['dom-page.js'] });
       const [res] = await chrome.scripting.executeScript({
         target: { tabId },
         args: [cmd.title],
@@ -1781,13 +2027,7 @@ async function run(cmd) {
             const r = el.getBoundingClientRect();
             if (r.height >= 30 && r.height <= 140 && r.width >= 200) { row = el; break; }
           }
-          const box = row.getBoundingClientRect();
-          const opts = { bubbles: true, cancelable: true, view: window,
-                         clientX: Math.round(box.left + box.width / 2), clientY: Math.round(box.top + box.height / 2) };
-          for (const t of ['pointerover', 'pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) {
-            const Ev = t.startsWith('pointer') ? PointerEvent : MouseEvent;
-            row.dispatchEvent(new Ev(t, opts));
-          }
+          const box = globalThis.__diaDom.clickElement(row);
           return { opened: true, tag: row.tagName, h: Math.round(box.height), w: Math.round(box.width) };
         },
       });
@@ -1805,8 +2045,8 @@ async function run(cmd) {
       const tabId = cmd.tabId != null ? cmd.tabId : attachedTabId;
       if (tabId == null) throw new Error(`${cmd.type} needs tabId`);
       const tab = await chrome.tabs.get(tabId);
-      // Ours means this agent's own tab when the caller says who it is (pagehands, 4 Dec 2026).
-      const ours = cmd.agent ? owners.get(tabId) === cmd.agent : ownedTabs.has(tabId);
+      // Ours means this agent's own tab; fail closed without a matching agent.
+      const ours = typeof cmd.agent === 'string' && cmd.agent !== '' && owners.get(tabId) === cmd.agent;
       const refusal = domActRefusal(cmd.type, tab && tab.url, { ours, force: cmd.force === true });
       if (refusal) throw new Error(refusal);
       if (cmd.type === 'dom_key' && !cmd.key) throw new Error('dom_key needs key');
@@ -1967,6 +2207,333 @@ async function run(cmd) {
   }
 }
 
+function requireSnapshotNode(cmd, node = cmd.backendNodeId) {
+  const entry = scopedSnapshots.get(cmd.tabId);
+  if (!entry || cmd[SCOPED_WORK].done || !attached.has(cmd.tabId) || !owns(cmd.agent, cmd.tabId)
+      || entry.agent !== cmd.agent || entry.id !== cmd.snapshotId || !entry.nodes.has(node)) {
+    throw new Error('element not in the current snapshot of this tab; request a new snapshot');
+  }
+}
+
+// No caller-supplied script, selector or screen coordinates. Match the MCP click
+// semantics (DOM click, twice if requested), never fall back to another element.
+async function scopedClick(cmd, sendTo) {
+  const { tabId, backendNodeId, snapshotId } = cmd;
+  const { object } = await sendTo('DOM.resolveNode', { backendNodeId });
+  if (!object?.objectId) throw new Error('element no longer exists; request a new snapshot');
+  try {
+    requireSnapshotNode(cmd);
+    // Consume before dispatch: a lost click reply must not make this UID replayable.
+    scopedSnapshots.delete(tabId);
+    const clicks = cmd.dblClick ? 2 : 1;
+    const reply = await sendTo('Runtime.callFunctionOn', {
+      objectId: object.objectId, returnByValue: true, arguments: [{ value: clicks }],
+      functionDeclaration: `function(times) {
+        if (!(this instanceof HTMLElement) || !this.isConnected) return 0;
+        this.scrollIntoView({block: 'center', inline: 'nearest', behavior: 'instant'});
+        for (let i = 0; i < times; i++) {
+          if (!this.isConnected || this.matches(':disabled, [aria-disabled="true"]') || this.closest('[inert]')) return i;
+          const r = this.getBoundingClientRect();
+          const root = this.getRootNode();
+          if (!(r.width > 0 && r.height > 0) || !root.elementFromPoint) return i;
+          const hit = root.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+          if (!hit || !this.contains(hit)) return i;
+          HTMLElement.prototype.click.call(this);
+        }
+        return times;
+      }`,
+    });
+    if (reply.exceptionDetails || reply.result?.value !== clicks || !owns(cmd.agent, tabId) || !attached.has(tabId)) {
+      throw new Error('click not fully confirmed; inspect the page before any further action');
+    }
+    return { tabId, ownerVerified: true, backendNodeId, snapshotId, clicked: true, clicks };
+  } finally {
+    // Only this operation's remote object, never a shared object group.
+    try { await sendTo('Runtime.releaseObject', { objectId: object.objectId }); } catch {}
+  }
+}
+
+// This fixed, self-contained function runs in the elements' own JavaScript
+// context. Resolve all objects and preflight the entire form before any setter.
+// A page can react between fields, so re-check each one before mutating it.
+function fillTextNodes(...other) {
+  const values = other.pop(), nodes = [this, ...other];
+  const sensitive = /pass(word|code|wd)?|pwd|otp|one.?time|pin\b|verif(y|ication)|auth|secret|token|card|cvv|cvc|credit|debit|billing|payment|account|iban|bank|routing|upi|wallet|ssn|aadhaar|security.?code|api.?key|private.?key|recovery|seed.?phrase/i;
+  const accepts = (el, value) => {
+    const plain = el instanceof HTMLInputElement && ['text', 'search'].includes(el.type);
+    if (!plain && !(el instanceof HTMLTextAreaElement)) return false;
+    if (!el.isConnected || el.readOnly || el.matches(':disabled, [aria-disabled="true"]')
+        || el.closest('[inert], [hidden], [aria-hidden="true"]') || !el.getClientRects().length
+        || (el.checkVisibility && !el.checkVisibility({ opacityProperty: true, visibilityProperty: true }))
+        || (el.maxLength >= 0 && value.length > el.maxLength) || (plain && /[\r\n]/.test(value))) return false;
+    const autocomplete = el.getAttribute('autocomplete')?.trim().toLowerCase();
+    if (autocomplete && !['on', 'off'].includes(autocomplete)) return false;
+    const idText = (el.getAttribute('aria-labelledby') || '').split(/\s+/).filter(Boolean)
+      .map(id => el.ownerDocument.getElementById(id)?.textContent || '');
+    const hints = [el.id, el.name, el.placeholder, el.title, el.getAttribute('aria-label'), ...idText,
+      ...Array.from(el.labels || [], label => label.textContent)].join(' ');
+    if (sensitive.test(hints) || el.form?.querySelector('input[type=password]')) return false;
+    // A plain-looking field can still be an OTP/card control.
+    if (/^\s*(?:\d[ -]?){4,19}\s*$/.test(value) || ['numeric', 'decimal'].includes(el.inputMode)) return false;
+    return true;
+  };
+  if (nodes.length !== values.length || !nodes.every((el, i) => accepts(el, values[i]))) return 0;
+  for (const [i, el] of nodes.entries()) {
+    if (!accepts(el, values[i])) return i;
+    const proto = el instanceof HTMLInputElement ? HTMLInputElement.prototype : HTMLTextAreaElement.prototype;
+    Object.getOwnPropertyDescriptor(proto, 'value').set.call(el, values[i]);
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+    if (!el.isConnected || el.value !== values[i]) return i;
+  }
+  return nodes.every((el, i) => el.isConnected && el.value === values[i]) ? nodes.length : 0;
+}
+
+async function scopedFill(cmd, sendTo) {
+  const { tabId, fields, snapshotId } = cmd;
+  const objects = [];
+  try {
+    for (const field of fields) {
+      requireSnapshotNode(cmd, field.backendNodeId);
+      const { object } = await sendTo('DOM.resolveNode', { backendNodeId: field.backendNodeId });
+      if (!object?.objectId || objects.includes(object.objectId)) throw new Error('not a live distinct element');
+      objects.push(object.objectId);
+    }
+    for (const field of fields) requireSnapshotNode(cmd, field.backendNodeId);
+    scopedSnapshots.delete(tabId);
+    // A single fixed function call also refuses objects from mixed frame contexts.
+    // No caller-provided JS, no submit, no keyboard input and no field value in the reply.
+    const reply = await sendTo('Runtime.callFunctionOn', {
+      objectId: objects[0], functionDeclaration: fillTextNodes.toString(), returnByValue: true, silent: true,
+      arguments: [...objects.slice(1).map(objectId => ({ objectId })), { value: fields.map(f => f.value) }],
+    });
+    if (reply.exceptionDetails || reply.result?.value !== fields.length || !owns(cmd.agent, tabId)
+        || !attached.has(tabId)) throw new Error('unconfirmed');
+    return { tabId, snapshotId, ownerVerified: true, filled: fields.map(f => f.backendNodeId) };
+  } catch {
+    // Chrome/page exceptions can include entered values. Do not forward them.
+    throw new Error('fill refused or not fully confirmed; inspect the form before further action');
+  } finally {
+    for (const objectId of objects) {
+      try { await sendTo('Runtime.releaseObject', { objectId }); } catch {}
+    }
+  }
+}
+
+async function scopedHover(cmd, sendTo) {
+  const { backendNodeId, tabId, snapshotId } = cmd;
+  const { model } = await sendTo('DOM.getBoxModel', { backendNodeId });
+  const q = model?.content ?? model?.border;
+  if (!Array.isArray(q) || q.length !== 8 || !q.every(Number.isFinite)) throw new Error('cannot measure element');
+  const x = Math.floor((q[0] + q[2] + q[4] + q[6]) / 4);
+  const y = Math.floor((q[1] + q[3] + q[5] + q[7]) / 4);
+  if (x < 0 || y < 0 || !Number.isSafeInteger(x) || !Number.isSafeInteger(y)) {
+    throw new Error('element outside the viewport');
+  }
+  requireSnapshotNode(cmd);
+  const hit = await sendTo('DOM.getNodeForLocation', { x, y });
+  requireSnapshotNode(cmd);
+  if (hit.backendNodeId !== backendNodeId) throw new Error('hit does not match the requested element');
+  scopedSnapshots.delete(tabId);
+  await sendTo('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, buttons: 0 });
+  if (!owns(cmd.agent, tabId) || !attached.has(tabId)) throw new Error('hover not confirmed');
+  return { tabId, snapshotId, ownerVerified: true, backendNodeId, hovered: true };
+}
+
+// CDP clip coordinates are the page-space TOP LEFT, not the element's centre.
+// Do not silently capture a larger region when an element cannot be measured.
+async function scopedScreenshot(cmd, sendTo) {
+  const { tabId, format, backendNodeId, snapshotId } = cmd;
+  const params = { format };
+  if ('quality' in cmd) params.quality = cmd.quality;
+  const metrics = await sendTo('Page.getLayoutMetrics');
+  const viewport = metrics.cssLayoutViewport;
+  let region = { x: 0, y: 0, width: viewport?.clientWidth, height: viewport?.clientHeight };
+  if (backendNodeId != null) {
+    requireSnapshotNode(cmd);
+    const { model } = await sendTo('DOM.getBoxModel', { backendNodeId });
+    const q = model?.border ?? model?.content;
+    if (!Array.isArray(q) || q.length !== 8 || !q.every(Number.isFinite)
+        || !Number.isFinite(viewport?.pageX) || !Number.isFinite(viewport?.pageY)) {
+      throw new Error('cannot measure the selected element');
+    }
+    const x = Math.min(q[0], q[2], q[4], q[6]), y = Math.min(q[1], q[3], q[5], q[7]);
+    region = { x: x + viewport.pageX, y: y + viewport.pageY,
+      width: Math.max(q[0], q[2], q[4], q[6]) - x, height: Math.max(q[1], q[3], q[5], q[7]) - y };
+  } else if (cmd.fullPage) {
+    region = metrics.cssContentSize;
+  }
+  if (!region || ![region.x, region.y, region.width, region.height].every(Number.isFinite)
+      || region.x < 0 || region.y < 0 || region.width <= 0 || region.height <= 0
+      || region.width > 16384 || region.height > 16384 || region.width * region.height > 16777216) {
+    throw new Error('invalid or oversized capture region');
+  }
+  if (cmd.fullPage || backendNodeId != null) {
+    params.clip = { x: region.x, y: region.y, width: region.width, height: region.height, scale: 1 };
+    params.captureBeyondViewport = true;
+  }
+  if (backendNodeId != null) requireSnapshotNode(cmd);
+  const { data } = await sendTo('Page.captureScreenshot', params);
+  if (!owns(cmd.agent, tabId) || !attached.has(tabId)) throw new Error('capture lost its attachment');
+  if (backendNodeId != null) requireSnapshotNode(cmd);
+  if (typeof data !== 'string' || !data || data.length % 4) throw new Error('image data unavailable');
+  // Leave space for the bounded JSON receipt within the bridge's 4 MiB limit.
+  if (data.length > 4 * 1024 * 1024 - 4096) throw new Error('image exceeds the bridge limit; use a smaller region or JPEG');
+  if (/[^A-Za-z0-9+/=]/.test(data)) throw new Error('invalid image data');
+  return { tabId, ownerVerified: true, format, base64: data,
+    ...(backendNodeId != null ? { backendNodeId, snapshotId } : {}) };
+}
+
+// No targeting fields on the envelope: even an old worker that does not recognise
+// this type cannot auto-attach a tab before rejecting it. This checks ownership
+// labels within the authenticated local bridge, not per-agent authentication.
+const SCOPED_FIELDS = new Map([
+  ['status', []], ['list_tabs', []], ['ensure_window', []],
+  ['claim', ['windowId', 'url', 'active']],
+  ['release', ['windowId', 'why']],
+  ['detach', ['tabId']], ['attach', ['tabId']], ['close_tab', ['tabId']],
+  ['activate_tab', ['tabId', 'focus']], ['eval', ['tabId', 'expression', 'awaitPromise']],
+  ['cdp', ['tabId', 'method', 'params']], ['snapshot', ['tabId', 'max']],
+  ['screenshot', ['tabId', 'format', 'quality', 'fullPage', 'backendNodeId', 'snapshotId']],
+  ['uid_click', ['tabId', 'backendNodeId', 'snapshotId', 'dblClick']],
+  ['uid_hover', ['tabId', 'backendNodeId', 'snapshotId']],
+  ['uid_fill', ['tabId', 'fields', 'snapshotId']],
+  ['navigate', ['tabId', 'url']], ['tab_go', ['tabId', 'url', 'action', 'wait', 'hard']],
+]);
+const SCOPED_CDP = new Set(['Input.insertText', 'Input.dispatchKeyEvent', 'Input.dispatchMouseEvent', 'Page.reload']);
+const positiveID = (n) => Number.isSafeInteger(n) && n > 0;
+const isRecord = (o) => o !== null && typeof o === 'object' && !Array.isArray(o);
+function scopedCommand(wire) {
+  const cmd = wire.command;
+  if (Object.keys(wire).some(k => !['id', 'lease', 'type', 'command'].includes(k)) || !isRecord(cmd)) {
+    throw new Error('invalid scoped envelope');
+  }
+  const fields = SCOPED_FIELDS.get(cmd.type);
+  // In particular: no pooled network/body/console/dialog data, raw CDP,
+  // global tidy, force, cross-tab batches, nested envelopes or caller-supplied IDs.
+  if (!fields || Object.keys(cmd).some(k => !['agent', 'type', 'requireOwner', ...fields].includes(k))) {
+    throw new Error('unsupported scoped operation or fields');
+  }
+  requireCleanupAgent(cmd.agent);
+  if (cmd.agent.trim() !== cmd.agent || ('requireOwner' in cmd && cmd.requireOwner !== true)) {
+    throw new Error('invalid scoped owner');
+  }
+  if (fields.includes('tabId') && (cmd.type !== 'detach' || 'tabId' in cmd)
+      && (cmd.requireOwner !== true || !positiveID(cmd.tabId))) {
+    throw new Error('scoped action requires an explicit owned tab');
+  }
+  if ((cmd.type === 'claim' || 'windowId' in cmd) && !positiveID(cmd.windowId)) {
+    throw new Error('invalid managed window');
+  }
+  for (const k of ['active', 'hard', 'awaitPromise']) {
+    if (k in cmd && typeof cmd[k] !== 'boolean') throw new Error('invalid scoped flag');
+  }
+  if (('focus' in cmd && cmd.focus !== false) || ('why' in cmd && typeof cmd.why !== 'string')
+      || ('max' in cmd && !positiveID(cmd.max))
+      || ('wait' in cmd && (!Number.isFinite(cmd.wait) || cmd.wait < 0))
+      || (cmd.type === 'eval' && typeof cmd.expression !== 'string')) {
+    throw new Error('invalid scoped arguments');
+  }
+  if (cmd.type === 'cdp' && (!SCOPED_CDP.has(cmd.method) || ('params' in cmd && !isRecord(cmd.params)))) {
+    throw new Error('unsupported scoped debugger operation');
+  }
+  if (cmd.type === 'uid_fill') {
+    if (!Array.isArray(cmd.fields) || !cmd.fields.length || cmd.fields.length > 32
+        || typeof cmd.snapshotId !== 'string' || !/^[0-9a-f]{12}$/.test(cmd.snapshotId)) {
+      throw new Error('fill requires a snapshot and 1 to 32 distinct text fields');
+    }
+    const unique = new Set(), encoder = new TextEncoder();
+    let total = 0;
+    for (const field of cmd.fields) {
+      if (!isRecord(field) || Object.keys(field).length !== 2 || !positiveID(field.backendNodeId)
+          || unique.has(field.backendNodeId) || typeof field.value !== 'string' || field.value.length > 4096) {
+        throw new Error('invalid scoped text field');
+      }
+      unique.add(field.backendNodeId);
+      const bytes = encoder.encode(field.value).length;
+      total += bytes;
+      if (bytes > 4096 || total > 32768) throw new Error('scoped text exceeds allowed size');
+    }
+  } else if (['uid_click', 'uid_hover'].includes(cmd.type) || 'backendNodeId' in cmd || 'snapshotId' in cmd) {
+    if (!positiveID(cmd.backendNodeId) || typeof cmd.snapshotId !== 'string'
+        || !/^[0-9a-f]{12}$/.test(cmd.snapshotId) || ('dblClick' in cmd && typeof cmd.dblClick !== 'boolean')) {
+      throw new Error('a specific element from a current scoped snapshot is required');
+    }
+  }
+  if (cmd.type === 'screenshot' && (!['png', 'jpeg', 'webp'].includes(cmd.format)
+      || ('quality' in cmd && (cmd.format === 'png' || !Number.isInteger(cmd.quality) || cmd.quality < 0 || cmd.quality > 100))
+      || ('fullPage' in cmd && typeof cmd.fullPage !== 'boolean') || (cmd.fullPage && 'backendNodeId' in cmd))) {
+    throw new Error('invalid scoped screenshot options');
+  }
+  if (cmd.type === 'tab_go' && ('url' in cmd ? 'action' in cmd : !['reload', 'back', 'forward'].includes(cmd.action))) {
+    throw new Error('tab_go needs one URL or action');
+  }
+  if (cmd.type === 'claim' && !('url' in cmd)) return { ...cmd, url: 'about:blank', requireOwner: true };
+  if (cmd.type === 'navigate' || 'url' in cmd) {
+    if (!(cmd.type === 'claim' && cmd.url === 'about:blank')) {
+      if (typeof cmd.url !== 'string' || !/^https?:\/\//i.test(cmd.url)
+          || !['http:', 'https:'].includes(new URL(cmd.url).protocol)) {
+        throw new Error('scoped navigation requires an HTTP(S) URL');
+      }
+    }
+  }
+  return { ...cmd, requireOwner: true };
+}
+
+function needsScopedWire(cmd) {
+  if (!isRecord(cmd)) return true;
+  if (cmd.requireOwner === true || 'command' in cmd || 'scopedProtocol' in cmd
+      || String(cmd.type).startsWith('handcium.scoped.')
+      || ['release', 'detach', 'close_tab', 'close_window', 'tidy_windows', 'uid_click',
+        'uid_fill', 'uid_hover', 'screenshot'].includes(cmd.type)) return true;
+  return cmd.type === 'batch' && Array.isArray(cmd.cmds) && cmd.cmds.some(needsScopedWire);
+}
+
+async function runPolled(cmd) {
+  await ownedReady;
+  if (cmd.tabId != null) {
+    // An ownership failure must not even query a foreign tab for its frozen state.
+    if (cmd.requireOwner === true && !owns(cmd.agent, cmd.tabId)) throw new Error('tab not owned by this session');
+    const tab = await chrome.tabs.get(cmd.tabId).catch(() => null);
+    if (cmd.requireOwner === true && tab?.id !== cmd.tabId) throw new Error('cannot verify live tab');
+    const why = frozenTabRefusal(tab, cmd.type);
+    if (why) throw new Error(why);
+  }
+  return run(cmd);
+}
+
+// null = no accepted lease. Do not act, and never report a result for a lease
+// that might now belong to another poller. Only an unscoped legacy call tolerates 404.
+async function dispatchPolled(wire, acknowledge = post) {
+  if (!isRecord(wire) || !wire.id) return null;
+  const scoped = wire.type === SCOPED_PROTOCOL;
+  if (scoped && (typeof wire.id !== 'string' || !/^[0-9a-f]{12}$/.test(wire.id) || !positiveID(wire.lease))) return null;
+  const receipt = scoped ? { id: wire.id, lease: wire.lease, scopedProtocol: SCOPED_PROTOCOL } : { id: wire.id };
+  try {
+    const ack = await acknowledge('/ack', { ...receipt, lease: wire.lease });
+    if (scoped) {
+      if (ack?.status !== 200) return null;
+      const echo = await ack.json();
+      if (echo?.ok !== true || echo.scopedProtocol !== SCOPED_PROTOCOL
+          || echo.id !== wire.id || echo.lease !== wire.lease) return null;
+    } else if (!ack || (ack.status !== 200 && ack.status !== 404)) return null;
+  } catch { return null; }
+  try {
+    if (!scoped && needsScopedWire(wire)) throw new Error('operation requires the scoped protocol');
+    const cmd = scoped ? scopedCommand(wire) : wire;
+    const scope = scoped && { id: wire.id, done: false };
+    if (scope) cmd[SCOPED_WORK] = scope;
+    try {
+      const result = await runWithLimit(runPolled(cmd), commandLimitMs(cmd), cmd.type);
+      return { ...receipt, ok: true, result };
+    } finally {
+      if (scope) scope.done = true; // timeout: stop subsequent scoped sendTo calls
+    }
+  } catch (e) {
+    return { ...receipt, ok: false, error: String(e?.message || e) };
+  }
+}
+
 // ---------- long-poll loop ----------
 // Exactly one loop may run. The alarm and the wake events below can fire at any
 // time, and two concurrent loops split commands between them: one holds a long
@@ -2000,7 +2567,7 @@ async function pollLoop() {
         const giveUp = setTimeout(() => ctrl.abort(), 40000);
         let res;
         try {
-          res = await fetch(BRIDGE + '/cmd?ack=1', {
+          res = await fetch(BRIDGE + '/cmd?ack=1&scoped=1', {
             cache: 'no-store',
             headers: { 'x-bridge-token': await bridgeToken() },
             signal: ctrl.signal,
@@ -2014,26 +2581,8 @@ async function pollLoop() {
         await new Promise((r) => setTimeout(r, 1000));
         continue;
       }
-      if (!cmd || !cmd.id) continue;
-      // Confirm before running: the bridge re-queues a command nobody confirmed, which is
-      // safe only because a command is confirmed before it starts.
-      // Run only on an accepted ack (200), or a 404 from an older bridge with no /ack. A 409
-      // means the bridge gave it to another poller or withdrew it; no answer means we cannot
-      // know, so skip: a missed command is reported, a doubled click is not.
-      const ack = await post('/ack', { id: cmd.id, lease: cmd.lease });
-      if (!ack || (ack.status !== 200 && ack.status !== 404)) continue;
-      await ownedReady;
-      let out;
-      try {
-        if (cmd.tabId != null) {
-          const tab = await chrome.tabs.get(cmd.tabId).catch(() => null);
-          const why = frozenTabRefusal(tab, cmd.type);
-          if (why) throw new Error(why);
-        }
-        out = { id: cmd.id, ok: true, result: await runWithLimit(run(cmd), commandLimitMs(cmd), cmd.type) };
-      } catch (e) {
-        out = { id: cmd.id, ok: false, error: String(e && e.message ? e.message : e) };
-      }
+      const out = await dispatchPolled(cmd);
+      if (!out) continue;
       try {
         // post() never throws; null means the bridge did not take it. Try once more.
         if (!(await post('/result', out))) {
@@ -2080,7 +2629,10 @@ chrome.alarms.onAlarm.addListener((a) => { if (a.name === 'keepalive') wake('ala
 if (chrome.action && chrome.action.onClicked) chrome.action.onClicked.addListener(() => wake('action'));
 chrome.runtime.onMessage.addListener((m, s, reply) => { wake('message'); reply({ ok: true }); return true; });
 chrome.tabs.onActivated.addListener(() => wake('tab-activated'));
-chrome.tabs.onUpdated.addListener(() => wake('tab-updated'));
+chrome.tabs.onUpdated.addListener((tabId, change) => {
+  if (change.status === 'loading' || change.url != null) scopedSnapshots.delete(tabId);
+  wake('tab-updated');
+});
 chrome.windows.onFocusChanged.addListener(() => wake('focus'));
 chrome.runtime.onStartup.addListener(() => wake('startup'));
 chrome.runtime.onInstalled.addListener(() => wake('installed'));

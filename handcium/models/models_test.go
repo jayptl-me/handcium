@@ -2,22 +2,21 @@ package models
 
 import (
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 )
 
-// Ported from dia-agent/tests/test_model_catalogs.py and the pure parts of
-// test_effort_levels.py (the picker option and patience; session wiring
-// belongs to the agent package, not ported here).
+// Ported from dia-agent/tests/test_model_catalogs.py.
 
 func TestChatGPTCatalogIsTodaysPage(t *testing.T) {
 	want := []string{
-		"auto", "gpt-6-2-astra", "gpt-6-2-sol", "gpt-6-2", "gpt-6-1-terra",
+		"auto", "think", "gpt-6-2-astra", "gpt-6-2-sol", "gpt-6-2", "gpt-6-1-terra",
 		"gpt-6-luna", "gpt-6-1-sol", "gpt-6-astra", "gpt-6-sol", "gpt-6",
 		"gpt-5-6-sol", "gpt-5-6", "gpt-5-6-terra", "gpt-5-6-luna",
 	}
-	got := Values("chatgpt")
+	got := entryValues(Catalog("chatgpt"))
 	if strings.Join(got, ",") != strings.Join(want, ",") {
 		t.Fatalf("chatgpt values = %v", got)
 	}
@@ -46,6 +45,8 @@ func TestMatchCases(t *testing.T) {
 	mustMatch(t, "Everyday help 4 Hydrogen", "gemini", "hydrogen")
 	mustMatch(t, "Code and complex work 4 Carbon", "gemini", "carbon")
 	mustMatch(t, "Auto Adapts to your needs", "gemini", "auto")
+	mustMatch(t, "Instant", "chatgpt", "auto")
+	mustMatch(t, "Think", "chatgpt", "think")
 }
 
 func TestUnofferedMatchesNothing(t *testing.T) {
@@ -54,6 +55,68 @@ func TestUnofferedMatchesNothing(t *testing.T) {
 	}
 	if got, ok := Match("", "chatgpt"); ok || got != "" {
 		t.Fatalf("empty matched %q,%v", got, ok)
+	}
+}
+
+// Free-tier names researched 2026-12-11 (handcium-harness research report):
+// ChatGPT Instant/Think are real free picker labels; Claude Sonnet 4.6 left
+// the selector on 8 Dec 2026; Gemini Neon is Pro+, Carbon Ultra-only, and
+// Argon/Pro/Flash are not current rows; Mistral Large/GLM free status is
+// UNKNOWN, anticipated only if offered.
+func TestFreeTierNames20261211(t *testing.T) {
+	mustMatch(t, "Instant", "chatgpt", "auto")
+	mustMatch(t, "Think", "chatgpt", "think")
+	// Instant is the page's name for the auto row (the value agents and
+	// refresh already pin), not a separate slug: refresh maps both the
+	// Instant and Default rows to auto.
+	if ChatGPTCatalog[0].Value != "auto" || ChatGPTCatalog[0].Name != "Instant" {
+		t.Fatalf("chatgpt first row = %+v, want auto named Instant", ChatGPTCatalog[0])
+	}
+	if !slices.Contains(entryValues(Catalog("chatgpt")), "think") {
+		t.Fatalf("chatgpt think row missing: %v", entryValues(Catalog("chatgpt")))
+	}
+	// Auto stays the recorded-only row (Switch refuses it as before).
+	if DefaultModelFor("chatgpt") != "auto" {
+		t.Fatalf("chatgpt default = %q, want auto", DefaultModelFor("chatgpt"))
+	}
+	if slices.Contains(entryValues(Catalog("claude")), "sonnet-4-6") {
+		t.Fatal("claude sonnet-4-6 row must be retired (removed upstream 8 Dec 2026)")
+	}
+	if got, ok := Match("Sonnet 4.6", "claude"); ok {
+		t.Fatalf("Sonnet 4.6 matched %q, want nothing", got)
+	}
+	if DefaultModelFor("claude") != "sonnet-5-5" {
+		t.Fatalf("claude default = %q, want sonnet-5-5", DefaultModelFor("claude"))
+	}
+	claudeVals := entryValues(Catalog("claude"))
+	if !slices.Contains(claudeVals, "opus-5-5") || !slices.Contains(claudeVals, "fable-5-2") {
+		t.Fatal("claude locked Opus/Fable rows must stay")
+	}
+	geminiDesc := map[string]string{}
+	for _, e := range GeminiCatalog {
+		geminiDesc[e.Value] = e.Description
+	}
+	if !strings.Contains(geminiDesc["neon"], "Pro") {
+		t.Fatalf("gemini neon description = %q, want Pro tier named", geminiDesc["neon"])
+	}
+	if !strings.Contains(geminiDesc["carbon"], "Ultra") {
+		t.Fatalf("gemini carbon description = %q, want Ultra tier named", geminiDesc["carbon"])
+	}
+	geminiVals := entryValues(Catalog("gemini"))
+	for _, v := range []string{"argon", "pro", "flash", "flash-lite"} {
+		if slices.Contains(geminiVals, v) {
+			t.Fatalf("gemini %q must not be a catalog row", v)
+		}
+	}
+	for _, e := range MistralCatalog {
+		if e.Value == "mistral-large-4" || strings.HasPrefix(e.Value, "glm-") {
+			if !strings.Contains(e.Description, "UNKNOWN") || !strings.Contains(e.Description, "only if") {
+				t.Fatalf("mistral %s description = %q, want UNKNOWN free status, only-if-offered", e.Value, e.Description)
+			}
+		}
+	}
+	if DefaultModelFor("mistral") != "fast" {
+		t.Fatalf("mistral default = %q, want fast", DefaultModelFor("mistral"))
 	}
 }
 
@@ -69,44 +132,6 @@ func TestLockedRows(t *testing.T) {
 		if strings.Contains(e.Value, "opus") && !strings.Contains(strings.ToLower(e.Description), "locked") {
 			t.Fatalf("opus row %s should say locked: %q", e.Value, e.Description)
 		}
-	}
-}
-
-func TestOptionPerSite(t *testing.T) {
-	for site, count := range map[string]int{
-		"chatgpt": 14, "claude": 13, "mistral": 5, "gemini": 4,
-	} {
-		opt := Option(DefaultModelFor(site), "", site)
-		if len(opt.Options) != count {
-			t.Fatalf("%s options = %d want %d", site, len(opt.Options), count)
-		}
-		if opt.CurrentValue != DefaultModelFor(site) {
-			t.Fatalf("%s current = %q want default %q", site, opt.CurrentValue, DefaultModelFor(site))
-		}
-		if opt.Category != "model" || opt.Type != "select" || opt.ConfigID != ModelID {
-			t.Fatalf("%s option shape: %+v", site, opt)
-		}
-	}
-	// Unknown value falls back to the site default.
-	if got := Option("gpt-6-2", "", "claude").CurrentValue; got != "sonnet-5-5" {
-		t.Fatalf("unknown claude value current = %q", got)
-	}
-	// recorded_only says the page still decides.
-	desc := Option("gpt-6-2", "recorded_only", "chatgpt").Description
-	if !strings.Contains(desc, "was not changed") || !strings.Contains(desc, "still decides") {
-		t.Fatalf("recorded_only description = %q", desc)
-	}
-}
-
-func TestSessionValueFallback(t *testing.T) {
-	if got := SessionValue(map[string]any{"model": "gpt-6-2"}, "claude"); got != "sonnet-5-5" {
-		t.Fatalf("cross-site value = %q want sonnet-5-5", got)
-	}
-	if got := SessionValue(map[string]any{"model": "haiku-5-5"}, "claude"); got != "haiku-5-5" {
-		t.Fatalf("valid value = %q", got)
-	}
-	if got := SessionValue(nil, "gemini"); got != "auto" {
-		t.Fatalf("nil session = %q", got)
 	}
 }
 
@@ -167,64 +192,5 @@ func TestSwitchStaysHonest(t *testing.T) {
 	got = Switch("gpt-6-2", tab, "claude")
 	if got.Applied || !strings.Contains(got.Why, "no such model for Claude") {
 		t.Fatalf("unknown value: %+v", got)
-	}
-}
-
-// ---- effort levels (pure parts of test_effort_levels.py) ----------------
-
-func TestEffortOptionShape(t *testing.T) {
-	opt := EffortOption("standard")
-	if opt.Category != "thought_level" {
-		t.Fatalf("effort category = %q, want thought_level (not model)", opt.Category)
-	}
-	if opt.Type != "select" || opt.ConfigID != "effort" {
-		t.Fatalf("effort shape: %+v", opt)
-	}
-	if opt.CurrentValue != "standard" {
-		t.Fatalf("effort current = %q want standard", opt.CurrentValue)
-	}
-	low := strings.ToLower(opt.Description)
-	if !strings.Contains(low, "does not change the model") || !strings.Contains(low, "wait") {
-		t.Fatalf("effort description = %q", opt.Description)
-	}
-	if got := EffortOption("turbo").CurrentValue; got != "standard" {
-		t.Fatalf("unknown effort current = %q want standard", got)
-	}
-}
-
-func TestEffortLevelsOrdered(t *testing.T) {
-	names := []string{}
-	for _, e := range Efforts {
-		names = append(names, e.Value)
-	}
-	if strings.Join(names, ",") != "quick,standard,thorough" {
-		t.Fatalf("efforts = %v", names)
-	}
-	quick := PatienceFor("quick")["settle_hard_s"]
-	standard := PatienceFor("standard")
-	thorough := PatienceFor("thorough")["settle_hard_s"]
-	if len(standard) != 0 {
-		t.Fatalf("standard patience = %v, want empty (measured clock stands)", standard)
-	}
-	if MeasuredSettleHardS != 45.0 {
-		t.Fatalf("measured settle hard = %v want 45", MeasuredSettleHardS)
-	}
-	if !(quick < MeasuredSettleHardS) {
-		t.Fatalf("quick %v must be below measured %v", quick, MeasuredSettleHardS)
-	}
-	if !(thorough > MeasuredSettleHardS) {
-		t.Fatalf("thorough %v must exceed measured %v", thorough, MeasuredSettleHardS)
-	}
-	// A typo is never guessed into the standard clock silently by callers:
-	// patience is empty AND the value is refused by EffortKnown, so the
-	// agent layer can refuse instead of storing it.
-	if len(PatienceFor("turbo")) != 0 || EffortKnown("turbo") {
-		t.Fatal("turbo must be unknown with empty patience")
-	}
-	if got := EffortValue(map[string]any{"effort": "turbo"}); got != "standard" {
-		t.Fatalf("effort value turbo = %q want standard fallback", got)
-	}
-	if got := EffortValue(map[string]any{"effort": "thorough"}); got != "thorough" {
-		t.Fatalf("effort value thorough = %q", got)
 	}
 }

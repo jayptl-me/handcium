@@ -468,3 +468,191 @@ func TestTokenStepCleanAndGoodPairAndDrifted(t *testing.T) {
 	}
 	assertTokenPair(t, root, "drifted")
 }
+
+func TestTomlSpanEdgeCases(t *testing.T) {
+	t.Run("trailing comment on header", func(t *testing.T) {
+		text := "[mcp_servers.dia] # added by hand\ncommand = \"/old/python\"\n[other]\nx = 1\n"
+		start, end, ok := tomlSpan(text)
+		if !ok {
+			t.Fatal("tomlSpan must match header with trailing # comment")
+		}
+		got := text[start:end]
+		if !strings.Contains(got, `command = "/old/python"`) || strings.Contains(got, "[other]") {
+			t.Fatalf("unexpected span:\n%q", got)
+		}
+	})
+
+	t.Run("table array entry for dia", func(t *testing.T) {
+		text := "[[mcp_servers]]\nname = \"other\"\ncommand = \"/bin/other\"\n\n" +
+			"[[mcp_servers]] # dia entry\nname = \"dia\"\ncommand = \"/old/python\"\nargs = [\"/old/mcp_server.py\"]\n\n" +
+			"[[mcp_servers]]\nname = \"third\"\ncommand = \"/bin/third\"\n"
+		start, end, ok := tomlSpan(text)
+		if !ok {
+			t.Fatal("tomlSpan must match [[mcp_servers]] entry with name = \"dia\"")
+		}
+		got := text[start:end]
+		if !strings.Contains(got, `name = "dia"`) || strings.Contains(got, `name = "other"`) || strings.Contains(got, `name = "third"`) {
+			t.Fatalf("unexpected span:\n%q", got)
+		}
+	})
+
+	t.Run("ignores bracket inside multiline array value", func(t *testing.T) {
+		text := "[mcp_servers.dia]\nargs = [\n  \"serve\",\n  [\"nested\"]\n]\ncommand = \"/old/python\"\n[next]\na = 1\n"
+		start, end, ok := tomlSpan(text)
+		if !ok {
+			t.Fatal("tomlSpan failed")
+		}
+		got := text[start:end]
+		if !strings.Contains(got, `command = "/old/python"`) || strings.Contains(got, "[next]") {
+			t.Fatalf("span stopped early or overran:\n%q", got)
+		}
+	})
+
+	t.Run("ignores bracket inside multiline string literal", func(t *testing.T) {
+		text := "[mcp_servers.dia]\nnote = \"\"\"\n[not_a_table]\n\"\"\"\nlit = '''\n[also_not_a_table]\n'''\ncommand = \"/old/python\"\n[real_next]\na = 1\n"
+		start, end, ok := tomlSpan(text)
+		if !ok {
+			t.Fatal("tomlSpan failed")
+		}
+		got := text[start:end]
+		if !strings.Contains(got, `command = "/old/python"`) || strings.Contains(got, "[real_next]") {
+			t.Fatalf("span stopped inside multiline string:\n%q", got)
+		}
+	})
+
+	t.Run("setupReplace updates codex TOML with trailing comment", func(t *testing.T) {
+		cfg, _, home := setupCfg(t)
+		codexPath := filepath.Join(home, ".codex", "config.toml")
+		initial := "[mcp_servers.dia] # managed\ncommand = \"/old/python\"\nargs = [\"/old/mcp_server.py\"]\n[other]\nkey = \"keep\"\n"
+		writeFile(t, codexPath, initial)
+		h, _ := harnessByKey(cfg, "codex")
+		_, _, newText, err := setupReplace(cfg, h)
+		if err != nil {
+			t.Fatalf("setupReplace failed: %v", err)
+		}
+		if !strings.Contains(newText, cfg.Binary) || !strings.Contains(newText, `"serve"`) || !strings.Contains(newText, `[other]`) {
+			t.Fatalf("unexpected replaced TOML:\n%s", newText)
+		}
+	})
+
+	t.Run("setupReplace updates vibe [[mcp_servers]] table array", func(t *testing.T) {
+		cfg, _, home := setupCfg(t)
+		vibePath := filepath.Join(home, ".vibe", "config.toml")
+		initial := "[[mcp_servers]]\nname = \"other\"\ncommand = \"/old/python\"\n\n[[mcp_servers]]\nname = \"dia\"\ncommand = \"/old/python\"\nargs = [\"/old/mcp_server.py\"]\n"
+		writeFile(t, vibePath, initial)
+		h, _ := harnessByKey(cfg, "vibe")
+		_, _, newText, err := setupReplace(cfg, h)
+		if err != nil {
+			t.Fatalf("setupReplace failed: %v", err)
+		}
+		if !strings.Contains(newText, "name = \"other\"\ncommand = \"/old/python\"") {
+			t.Fatalf("other entry must remain untouched:\n%s", newText)
+		}
+		if !strings.Contains(newText, "name = \"dia\"\ncommand = "+marshalNoEscape(cfg.Binary)) {
+			t.Fatalf("dia entry was not repointed:\n%s", newText)
+		}
+	})
+}
+
+func TestBinaryStepRejectsDirectory(t *testing.T) {
+	cfg, root, _ := setupCfg(t)
+	dirBin := filepath.Join(root, "handcium-dir")
+	if err := os.MkdirAll(dirBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Binary = dirBin
+	if binaryStep(cfg, false) {
+		t.Fatalf("binaryStep accepted directory %s as a binary:\n%s", dirBin, outText(cfg))
+	}
+}
+
+func TestRepointInSpanHandciumAndSingleQuotedLiterals(t *testing.T) {
+	t.Run("repoints moved handcium binary in JSON", func(t *testing.T) {
+		cfg, _, _ := setupCfg(t)
+		span := `{"type":"stdio","command":"/old/clone/handcium","args":["serve"]}`
+		entry := map[string]any{"type": "stdio", "command": "/old/clone/handcium", "args": []any{"serve"}}
+		got, changed := repointInSpan(cfg, span, entry)
+		if !changed {
+			t.Fatalf("repointInSpan did not repoint moved handcium binary: %s", got)
+		}
+		if !strings.Contains(got, marshalNoEscape(cfg.Binary)) || strings.Contains(got, "/old/clone/handcium") {
+			t.Fatalf("unexpected repointed span: %s", got)
+		}
+	})
+
+	t.Run("repoints moved handcium.exe in single-quoted TOML literal", func(t *testing.T) {
+		cfg, _, _ := setupCfg(t)
+		cfg.Binary = `C:\new\clone\handcium.exe`
+		span := "[mcp_servers.dia]\ncommand = 'C:\\old\\clone\\handcium.exe'\nargs = ['serve']\n"
+		entry := map[string]any{"command": `C:\old\clone\handcium.exe`, "args": []any{"serve"}}
+		got, changed := repointInSpan(cfg, span, entry)
+		if !changed {
+			t.Fatalf("repointInSpan did not repoint single-quoted handcium.exe: %s", got)
+		}
+		doc, err := parseTOML(got)
+		if err != nil {
+			t.Fatalf("repointed TOML failed to parse: %v\n%s", err, got)
+		}
+		dia := doc["mcp_servers"].(map[string]any)["dia"].(map[string]any)
+		if dia["command"] != cfg.Binary {
+			t.Fatalf("command = %q, want %q\n%s", dia["command"], cfg.Binary, got)
+		}
+	})
+
+	t.Run("repoints single-quoted literal when replacement contains single quote", func(t *testing.T) {
+		cfg, _, _ := setupCfg(t)
+		cfg.Binary = `/Users/o'reilly/handcium`
+		span := "[mcp_servers.dia]\ncommand = '/old/clone/handcium'\nargs = ['serve']\n"
+		entry := map[string]any{"command": "/old/clone/handcium", "args": []any{"serve"}}
+		got, changed := repointInSpan(cfg, span, entry)
+		if !changed {
+			t.Fatalf("repointInSpan did not repoint single-quoted handcium: %s", got)
+		}
+		doc, err := parseTOML(got)
+		if err != nil {
+			t.Fatalf("repointed TOML with single quote in replacement failed to parse: %v\n%s", err, got)
+		}
+		dia := doc["mcp_servers"].(map[string]any)["dia"].(map[string]any)
+		if dia["command"] != cfg.Binary {
+			t.Fatalf("command = %q, want %q\n%s", dia["command"], cfg.Binary, got)
+		}
+	})
+}
+
+func TestVibeTomlArrayEntryAtAndUnmergeableWhy(t *testing.T) {
+	dir := t.TempDir()
+	vibePath := filepath.Join(dir, "config.toml")
+
+	// Valid [[mcp_servers]] without dia must be mergeable and entryAt must be nil.
+	writeFile(t, vibePath, "[[mcp_servers]]\nname = \"other\"\ncommand = \"/bin/other\"\nargs = [\"serve\"]\n")
+	if why := unmergeableWhy(vibePath, "toml-array", []string{"mcp_servers"}); why != "" {
+		t.Fatalf("unmergeableWhy rejected valid [[mcp_servers]] array: %s", why)
+	}
+	if entry := entryAt(vibePath, "toml-array", []string{"mcp_servers"}); entry != nil {
+		t.Fatalf("entryAt found unexpected dia entry: %#v", entry)
+	}
+
+	// Valid [[mcp_servers]] with dia must be mergeable and entryAt must return the dia map.
+	writeFile(t, vibePath, "[[mcp_servers]]\nname = \"other\"\ncommand = \"/bin/other\"\n\n[[mcp_servers]]\nname = \"dia\"\ncommand = \"/bin/handcium\"\nargs = [\"serve\"]\n")
+	if why := unmergeableWhy(vibePath, "toml-array", []string{"mcp_servers"}); why != "" {
+		t.Fatalf("unmergeableWhy rejected valid [[mcp_servers]] with dia: %s", why)
+	}
+	entry := entryAt(vibePath, "toml-array", []string{"mcp_servers"})
+	if entry == nil || entry["command"] != "/bin/handcium" {
+		t.Fatalf("entryAt = %#v, want dia entry with /bin/handcium", entry)
+	}
+
+	// Non-array or non-table elements must be rejected by unmergeableWhy.
+	writeFile(t, vibePath, "mcp_servers = \"nope\"\n")
+	if why := unmergeableWhy(vibePath, "toml-array", []string{"mcp_servers"}); why == "" {
+		t.Fatal("unmergeableWhy must reject string mcp_servers for toml-array")
+	}
+	writeFile(t, vibePath, "mcp_servers = [1, 2]\n")
+	if why := unmergeableWhy(vibePath, "toml-array", []string{"mcp_servers"}); why == "" {
+		t.Fatal("unmergeableWhy must reject scalar array mcp_servers for toml-array")
+	}
+	writeFile(t, vibePath, "mcp_servers = []\n")
+	if why := unmergeableWhy(vibePath, "toml-array", []string{"mcp_servers"}); why == "" {
+		t.Fatal("unmergeableWhy must reject empty inline array mcp_servers for toml-array")
+	}
+}

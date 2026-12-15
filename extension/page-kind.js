@@ -69,14 +69,13 @@ export function isEmptyShell(url, ourOrigin) {
  * Chrome UA - `Chrome/158.0.0.0`, UA-CH brand `Chromium`, vendor `Google Inc.` - so
  * `browser === 'dia'` could never be true inside Dia, and that half of the rule never fired.
  * `chrome://start-page/` is not a Chromium URL at all (see `DIA_START` above), so a stranger's
- * New Tab window cannot hold it and web content cannot forge a chrome:// URL. `browser` stays
- * in the signature because callers pass it; it can no longer switch this rule off.
+ * New Tab window cannot hold it and web content cannot forge a chrome:// URL.
  *
  * Honest residual: Arc and some other Chromium forks park the same URL, so this rule means "a
  * Chromium fork that parks its start page here", not "Dia uniquely". Still safe: plain Chrome
  * cannot show that URL, and a page cannot navigate itself to a `chrome://` one.
  */
-export function isClosableOrphan(url, ourOrigin, browser) {
+export function isClosableOrphan(url, ourOrigin) {
   if (pageKind(url, ourOrigin) === 'ours') return true;
   return isDiaStartPage(url);
 }
@@ -113,8 +112,8 @@ export function sweepableEmpty(tabs, isOurs, ourOrigin) {
  * `isClosableOrphan`). The caller re-reads all three from the live window immediately before
  * removing it; a window that gained a tab or focus since the sweep started is skipped.
  */
-export function tidyDecision({ focused, tabCount, url }, ourOrigin, browser) {
+export function tidyDecision({ focused, tabCount, url }, ourOrigin) {
   if (focused) return false;
   if (tabCount !== 1) return false;
-  return isClosableOrphan(url, ourOrigin, browser);
+  return isClosableOrphan(url, ourOrigin);
 }

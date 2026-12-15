@@ -11,6 +11,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/jayptl-me/handcium/internal/sysutil"
 )
 
 // HermesEnv is the Hermes env file the bot token falls back to.
@@ -144,7 +146,7 @@ func Send(text string, opts SendOptions) SendResult {
 		return SendResult{OK: false, Sent: false,
 			Error: "no chat to send to: TELEGRAM_HOME_CHANNEL is not set"}
 	}
-	said := truncRunes(body, 3500)
+	said := sysutil.TruncateRunes(body, 3500)
 	payload := map[string]any{
 		"chat_id": cfg.ChatID, "text": said, "disable_web_page_preview": true,
 	}
