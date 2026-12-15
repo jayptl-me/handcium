@@ -203,11 +203,17 @@ test("no bare ownedTabs.delete( anywhere in extension/*.js outside owners.js", (
   expect(lease).toContain("forgetTab(");
 });
 
-test("wiring: ensure_window records the tab it makes, and invents no window ownership", () => {
+test("wiring: ensure_window records the tab it makes and leases the window to this agent only", () => {
   const block = caseBlock("ensure_window");
   expect(block).toContain("recordOwner(");
-  // P1 records tabs only; window ownership is `ownedWindows` + releaseWindow, untouched.
-  expect(block).not.toContain("windowOwners");
+  // P2 (15 Dec 2026): a scoped ensure records the ephemeral window lease for
+  // the caller, allocated under the window lock. The lease map is never
+  // persisted - saveOwned below writes only the tab/window unions.
+  expect(block).toContain("windowOwners.set(");
+  expect(block).toContain("withWindowAllocLock(");
+  const saveStart = BACKGROUND.indexOf("function saveOwned()");
+  expect(saveStart).toBeGreaterThan(-1);
+  expect(BACKGROUND.slice(saveStart, BACKGROUND.indexOf("\n}", saveStart))).not.toContain("windowOwners");
 });
 
 // Worker-start adoption (5 Dec 2026, Jay's pick "Adopt at startup"). A restart wipes `owners`

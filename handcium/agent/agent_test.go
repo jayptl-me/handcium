@@ -609,9 +609,9 @@ type fakePool struct {
 	called []string
 }
 
-func (p *fakePool) Tools() []loop.ExtraTool       { return p.tools }
-func (p *fakePool) Broken() map[string]string     { return nil }
-func (p *fakePool) Close()                        {}
+func (p *fakePool) Tools() []loop.ExtraTool   { return p.tools }
+func (p *fakePool) Broken() map[string]string { return nil }
+func (p *fakePool) Close()                    {}
 func (p *fakePool) Call(name string, _ map[string]any) (string, error) {
 	p.called = append(p.called, name)
 	return "external-ran", nil
@@ -720,4 +720,3 @@ func TestReadOnlyModeRefusesExternalAndSideEffectingTools(t *testing.T) {
 		}
 	}
 }
-

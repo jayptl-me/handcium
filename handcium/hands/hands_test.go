@@ -273,9 +273,13 @@ func (f *fakeLanes) Spawn(_ context.Context, task, _ string) map[string]any {
 	f.spawned = append(f.spawned, task)
 	return map[string]any{"ok": true, "lane": "lane-1"}
 }
-func (f *fakeLanes) Lanes(context.Context) map[string]any                    { return map[string]any{"ok": true} }
-func (f *fakeLanes) LaneRead(context.Context, string) map[string]any         { return map[string]any{"ok": true} }
-func (f *fakeLanes) LaneWait(context.Context, string, float64) map[string]any { return map[string]any{"ok": true} }
+func (f *fakeLanes) Lanes(context.Context) map[string]any { return map[string]any{"ok": true} }
+func (f *fakeLanes) LaneRead(context.Context, string) map[string]any {
+	return map[string]any{"ok": true}
+}
+func (f *fakeLanes) LaneWait(context.Context, string, float64) map[string]any {
+	return map[string]any{"ok": true}
+}
 
 func TestTunnelGrantParityForAllGatedTools(t *testing.T) {
 	wantGrants := map[string]string{
