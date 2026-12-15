@@ -6,7 +6,6 @@
 //	handcium agent          HANDCIUM ACP agent over stdio (T3 Code provider)
 //	handcium hands          tools server the web brain calls
 //	handcium setup|register|rotate-token|selftest
-//
 package main
 
 import (

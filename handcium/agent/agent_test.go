@@ -605,4 +605,3 @@ func TestCurrentModelReadsStoredEntry(t *testing.T) {
 		t.Fatalf("currentModel(nil, claude) = %q, want sonnet-5-5", got)
 	}
 }
-
