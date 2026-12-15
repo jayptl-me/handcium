@@ -20,6 +20,7 @@ import (
 	"github.com/jayptl-me/handcium/handcium/models"
 	"github.com/jayptl-me/handcium/handcium/tabdriver"
 	"github.com/jayptl-me/handcium/handcium/turn"
+	"github.com/jayptl-me/handcium/internal/lease"
 	"github.com/jayptl-me/handcium/internal/sysutil"
 )
 
@@ -41,7 +42,7 @@ func setupMockBridge(t *testing.T, handler http.HandlerFunc) *httptest.Server {
 	})
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/request" && r.Header.Get("x-bridge-token") != "test-token" {
+		if (r.URL.Path == "/request" || r.URL.Path == lease.ScopedPath) && r.Header.Get("x-bridge-token") != "test-token" {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
@@ -55,6 +56,22 @@ func setupMockBridge(t *testing.T, handler http.HandlerFunc) *httptest.Server {
 func writeJSON(w http.ResponseWriter, v any) {
 	w.Header().Set("content-type", "application/json")
 	_ = json.NewEncoder(w).Encode(v)
+}
+
+func scopedOK(w http.ResponseWriter, result any) {
+	writeJSON(w, map[string]any{"id": "012345abcdef", "lease": 1, "scopedProtocol": lease.ScopedProtocol, "ok": true, "result": result})
+}
+
+func scopedErr(w http.ResponseWriter, msg string) {
+	writeJSON(w, map[string]any{"id": "012345abcdef", "lease": 1, "scopedProtocol": lease.ScopedProtocol, "ok": false, "error": msg})
+}
+
+func unwrapCmd(req *bridgeRequest) {
+	if req.Cmd["type"] == lease.ScopedProtocol {
+		if inner, ok := req.Cmd["command"].(map[string]any); ok {
+			req.Cmd = inner
+		}
+	}
 }
 
 func TestMapErr(t *testing.T) {
@@ -122,35 +139,37 @@ func TestTabWrap(t *testing.T) {
 			t.Errorf("decode request: %v", err)
 			return
 		}
+		unwrapCmd(&req)
 		switch req.Cmd["type"] {
 		case "eval":
 			expr, _ := req.Cmd["expression"].(string)
 			switch expr {
 			case "str":
-				writeJSON(w, map[string]any{"ok": true, "result": map[string]any{"value": "hello"}})
+				scopedOK(w, map[string]any{"value": "hello"})
 			case "obj":
-				writeJSON(w, map[string]any{"ok": true, "result": map[string]any{"value": map[string]any{"n": 3}}})
+				scopedOK(w, map[string]any{"value": map[string]any{"n": 3}})
 			case "closed":
-				writeJSON(w, map[string]any{"ok": false, "error": "no such tab: 11"})
+				scopedErr(w, "no such tab: 11")
 			default:
-				writeJSON(w, map[string]any{"ok": false, "error": "timeout waiting for extension"})
+				scopedErr(w, "timeout waiting for extension")
 			}
 		case "cdp":
-			if req.Cmd["method"] == "fail" {
-				writeJSON(w, map[string]any{"ok": false, "error": "no such tab: 11"})
+			params, _ := req.Cmd["params"].(map[string]any)
+			if params["fail"] == true {
+				scopedErr(w, "no such tab: 11")
 				return
 			}
-			writeJSON(w, map[string]any{"ok": true, "result": map[string]any{"result": map[string]any{"ok": true}}})
+			scopedOK(w, map[string]any{"result": map[string]any{"ok": true}})
 		case "tab_go":
-			writeJSON(w, map[string]any{"ok": true, "result": map[string]any{"loaded": true}})
+			scopedOK(w, map[string]any{"tabId": 11, "loaded": true})
 		case "close_tab":
-			writeJSON(w, map[string]any{"ok": true, "result": map[string]any{}})
+			scopedOK(w, map[string]any{"closed": 11})
 		default:
 			t.Errorf("unexpected cmd type: %v", req.Cmd["type"])
 		}
 	})
 
-	tw := &tabWrap{t: &tabdriver.Tab{ID: 11}}
+	tw := &tabWrap{t: &tabdriver.Tab{ID: 11, Owner: lease.AgentID}}
 	if tw.ID() != 11 {
 		t.Fatalf("ID() = %d, want 11", tw.ID())
 	}
@@ -169,10 +188,10 @@ func TestTabWrap(t *testing.T) {
 		t.Fatalf("Eval(timeout) err = %v, want ErrBridgeUnavailable", err)
 	}
 
-	if v, err := tw.CDP(ctx, "Runtime.enable", nil); err != nil || v == nil {
+	if v, err := tw.CDP(ctx, "Page.reload", nil); err != nil || v == nil {
 		t.Fatalf("CDP(ok) = (%v, %v), want non-nil map", v, err)
 	}
-	if _, err := tw.CDP(ctx, "fail", nil); !errors.Is(err, turn.ErrTabClosed) {
+	if _, err := tw.CDP(ctx, "Page.reload", map[string]any{"fail": true}); !errors.Is(err, turn.ErrTabClosed) {
 		t.Fatalf("CDP(fail) err = %v, want ErrTabClosed", err)
 	}
 
@@ -190,7 +209,7 @@ func TestTabWrap(t *testing.T) {
 	if _, err := tw.Eval(canceled, "str"); !errors.Is(err, context.Canceled) {
 		t.Fatalf("Eval(canceled) err = %v, want context.Canceled", err)
 	}
-	if _, err := tw.CDP(canceled, "Runtime.enable", nil); !errors.Is(err, context.Canceled) {
+	if _, err := tw.CDP(canceled, "Page.reload", nil); !errors.Is(err, context.Canceled) {
 		t.Fatalf("CDP(canceled) err = %v, want context.Canceled", err)
 	}
 	if err := tw.Reload(canceled); !errors.Is(err, context.Canceled) {
@@ -220,31 +239,40 @@ func TestDriverWrap(t *testing.T) {
 			t.Errorf("decode request: %v", err)
 			return
 		}
+		unwrapCmd(&req)
 		switch req.Cmd["type"] {
 		case "ensure_window":
-			writeJSON(w, map[string]any{"ok": true, "result": map[string]any{"windowId": 55}})
+			scopedOK(w, map[string]any{"windowId": 55})
 		case "claim":
 			url, _ := req.Cmd["url"].(string)
 			switch url {
 			case "https://bridge-assigned.example":
 				// Bridge assigns a different windowId than caller requested.
-				writeJSON(w, map[string]any{"ok": true, "result": map[string]any{"tabId": 101, "windowId": 99}})
+				scopedOK(w, map[string]any{"tabId": 101, "windowId": 99, "ours": true, "ownerVerified": true})
 			case "https://no-window-id.example":
-				// Bridge omits windowId; caller's nonzero windowID must be preserved.
-				writeJSON(w, map[string]any{"ok": true, "result": map[string]any{"tabId": 102}})
+				// Bridge omits windowId; the claim cannot be confirmed.
+				scopedOK(w, map[string]any{"tabId": 102, "ours": true, "ownerVerified": true})
 			case "https://zero-window.example":
-				writeJSON(w, map[string]any{"ok": true, "result": map[string]any{"tabId": 103, "windowId": 77}})
+				scopedOK(w, map[string]any{"tabId": 103, "windowId": 77, "ours": true, "ownerVerified": true})
+			case "https://claimed.example":
+				scopedOK(w, map[string]any{"tabId": 104, "windowId": 42, "ours": true, "ownerVerified": true})
 			default:
-				writeJSON(w, map[string]any{"ok": false, "error": "timeout waiting for extension"})
+				scopedErr(w, "timeout waiting for extension")
 			}
-		case "activate_tab", "attach", "close_tab", "tidy_windows":
-			writeJSON(w, map[string]any{"ok": true, "result": map[string]any{}})
+		case "activate_tab":
+			scopedOK(w, map[string]any{"tabId": 101})
+		case "attach":
+			scopedOK(w, map[string]any{"tabId": 101, "ownerVerified": true})
+		case "close_tab":
+			scopedOK(w, map[string]any{"closed": 101})
+		case "tidy_windows":
+			scopedOK(w, map[string]any{})
 		default:
 			t.Errorf("unexpected cmd type: %v", req.Cmd["type"])
 		}
 	})
 
-	d := driverWrap{}
+	d := driverWrap{owner: lease.AgentID}
 	ctx := context.Background()
 
 	win, err := d.EnsureWindow(ctx)
@@ -252,31 +280,28 @@ func TestDriverWrap(t *testing.T) {
 		t.Fatalf("EnsureWindow() = (%d, %v), want (55, nil)", win, err)
 	}
 
-	// Bug reproduction: Claim with nonzero windowID must return bridge's windowId (99), not stale caller input (42).
-	tab, gotWin, err := d.Claim(ctx, "https://bridge-assigned.example", true, 42)
-	if err != nil {
-		t.Fatalf("Claim(bridge-assigned) err = %v", err)
-	}
-	if tab.ID() != 101 || gotWin != 99 {
-		t.Fatalf("Claim(bridge-assigned) = (tab %d, win %d), want (tab 101, win 99)", tab.ID(), gotWin)
+	// Bridge assigns a different windowId than requested: claim unconfirmed.
+	if _, _, err := d.Claim(ctx, "https://bridge-assigned.example", true, 42); err == nil || !strings.Contains(err.Error(), "claim unconfirmed") {
+		t.Fatalf("Claim(bridge-assigned) err = %v, want claim unconfirmed", err)
 	}
 
-	// Edge case: when bridge omits windowId, preserve caller's nonzero windowID (42).
-	tab, gotWin, err = d.Claim(ctx, "https://no-window-id.example", false, 42)
-	if err != nil {
-		t.Fatalf("Claim(no-window-id) err = %v", err)
-	}
-	if tab.ID() != 102 || gotWin != 42 {
-		t.Fatalf("Claim(no-window-id) = (tab %d, win %d), want (tab 102, win 42)", tab.ID(), gotWin)
+	// Bridge omits windowId: claim unconfirmed.
+	if _, _, err := d.Claim(ctx, "https://no-window-id.example", false, 42); err == nil || !strings.Contains(err.Error(), "claim unconfirmed") {
+		t.Fatalf("Claim(no-window-id) err = %v, want claim unconfirmed", err)
 	}
 
-	// windowID == 0 path via tabdriver.Claim.
-	tab, gotWin, err = d.Claim(ctx, "https://zero-window.example", false, 0)
-	if err != nil {
-		t.Fatalf("Claim(zero-window) err = %v", err)
+	// windowID == 0: claim requires a managed window.
+	if _, _, err := d.Claim(ctx, "https://zero-window.example", false, 0); err == nil {
+		t.Fatalf("Claim(zero-window) err = nil, want managed-window error")
 	}
-	if tab.ID() != 103 || gotWin != 77 {
-		t.Fatalf("Claim(zero-window) = (tab %d, win %d), want (tab 103, win 77)", tab.ID(), gotWin)
+
+	// Confirmed claim in the requested window.
+	tab, gotWin, err := d.Claim(ctx, "https://claimed.example", false, 42)
+	if err != nil {
+		t.Fatalf("Claim(claimed) err = %v", err)
+	}
+	if tab.ID() != 104 || gotWin != 42 {
+		t.Fatalf("Claim(claimed) = (tab %d, win %d), want (tab 104, win 42)", tab.ID(), gotWin)
 	}
 
 	if _, _, err := d.Claim(ctx, "https://fail.example", false, 42); !errors.Is(err, turn.ErrBridgeUnavailable) {
@@ -343,31 +368,32 @@ func TestModelsTab(t *testing.T) {
 	setupMockBridge(t, func(w http.ResponseWriter, r *http.Request) {
 		var req bridgeRequest
 		_ = json.NewDecoder(r.Body).Decode(&req)
+		unwrapCmd(&req)
 		switch req.Cmd["type"] {
 		case "eval":
 			expr, _ := req.Cmd["expression"].(string)
 			switch expr {
 			case "str42":
-				writeJSON(w, map[string]any{"ok": true, "result": map[string]any{"value": "42"}})
+				scopedOK(w, map[string]any{"value": "42"})
 			case "strTrue":
-				writeJSON(w, map[string]any{"ok": true, "result": map[string]any{"value": "true"}})
+				scopedOK(w, map[string]any{"value": "true"})
 			case "strNull":
-				writeJSON(w, map[string]any{"ok": true, "result": map[string]any{"value": "null"}})
+				scopedOK(w, map[string]any{"value": "null"})
 			case "num42":
-				writeJSON(w, map[string]any{"ok": true, "result": map[string]any{"value": 42}})
+				scopedOK(w, map[string]any{"value": 42})
 			case "closed":
-				writeJSON(w, map[string]any{"ok": false, "error": "no such tab: 22"})
+				scopedErr(w, "no such tab: 22")
 			default:
 				// models.Page script
-				writeJSON(w, map[string]any{"ok": true, "result": map[string]any{"value": `{"ok":true,"label":"GPT-5","x":10,"y":20}`}})
+				scopedOK(w, map[string]any{"value": `{"ok":true,"label":"GPT-5","x":10,"y":20}`})
 			}
 		case "cdp":
-			writeJSON(w, map[string]any{"ok": true, "result": map[string]any{"result": map[string]any{"cdp": true}}})
+			scopedOK(w, map[string]any{"result": map[string]any{"cdp": true}})
 		}
 	})
 
 	ctx := context.Background()
-	mt := modelsTab{tab: &tabWrap{t: &tabdriver.Tab{ID: 22}}, ctx: ctx}
+	mt := modelsTab{tab: &tabWrap{t: &tabdriver.Tab{ID: 22, Owner: lease.AgentID}}, ctx: ctx}
 
 	// Bug reproduction: JSON-looking strings must remain strings, not be coerced by json.Unmarshal.
 	for _, tc := range []struct {
@@ -405,7 +431,7 @@ func TestModelsTab(t *testing.T) {
 	// Cancelled context is respected on *tabWrap path.
 	canceled, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := (modelsTab{tab: &tabWrap{t: &tabdriver.Tab{ID: 22}}, ctx: canceled}).JS("str42"); !errors.Is(err, context.Canceled) {
+	if _, err := (modelsTab{tab: &tabWrap{t: &tabdriver.Tab{ID: 22, Owner: lease.AgentID}}, ctx: canceled}).JS("str42"); !errors.Is(err, context.Canceled) {
 		t.Fatalf("modelsTab.JS(canceled) err = %v, want context.Canceled", err)
 	}
 
@@ -416,7 +442,7 @@ func TestModelsTab(t *testing.T) {
 	}
 
 	// CDP delegation.
-	cdpRes, err := mt.CDP("Page.bringToFront", nil)
+	cdpRes, err := mt.CDP("Page.reload", nil)
 	if err != nil || cdpRes == nil {
 		t.Fatalf("modelsTab.CDP = (%v, %v), want non-nil", cdpRes, err)
 	}
