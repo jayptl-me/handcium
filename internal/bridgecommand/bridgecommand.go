@@ -136,7 +136,7 @@ func WalkUp(start, name string) (dir, filePath string, ok bool) {
 	}
 	for {
 		cand := filepath.Join(dir, name)
-		if _, err := os.Stat(cand); err == nil {
+		if info, err := os.Stat(cand); err == nil && !info.IsDir() {
 			return dir, cand, true
 		}
 		parent := filepath.Dir(dir)
