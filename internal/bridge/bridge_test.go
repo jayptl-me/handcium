@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jayptl-me/handcium/internal/lease"
 	"github.com/jayptl-me/handcium/internal/sysutil"
 )
 
@@ -345,7 +346,11 @@ func TestSweepReleasesOnlyTheQuietAgent(t *testing.T) {
 		t.Fatal("the live lease was swept")
 	}
 	var queued []map[string]any
-	for _, c := range f.srv.QueueSnapshot() {
+	for _, envelope := range f.srv.QueueSnapshot() {
+		if envelope["type"] != lease.ScopedProtocol || envelope["agent"] != nil {
+			t.Fatal("idle release leaked into legacy wire format")
+		}
+		c, _ := envelope["command"].(map[string]any)
 		if c["agent"] == "idle" {
 			queued = append(queued, c)
 		}

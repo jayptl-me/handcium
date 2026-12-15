@@ -5,36 +5,29 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/jayptl-me/handcium/internal/sysutil"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 func TestTakeScreenshotElementClipOrigin(t *testing.T) {
 	mb := newMockBridge(t)
-	// Element 22: quad from (100, 200) to (180, 240) -> top-left (100, 200), center (140, 220), size 80x40.
-	// Element 5:  quad from (300, 400) to (360, 420) -> top-left (300, 400), center (330, 410), size 60x20.
-	mb.onCDP("DOM.getBoxModel", func(params map[string]any) map[string]any {
-		switch intVal(params["backendNodeId"]) {
-		case 22:
-			return cdpOK(map[string]any{
-				"model": map[string]any{
-					"content": []any{100.0, 200.0, 180.0, 200.0, 180.0, 240.0, 100.0, 240.0},
-				},
-			})
-		case 5:
-			return cdpOK(map[string]any{
-				"model": map[string]any{
-					"content": []any{300.0, 400.0, 360.0, 400.0, 360.0, 420.0, 300.0, 420.0},
-				},
-			})
-		default:
-			return cdpOK(map[string]any{"model": map[string]any{}})
+	// Scoped path: the extension computes the clip from the element box
+	// (quad top-left is the extension's tested rule); the server must send
+	// the snapshot-verified backend node and snapshot id, never coordinates.
+	mb.onCmd("screenshot", func(cmd map[string]any) map[string]any {
+		pngBytes := append([]byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}, []byte("png-bytes")...)
+		return map[string]any{
+			"ok": true,
+			"result": map[string]any{
+				"base64": base64.StdEncoding.EncodeToString(pngBytes),
+				"format": "png",
+			},
 		}
 	})
-	mb.onCDP("Page.captureScreenshot", func(params map[string]any) map[string]any {
-		return cdpOK(map[string]any{
-			"data": base64.StdEncoding.EncodeToString([]byte("png-bytes")),
-		})
+	mb.onCmd("uid_hover", func(cmd map[string]any) map[string]any {
+		return map[string]any{
+			"ok":     true,
+			"result": map[string]any{"hovered": true},
+		}
 	})
 
 	s := newTestServer(t, mb)
@@ -43,7 +36,7 @@ func TestTakeScreenshotElementClipOrigin(t *testing.T) {
 	// Populate uids ("1_1" -> 22, "1_2" -> 5).
 	_ = callToolText(t, cs, "take_snapshot", map[string]any{"pageId": 1})
 
-	// 1. take_screenshot with uid must pass quad top-left (100, 200) as clip.x and clip.y.
+	// 1. take_screenshot with uid sends the verified element identity.
 	res, err := cs.CallTool(t.Context(), &mcp.CallToolParams{
 		Name: "take_screenshot",
 		Arguments: map[string]any{
@@ -54,104 +47,55 @@ func TestTakeScreenshotElementClipOrigin(t *testing.T) {
 	if err != nil || res.IsError {
 		t.Fatalf("take_screenshot failed: err=%v, res=%+v", err, res)
 	}
-	shots := mb.cdpCalls("Page.captureScreenshot")
+	shots := mb.cmdsOfType("screenshot")
 	if len(shots) != 1 {
-		t.Fatalf("Page.captureScreenshot calls = %d, want 1", len(shots))
+		t.Fatalf("screenshot calls = %d, want 1", len(shots))
 	}
-	clip, _ := shots[0]["clip"].(map[string]any)
-	if clip == nil {
-		t.Fatalf("Page.captureScreenshot missing clip: %v", shots[0])
+	if intVal(shots[0]["backendNodeId"]) != 22 {
+		t.Errorf("screenshot backendNodeId = %v, want 22", shots[0]["backendNodeId"])
 	}
-	if x, _ := sysutil.AsFloat(clip["x"]); x != 100 {
-		t.Errorf("clip.x = %v, want 100 (quad minX, not center 140)", clip["x"])
+	if intVal(shots[0]["tabId"]) != 101 {
+		t.Errorf("screenshot tabId = %v, want 101", shots[0]["tabId"])
 	}
-	if y, _ := sysutil.AsFloat(clip["y"]); y != 200 {
-		t.Errorf("clip.y = %v, want 200 (quad minY, not center 220)", clip["y"])
-	}
-	if w, _ := sysutil.AsFloat(clip["width"]); w != 80 {
-		t.Errorf("clip.width = %v, want 80", clip["width"])
-	}
-	if h, _ := sysutil.AsFloat(clip["height"]); h != 40 {
-		t.Errorf("clip.height = %v, want 40", clip["height"])
+	if strAny(shots[0]["snapshotId"]) == "" {
+		t.Errorf("screenshot snapshotId empty: %v", shots[0])
 	}
 
-	// 2. hover must continue to receive quad center (140, 220).
+	// 2. hover sends uid_hover for the same verified element.
 	mb.resetRequests()
 	_ = callToolText(t, cs, "hover", map[string]any{"pageId": 1, "uid": "1_1"})
-	mouseCalls := mb.cdpCalls("Input.dispatchMouseEvent")
-	if len(mouseCalls) != 1 {
-		t.Fatalf("hover mouse calls = %d, want 1", len(mouseCalls))
+	hovers := mb.cmdsOfType("uid_hover")
+	if len(hovers) != 1 {
+		t.Fatalf("uid_hover calls = %d, want 1", len(hovers))
 	}
-	if x, _ := sysutil.AsFloat(mouseCalls[0]["x"]); x != 140 {
-		t.Errorf("hover x = %v, want 140 (center)", mouseCalls[0]["x"])
-	}
-	if y, _ := sysutil.AsFloat(mouseCalls[0]["y"]); y != 220 {
-		t.Errorf("hover y = %v, want 220 (center)", mouseCalls[0]["y"])
+	if intVal(hovers[0]["backendNodeId"]) != 22 {
+		t.Errorf("hover backendNodeId = %v, want 22", hovers[0]["backendNodeId"])
 	}
 
-	// 3. drag must continue to start at center (140, 220) and release at center (330, 410).
-	mb.resetRequests()
-	_ = callToolText(t, cs, "drag", map[string]any{"pageId": 1, "fromUid": "1_1", "toUid": "1_2"})
-	dragCalls := mb.cdpCalls("Input.dispatchMouseEvent")
-	if len(dragCalls) != 8 {
-		t.Fatalf("drag mouse calls = %d, want 8 (move, press, 5 steps, release)", len(dragCalls))
-	}
-	if x, _ := sysutil.AsFloat(dragCalls[0]["x"]); x != 140 {
-		t.Errorf("drag start x = %v, want 140 (center)", dragCalls[0]["x"])
-	}
-	if y, _ := sysutil.AsFloat(dragCalls[0]["y"]); y != 220 {
-		t.Errorf("drag start y = %v, want 220 (center)", dragCalls[0]["y"])
-	}
-	last := dragCalls[len(dragCalls)-1]
-	if x, _ := sysutil.AsFloat(last["x"]); x != 330 {
-		t.Errorf("drag end x = %v, want 330 (center)", last["x"])
-	}
-	if y, _ := sysutil.AsFloat(last["y"]); y != 410 {
-		t.Errorf("drag end y = %v, want 410 (center)", last["y"])
+	// 3. drag is refused: a canceled drag cannot guarantee mouse release.
+	errText := callToolError(t, cs, "drag", map[string]any{"pageId": 1, "fromUid": "1_1", "toUid": "1_2"})
+	if !strings.Contains(errText, "ERR_SCOPED_CAPABILITY") {
+		t.Fatalf("drag err = %q, want ERR_SCOPED_CAPABILITY", errText)
 	}
 }
 
 func TestEvaluateScriptUIDExceptionFallback(t *testing.T) {
 	mb := newMockBridge(t)
-	mb.onCDP("DOM.resolveNode", func(params map[string]any) map[string]any {
-		return cdpOK(map[string]any{"object": map[string]any{"objectId": "obj-22"}})
-	})
-	mb.onCDP("Runtime.callFunctionOn", func(params map[string]any) map[string]any {
-		return cdpOK(map[string]any{
-			"exceptionDetails": map[string]any{
-				"text": "Uncaught ReferenceError: nope is not defined",
-			},
-		})
-	})
-
 	s := newTestServer(t, mb)
 	cs := newTestMCPClient(t, s)
 	_ = callToolText(t, cs, "take_snapshot", map[string]any{"pageId": 1})
 
+	// A uid argument would need the unscoped Runtime.callFunctionOn CDP
+	// path, so evaluate_script refuses it before dispatch.
 	errText := callToolError(t, cs, "evaluate_script", map[string]any{
 		"pageId":   1,
-		"function": "(el) => nope(el)",
+		"function": "(el) => el.textContent",
 		"args":     []any{map[string]any{"uid": "1_1"}},
 	})
-	if strings.TrimSpace(errText) == "" {
-		t.Fatalf("evaluate_script returned empty error when exception.description was omitted")
+	if !strings.Contains(errText, "ERR_SCOPED_CAPABILITY") {
+		t.Fatalf("uid evaluate_script err = %q, want ERR_SCOPED_CAPABILITY", errText)
 	}
-	if !strings.Contains(errText, "Uncaught ReferenceError: nope is not defined") {
-		t.Fatalf("evaluate_script error = %q, want fallback to exceptionDetails.text", errText)
-	}
-
-	// Also verify that even if both description and text are absent, error is non-empty.
-	mb.onCDP("Runtime.callFunctionOn", func(params map[string]any) map[string]any {
-		return cdpOK(map[string]any{
-			"exceptionDetails": map[string]any{},
-		})
-	})
-	errText2 := callToolError(t, cs, "evaluate_script", map[string]any{
-		"pageId":   1,
-		"function": "(el) => el",
-		"args":     []any{map[string]any{"uid": "1_1"}},
-	})
-	if strings.TrimSpace(errText2) == "" {
-		t.Fatalf("evaluate_script returned empty error when both description and text were omitted")
+	if n := len(mb.cdpCalls("Runtime.callFunctionOn")); n != 0 {
+		t.Fatalf("Runtime.callFunctionOn dispatched %d times, want 0", n)
 	}
 }
