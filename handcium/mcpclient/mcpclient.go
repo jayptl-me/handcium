@@ -40,7 +40,11 @@ type Server struct {
 	cmd        *exec.Cmd
 	stdin      io.WriteCloser
 	mu         sync.Mutex
+	callMu     sync.Mutex
+	writeMu    sync.Mutex
 	lines      chan string
+	stopReader chan struct{}
+	readerDone chan struct{}
 	nextID     int
 	ServerInfo map[string]any
 }
@@ -61,7 +65,9 @@ func (s *Server) running() bool { return s.cmd != nil }
 
 // Start launches the server and handshakes. Idempotent.
 func (s *Server) Start() error {
+	s.mu.Lock()
 	if s.running() {
+		s.mu.Unlock()
 		return nil
 	}
 	cmd := exec.Command(s.Command, s.Args...)
@@ -77,29 +83,48 @@ func (s *Server) Start() error {
 	cmd.Env = env
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
+		s.mu.Unlock()
 		return &Error{Msg: fmt.Sprintf("%s: cannot start %q: %v", s.Name, s.Command, err)}
 	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
+		s.mu.Unlock()
 		return &Error{Msg: fmt.Sprintf("%s: cannot start %q: %v", s.Name, s.Command, err)}
 	}
 	cmd.Stderr = io.Discard
 	if err := cmd.Start(); err != nil {
+		s.mu.Unlock()
 		return &Error{Msg: fmt.Sprintf("%s: cannot start %q: %v", s.Name, s.Command, err)}
 	}
+	lines := make(chan string, 64)
+	stopReader := make(chan struct{})
+	readerDone := make(chan struct{})
 	s.cmd = cmd
 	s.stdin = stdin
-	s.lines = make(chan string, 64)
+	s.lines = lines
+	s.stopReader = stopReader
+	s.readerDone = readerDone
 	// One reader goroutine: a buffered stream defeats select-style reads,
 	// and the goroutine gives a definite end-of-stream (closed channel).
 	go func() {
+		defer close(readerDone)
+		defer close(lines)
 		scanner := bufio.NewScanner(stdout)
 		scanner.Buffer(make([]byte, 0, 64*1024), 10*1024*1024)
+		stopped := false
 		for scanner.Scan() {
-			s.lines <- scanner.Text()
+			if stopped {
+				continue
+			}
+			line := scanner.Text()
+			select {
+			case lines <- line:
+			case <-stopReader:
+				stopped = true
+			}
 		}
-		close(s.lines)
 	}()
+	s.mu.Unlock()
 	if _, err := s.Initialize(); err != nil {
 		s.Close()
 		return err
@@ -109,50 +134,96 @@ func (s *Server) Start() error {
 
 // Close stops the server: stdin closed, a short grace, then kill.
 func (s *Server) Close() {
+	s.mu.Lock()
 	if !s.running() {
+		s.mu.Unlock()
 		return
 	}
 	cmd := s.cmd
+	stdin := s.stdin
+	stopReader := s.stopReader
 	s.cmd = nil
-	if s.stdin != nil {
-		_ = s.stdin.Close()
-		s.stdin = nil
+	s.stdin = nil
+	s.lines = nil
+	s.stopReader = nil
+	s.readerDone = nil
+	s.mu.Unlock()
+
+	if stopReader != nil {
+		close(stopReader)
 	}
+	if stdin != nil {
+		_ = stdin.Close()
+	}
+
+	// One grace deadline, then kill — and never await anything after the
+	// kill. cmd.Wait itself cannot return while a grandchild holds stdout
+	// open (the pipe stays unread), and readerDone firing only means
+	// stdout closed, not that the process died: a process that closed
+	// stdout but stays alive must still wait out the deadline and be
+	// killed, not leaked. Close is therefore bounded by the deadline in
+	// every case; the Wait goroutine may outlive Close in the
+	// grandchild case (buffered channel, reaps the child when the pipe
+	// eventually closes), and the reader goroutine drains until the pipe
+	// closes — one goroutine + one fd per such Close until then.
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
+	timer := time.NewTimer(2 * time.Second)
+	defer timer.Stop()
 	select {
 	case <-done:
-	case <-time.After(2 * time.Second):
-		_ = cmd.Process.Kill()
-		<-done
+	case <-timer.C:
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+		select {
+		case <-done:
+		case <-time.After(500 * time.Millisecond):
+		}
 	}
 }
 
+// write serialises whole lines under writeMu so a concurrent Notify can
+// never interleave bytes into a Request's line (callMu serialises
+// Requests, but Notify bypasses it by design — it must not block behind a
+// read). The pipe write itself can block on a full pipe; writeMu is
+// dedicated to writes and Close never takes it (Close captures and closes
+// stdin under mu), so a blocked write can never wedge Close.
 func (s *Server) write(message map[string]any) error {
-	if !s.running() || s.stdin == nil {
-		return &Error{Msg: fmt.Sprintf("%s: not running", s.Name)}
-	}
 	data, err := json.Marshal(message)
 	if err != nil {
 		return err
 	}
-	if _, err := s.stdin.Write(append(data, '\n')); err != nil {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	s.mu.Lock()
+	stdin := s.stdin
+	running := s.running()
+	s.mu.Unlock()
+	if !running || stdin == nil {
+		return &Error{Msg: fmt.Sprintf("%s: not running", s.Name)}
+	}
+	if _, err := stdin.Write(append(data, '\n')); err != nil {
 		return &Error{Msg: fmt.Sprintf("%s: the server stopped accepting input (%v)", s.Name, err)}
 	}
 	return nil
 }
 
 func (s *Server) readResult(wantID int) (map[string]any, error) {
-	if !s.running() {
+	s.mu.Lock()
+	if !s.running() || s.lines == nil {
+		s.mu.Unlock()
 		return nil, &Error{Msg: fmt.Sprintf("%s: not running", s.Name)}
 	}
+	lines := s.lines
+	s.mu.Unlock()
 	deadline := time.NewTimer(s.Timeout)
 	defer deadline.Stop()
 	for {
 		select {
 		case <-deadline.C:
 			return nil, &Error{Msg: fmt.Sprintf("%s: no answer within %gs", s.Name, s.Timeout.Seconds())}
-		case line, open := <-s.lines:
+		case line, open := <-lines:
 			if !open {
 				return nil, &Error{Msg: fmt.Sprintf("%s: the server exited before answering", s.Name)}
 			}
@@ -168,7 +239,7 @@ func (s *Server) readResult(wantID int) (map[string]any, error) {
 			if !isNum || int(idFloat) != wantID {
 				continue
 			}
-			if rawErr, hasErr := message["error"]; hasErr {
+			if rawErr, hasErr := message["error"]; hasErr && rawErr != nil {
 				if m, isMap := rawErr.(map[string]any); isMap {
 					if msg, isStr := m["message"].(string); isStr && msg != "" {
 						return nil, &Error{Msg: fmt.Sprintf("%s: %s", s.Name, msg)}
@@ -185,14 +256,23 @@ func (s *Server) readResult(wantID int) (map[string]any, error) {
 }
 
 // Request is one serialised JSON-RPC call: one request in flight at a time.
+// callMu serialises calls; mu guards only the mutable fields, captured
+// under it and released before any blocking IO, so Close can detach and
+// kill mid-request instead of queueing behind the read deadline.
 func (s *Server) Request(method string, params map[string]any) (map[string]any, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.callMu.Lock()
+	defer s.callMu.Unlock()
 	if params == nil {
 		params = map[string]any{}
 	}
+	s.mu.Lock()
+	if !s.running() {
+		s.mu.Unlock()
+		return nil, &Error{Msg: fmt.Sprintf("%s: not running", s.Name)}
+	}
 	s.nextID++
 	rid := s.nextID
+	s.mu.Unlock()
 	if err := s.write(map[string]any{"jsonrpc": "2.0", "id": rid, "method": method, "params": params}); err != nil {
 		return nil, err
 	}

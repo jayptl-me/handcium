@@ -561,19 +561,23 @@ func (s *Server) runTurn(ctx context.Context, sess *Session, sessionID, userText
 	var extraCall func(string, map[string]any) (string, error)
 	if s.NewPool != nil && len(sess.MCPServers) > 0 {
 		pool = s.NewPool(sess.MCPServers)
-		extra = pool.Tools()
-		if broken := pool.Broken(); len(broken) > 0 {
-			parts := []string{}
-			for name, why := range broken {
-				parts = append(parts, fmt.Sprintf("%s: %s", name, why))
+		// NewPool contract: nil interface means "no pool" (wire returns it
+		// untyped-nil when nothing is configured); a valid pool otherwise.
+		if pool != nil {
+			extra = pool.Tools()
+			if broken := pool.Broken(); len(broken) > 0 {
+				parts := []string{}
+				for name, why := range broken {
+					parts = append(parts, fmt.Sprintf("%s: %s", name, why))
+				}
+				sort.Strings(parts)
+				s.notice(sessionID, "A connector could not start", strings.Join(parts, "; "), "error")
 			}
-			sort.Strings(parts)
-			s.notice(sessionID, "A connector could not start", strings.Join(parts, "; "), "error")
+			extraCall = func(name string, args map[string]any) (string, error) {
+				return pool.Call(name, args)
+			}
+			defer pool.Close()
 		}
-		extraCall = func(name string, args map[string]any) (string, error) {
-			return pool.Call(name, args)
-		}
-		defer pool.Close()
 	}
 
 	loopRun := loop.Run
