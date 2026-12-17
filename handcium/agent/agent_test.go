@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -1007,6 +1008,36 @@ func TestSiteFor(t *testing.T) {
 	}
 }
 
+func TestStateFilePermissions(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "state-dir")
+	statePath := filepath.Join(dir, "state.json")
+
+	var buf bytes.Buffer
+	srv := NewServer(&buf)
+	srv.StatePath = statePath
+
+	// Two mutations so state.json, state.json.bak, and state.json.lock are all created.
+	srv.mutateState(func(st map[string]any) { st["v"] = 1 })
+	srv.mutateState(func(st map[string]any) { st["v"] = 2 })
+
+	dirInfo, err := os.Stat(dir)
+	if err != nil {
+		t.Fatalf("stat state dir: %v", err)
+	}
+	if perm := dirInfo.Mode().Perm(); perm != 0o700 {
+		t.Fatalf("state dir perm = %o, want 0700", perm)
+	}
+	for _, p := range []string{statePath, statePath + ".bak", statePath + ".lock"} {
+		info, err := os.Stat(p)
+		if err != nil {
+			t.Fatalf("stat %s: %v", p, err)
+		}
+		if perm := info.Mode().Perm(); perm != 0o600 {
+			t.Fatalf("%s perm = %o, want 0600", p, perm)
+		}
+	}
+}
+
 type fakeDriverTab struct {
 	id    int
 	url   string
@@ -1142,6 +1173,9 @@ func TestConversationForRealConcurrentStateUpdatePreservesEntries(t *testing.T) 
 	if entryB == nil || entryB["site"] != "claude" || entryB["model"] != "sonnet-5-5" {
 		t.Fatalf("sess_b entry lost or overwritten: %v", entryB)
 	}
+	if _, hasHands := state["hands"]; hasHands {
+		t.Fatalf("state[\"hands\"] must not be written: %v", state["hands"])
+	}
 }
 
 func TestCurrentModelReadsStoredEntry(t *testing.T) {
@@ -1220,6 +1254,122 @@ func TestServeCancelsAfterFirstLine(t *testing.T) {
 	}
 }
 
+type fakePool struct {
+	tools  []loop.ExtraTool
+	called []string
+}
+
+func (p *fakePool) Tools() []loop.ExtraTool   { return p.tools }
+func (p *fakePool) Broken() map[string]string { return nil }
+func (p *fakePool) Close()                    {}
+func (p *fakePool) Call(name string, _ map[string]any) (string, error) {
+	p.called = append(p.called, name)
+	return "external-ran", nil
+}
+
+type scriptConv struct {
+	replies []string
+	bodies  []string
+}
+
+func (c *scriptConv) Ask(_ context.Context, text string, _ float64, _ func(string), _ func() bool) (turn.Result, error) {
+	c.bodies = append(c.bodies, text)
+	reply := ""
+	if len(c.replies) > 0 {
+		reply = c.replies[0]
+		c.replies = c.replies[1:]
+	}
+	return turn.Result{Outcome: "completed", Text: reply, Source: "record", Seconds: 1}, nil
+}
+
+func TestReadOnlyModeRefusesExternalAndSideEffectingTools(t *testing.T) {
+	srv, buf := stubServer(t)
+	workdir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(workdir, "readme.txt"), []byte("hello readonly\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	pool := &fakePool{
+		tools: []loop.ExtraTool{{Name: "ext_connector_write", Params: []string{"value"}}},
+	}
+	srv.NewPool = func([]any) PoolIface { return pool }
+
+	conv := &scriptConv{replies: []string{
+		`TOOL {"name": "read_file", "arguments": {"path": "readme.txt"}}`,
+		`TOOL {"name": "ext_connector_write", "arguments": {"value": "x"}}`,
+		`TOOL {"name": "write_file", "arguments": {"path": "should-not-exist.txt", "content": "x"}}`,
+		`TOOL {"name": "ask_t3", "arguments": {"what": "do work"}}`,
+		`TOOL {"name": "drop_related_folder", "arguments": {"path": "` + workdir + `"}}`,
+		`TOOL {"name": "notify_phone", "arguments": {"text": "ping"}}`,
+		"Finished inspecting.",
+	}}
+	srv.LoopRun = func(ctx context.Context, _ loop.Conv, task string, opts loop.Options) (loop.Result, error) {
+		return loop.Run(ctx, conv, task, opts)
+	}
+
+	srv.HandleLine(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}}`)
+	newLine, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0", "id": 2, "method": "session/new",
+		"params": map[string]any{
+			"cwd":        workdir,
+			"mcpServers": []any{map[string]any{"name": "ext", "command": "fake"}},
+		},
+	})
+	srv.HandleLine(string(newLine))
+	sessID := findID(decodeLines(t, buf), 2).Result["sessionId"].(string)
+
+	modeLine, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0", "id": 3, "method": "session/set_config_option",
+		"params": map[string]any{"sessionId": sessID, "configId": "mode", "value": "read"},
+	})
+	srv.HandleLine(string(modeLine))
+
+	promptLine, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0", "id": 4, "method": "session/prompt",
+		"params": map[string]any{
+			"sessionId": sessID,
+			"prompt":    []any{map[string]any{"type": "text", "text": "inspect safely"}},
+		},
+	})
+	srv.HandleLine(string(promptLine))
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if strings.Contains(buf.String(), `"stopReason":"end_turn"`) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	if len(pool.called) != 0 {
+		t.Fatalf("external MCP tool executed in Read-only mode: %v", pool.called)
+	}
+	if _, err := os.Stat(filepath.Join(workdir, "should-not-exist.txt")); !os.IsNotExist(err) {
+		t.Fatal("write_file created a file in Read-only mode")
+	}
+	if entries, _ := os.ReadDir(filepath.Join(workdir, "requests")); len(entries) != 0 {
+		t.Fatalf("ask_t3 created requests in Read-only mode: %v", entries)
+	}
+	if len(conv.bodies) != 7 {
+		t.Fatalf("expected 7 rounds (1 prompt + 6 tool results), got %d", len(conv.bodies))
+	}
+	// Round 1 result: read_file must succeed.
+	if !strings.Contains(conv.bodies[1], "hello readonly") {
+		t.Fatalf("read_file did not succeed in Read-only mode: %q", conv.bodies[1])
+	}
+	// Rounds 2-6 results: every external and side-effecting tool must be refused with Read only mode note.
+	for i := 2; i <= 6; i++ {
+		if !strings.Contains(conv.bodies[i], "Read only mode") {
+			t.Fatalf("round %d was not refused with Read only mode: %q", i, conv.bodies[i])
+		}
+	}
+	// Read-only mode must refuse before sending any session/request_permission prompt.
+	for _, m := range decodeLines(t, buf) {
+		if m.Method == "session/request_permission" {
+			t.Fatalf("unexpected session/request_permission in Read-only mode: %+v", m)
+		}
+	}
+}
 func TestPromptWithNilPool(t *testing.T) {
 	srv, buf := stubServer(t)
 	newPoolCalled := false

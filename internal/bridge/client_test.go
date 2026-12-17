@@ -16,6 +16,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/jayptl-me/handcium/internal/lease"
+	"github.com/jayptl-me/handcium/internal/sysutil"
 )
 
 var (
@@ -45,7 +46,7 @@ func runCall(t *testing.T, answers []map[string]any) (map[string]any, []map[stri
 
 func TestNeverStartedIsSentAgain(t *testing.T) {
 	res, calls := runCall(t, []map[string]any{neverStarted, okAnswer})
-	if !truthy(res["ok"]) || len(calls) != 2 {
+	if !sysutil.StrictBool(res["ok"]) || len(calls) != 2 {
 		t.Fatalf("res=%v calls=%d", res, len(calls))
 	}
 	a, _ := json.Marshal(calls[0]["cmd"])
@@ -57,21 +58,21 @@ func TestNeverStartedIsSentAgain(t *testing.T) {
 
 func TestMaybeRanIsNeverSentAgain(t *testing.T) {
 	res, calls := runCall(t, []map[string]any{maybeRan, okAnswer})
-	if truthy(res["ok"]) || len(calls) != 1 {
+	if sysutil.StrictBool(res["ok"]) || len(calls) != 1 {
 		t.Fatalf("res=%v calls=%d, a command that may have run must not be re-sent", res, len(calls))
 	}
 }
 
 func TestSuccessIsSentOnce(t *testing.T) {
 	res, calls := runCall(t, []map[string]any{okAnswer})
-	if !truthy(res["ok"]) || len(calls) != 1 {
+	if !sysutil.StrictBool(res["ok"]) || len(calls) != 1 {
 		t.Fatalf("res=%v calls=%d", res, len(calls))
 	}
 }
 
 func TestTwoTimeoutsIsTwoSendsNotALoop(t *testing.T) {
 	res, calls := runCall(t, []map[string]any{neverStarted, neverStarted})
-	if truthy(res["ok"]) || len(calls) != 2 {
+	if sysutil.StrictBool(res["ok"]) || len(calls) != 2 {
 		t.Fatalf("res=%v calls=%d, the retry is one, never a loop", res, len(calls))
 	}
 }

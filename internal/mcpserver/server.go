@@ -52,6 +52,7 @@ type Server struct {
 
 	bridgeURL   string
 	callTimeout float64 // seconds, DIA_CALL_TIMEOUT
+	fileRoot    string  // directory confining MCP file writes/uploads, DIA_FILE_ROOT
 
 	attachedTab *int64
 	current     *int64
@@ -72,20 +73,22 @@ type Server struct {
 }
 
 func New() *Server {
-	bridgeURL := os.Getenv("DIA_BRIDGE_URL")
-	if bridgeURL == "" {
-		bridgeURL = "http://127.0.0.1:9777"
-	}
+	bridgeURL := bridgecommand.BridgeURL("DIA_BRIDGE_URL")
 	callTimeout := 60.0
 	if v := os.Getenv("DIA_CALL_TIMEOUT"); v != "" {
 		if f, err := strconv.ParseFloat(v, 64); err == nil {
 			callTimeout = f
 		}
 	}
+	fileRoot := strings.TrimSpace(os.Getenv("DIA_FILE_ROOT"))
+	if fileRoot == "" {
+		fileRoot = defaultFileRoot()
+	}
 	s := &Server{
 		owner:       lease.NewAgentID(),
 		bridgeURL:   bridgeURL,
 		callTimeout: callTimeout,
+		fileRoot:    fileRoot,
 		nextPage:    1,
 		pages:       map[int64]int64{},
 		tabToPage:   map[int64]int64{},
@@ -132,7 +135,7 @@ func (s *Server) bridgeAlive() bool {
 	if _, err := lease.ScopedURL(s.bridgeURL); err != nil {
 		return false
 	}
-	res := bridgecommand.ProbeHealth(context.Background(), localClient(3*time.Second), strings.TrimRight(s.bridgeURL, "/")+"/health")
+	res := bridgecommand.ProbeHealth(context.Background(), localClient(3*time.Second), strings.TrimRight(s.bridgeURL, "/")+"/health", bridgeToken())
 	return res.Status == bridgecommand.HealthOK
 }
 
@@ -150,6 +153,76 @@ func (s *Server) ensureBridge() {
 	}
 }
 
+const handciumModule = "github.com/jayptl-me/handcium"
+
+var (
+	osExecutable = os.Executable
+	osGetwd      = os.Getwd
+)
+
+func resolvedExecutable() (string, error) {
+	exe, err := osExecutable()
+	if err != nil {
+		return "", err
+	}
+	if resolved, err := filepath.EvalSymlinks(exe); err == nil {
+		exe = resolved
+	}
+	return exe, nil
+}
+
+func isHandciumGoMod(path string) bool {
+	if filepath.Base(path) != "go.mod" {
+		return false
+	}
+	root, err := os.OpenRoot(filepath.Dir(path))
+	if err != nil {
+		return false
+	}
+	defer root.Close()
+	data, err := root.ReadFile("go.mod")
+	if err != nil {
+		return false
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		if i := strings.Index(line, "//"); i >= 0 {
+			line = line[:i]
+		}
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		if fields[0] == "module" {
+			if len(fields) != 2 {
+				return false
+			}
+			return strings.Trim(fields[1], "\"`") == handciumModule
+		}
+	}
+	return false
+}
+
+func walkUpHandciumRoot(start string) (string, bool) {
+	dir := start
+	if abs, err := filepath.Abs(dir); err == nil {
+		dir = abs
+	}
+	for {
+		modPath := filepath.Join(dir, "go.mod")
+		if info, err := os.Stat(modPath); err == nil && !info.IsDir() {
+			if isHandciumGoMod(modPath) {
+				return dir, true
+			}
+			return "", false
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return "", false
+		}
+		dir = parent
+	}
+}
+
 // bridgeToken reads the token per call so a rotation takes effect without a
 // restart; the value is never logged.
 func bridgeToken() string {
@@ -163,14 +236,32 @@ func bridgeToken() string {
 	if v := strings.TrimSpace(os.Getenv("DIA_BRIDGE_TOKEN_FILE")); v != "" {
 		candidates = append(candidates, v)
 	}
-	candidates = append(candidates, ".bridge-token")
-	if exe, err := os.Executable(); err == nil {
+	if exe, err := resolvedExecutable(); err == nil {
 		dir := filepath.Dir(exe)
 		candidates = append(candidates,
 			filepath.Join(dir, ".bridge-token"),
 			filepath.Join(dir, "..", ".bridge-token"),
 			filepath.Join(dir, "..", "..", ".bridge-token"),
 		)
+	}
+	if cwd, err := osGetwd(); err == nil {
+		if root, ok := walkUpHandciumRoot(cwd); ok {
+			dir := cwd
+			if abs, err := filepath.Abs(dir); err == nil {
+				dir = abs
+			}
+			for {
+				candidates = append(candidates, filepath.Join(dir, ".bridge-token"))
+				if dir == root {
+					break
+				}
+				parent := filepath.Dir(dir)
+				if parent == dir {
+					break
+				}
+				dir = parent
+			}
+		}
 	}
 	for _, p := range candidates {
 		if tok, ok := readTokenFile(p); ok {
@@ -293,7 +384,7 @@ func (s *Server) health() map[string]any {
 	if _, err := lease.ScopedURL(s.bridgeURL); err != nil {
 		return nil
 	}
-	res := bridgecommand.ProbeHealth(context.Background(), localClient(3*time.Second), strings.TrimRight(s.bridgeURL, "/")+"/health")
+	res := bridgecommand.ProbeHealth(context.Background(), localClient(3*time.Second), strings.TrimRight(s.bridgeURL, "/")+"/health", bridgeToken())
 	if res.Status != bridgecommand.HealthOK {
 		return nil
 	}
@@ -305,7 +396,7 @@ func (s *Server) pollerAge() *float64 {
 	if health == nil {
 		return nil
 	}
-	if age, ok := numVal(health["last_poll_seconds_ago"]); ok {
+	if age, ok := sysutil.AsFloat(health["last_poll_seconds_ago"]); ok {
 		return &age
 	}
 	return nil
@@ -396,7 +487,7 @@ func (s *Server) scopedCommand(cmd map[string]any) (map[string]any, error) {
 }
 
 func validBrowserID(v any) bool {
-	n, ok := numVal(v)
+	n, ok := sysutil.AsFloat(v)
 	return ok && n > 0 && n <= math.MaxInt32 && n == math.Trunc(n)
 }
 
@@ -742,7 +833,7 @@ func (s *Server) elemBox(backendNodeID int64) (box, error) {
 	}
 	quad := make([]float64, 8)
 	for i := 0; i < 8; i++ {
-		quad[i], _ = numVal(quadAny[i])
+		quad[i], _ = sysutil.AsFloat(quadAny[i])
 	}
 	xs := []float64{quad[0], quad[2], quad[4], quad[6]}
 	ys := []float64{quad[1], quad[3], quad[5], quad[7]}
@@ -856,7 +947,7 @@ func (s *Server) snapshotText(pageID int64) (string, error) {
 	lines := []string{"## Latest page snapshot"}
 	for _, elAny := range elements {
 		el, _ := elAny.(map[string]any)
-		backend, has := numVal(el["backendNodeId"])
+		backend, has := sysutil.AsFloat(el["backendNodeId"])
 		if !has {
 			// The extension's snapshot rows carry ref ("e<backendNodeId>")
 			// and no backendNodeId field; the ref IS the backend id.
@@ -892,18 +983,11 @@ func unsupported(what, why, alternative string) error {
 
 // num clamps a caller number like run-limits.js; non-numbers take the default.
 func num(v any, def, lo, hi float64) float64 {
-	f, ok := numVal(v)
+	f, ok := sysutil.AsFloat(v)
 	if !ok || math.IsNaN(f) {
 		return def
 	}
 	return minF([]float64{hi, maxF([]float64{lo, f})})
-}
-
-func strPtr(v *int64) any {
-	if v == nil {
-		return nil
-	}
-	return *v
 }
 
 func cloneMap(m map[string]any) map[string]any {
@@ -940,33 +1024,12 @@ func strAny(v any) string {
 	}
 }
 
-func numVal(v any) (float64, bool) {
-	switch t := v.(type) {
-	case float64:
-		return t, true
-	case int:
-		return float64(t), true
-	case int64:
-		return float64(t), true
-	case json.Number:
-		f, err := t.Float64()
-		return f, err == nil
-	default:
-		return 0, false
-	}
-}
-
 func intVal(v any) int64 {
-	f, ok := numVal(v)
+	f, ok := sysutil.AsFloat(v)
 	if !ok {
 		return 0
 	}
 	return int64(f)
-}
-
-func truthy(v any) bool {
-	b, _ := v.(bool)
-	return b
 }
 
 func minF(xs []float64) float64 {

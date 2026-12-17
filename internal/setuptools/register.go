@@ -33,7 +33,7 @@ type Config struct {
 	Out       io.Writer
 	Err       io.Writer
 
-	ArchiveDir     string // rotate-token archive; default ~/.local/state/dia-mcp/retired-tokens
+	ArchiveDir     string // rotate-token archive; default ~/.local/state/handcium/retired-tokens
 	Now            func() time.Time
 	Verify         func(Config) []string
 	Health         func() (map[string]any, error)
@@ -42,18 +42,96 @@ type Config struct {
 	ScreenshotPath string
 }
 
-// findRepoRoot walks up from the cwd (then the executable's directory)
-// to the checkout root, marked by go.mod.
+const handciumModule = "github.com/jayptl-me/handcium"
+
+var (
+	osExecutable = os.Executable
+	osGetwd      = os.Getwd
+)
+
+func resolvedExecutable() (string, error) {
+	exe, err := osExecutable()
+	if err != nil {
+		return "", err
+	}
+	if resolved, err := filepath.EvalSymlinks(exe); err == nil {
+		exe = resolved
+	}
+	return exe, nil
+}
+
+func isHandciumGoMod(path string) bool {
+	if filepath.Base(path) != "go.mod" {
+		return false
+	}
+	root, err := os.OpenRoot(filepath.Dir(path))
+	if err != nil {
+		return false
+	}
+	defer root.Close()
+	data, err := root.ReadFile("go.mod")
+	if err != nil {
+		return false
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		if i := strings.Index(line, "//"); i >= 0 {
+			line = line[:i]
+		}
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		if fields[0] == "module" {
+			if len(fields) != 2 {
+				return false
+			}
+			return strings.Trim(fields[1], "\"`") == handciumModule
+		}
+	}
+	return false
+}
+
+func isHandciumCheckout(dir string) bool {
+	return isHandciumGoMod(filepath.Join(dir, "go.mod"))
+}
+
+func walkUpHandciumRoot(start string) (string, bool) {
+	dir := start
+	if abs, err := filepath.Abs(dir); err == nil {
+		dir = abs
+	}
+	for {
+		modPath := filepath.Join(dir, "go.mod")
+		if info, err := os.Stat(modPath); err == nil && !info.IsDir() {
+			if isHandciumGoMod(modPath) {
+				return dir, true
+			}
+			return "", false
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return "", false
+		}
+		dir = parent
+	}
+}
+
+// findRepoRoot walks up from the executable's directory (then the cwd)
+// to a verified Handcium checkout root.
 func findRepoRoot() string {
-	if cwd, err := os.Getwd(); err == nil {
-		if root, ok := bridgecommand.WalkUpDir(cwd, "go.mod"); ok {
+	exe, exeErr := resolvedExecutable()
+	if exeErr == nil {
+		if root, ok := walkUpHandciumRoot(filepath.Dir(exe)); ok {
 			return root
 		}
 	}
-	if exe, err := os.Executable(); err == nil {
-		if root, ok := bridgecommand.WalkUpDir(filepath.Dir(exe), "go.mod"); ok {
+	if cwd, err := osGetwd(); err == nil {
+		if root, ok := walkUpHandciumRoot(cwd); ok {
 			return root
 		}
+	}
+	if exeErr == nil {
+		return filepath.Dir(exe)
 	}
 	abs, err := filepath.Abs(".")
 	if err != nil {
@@ -78,11 +156,7 @@ func (c Config) withDefaults() Config {
 		c.Binary = pickBinary(c)
 	}
 	if c.BridgeURL == "" {
-		if v := os.Getenv("DIA_BRIDGE_URL"); v != "" {
-			c.BridgeURL = v
-		} else {
-			c.BridgeURL = "http://127.0.0.1:9777"
-		}
+		c.BridgeURL = bridgecommand.BridgeURL("DIA_BRIDGE_URL")
 	}
 	if c.Out == nil {
 		c.Out = os.Stdout
@@ -100,12 +174,14 @@ func (c Config) withDefaults() Config {
 }
 
 func pickBinary(c Config) string {
-	cand := filepath.Join(c.Root, "handcium")
-	// The repo root also holds the handcium/ source directory; only a file counts.
-	if info, err := os.Stat(cand); err == nil && !info.IsDir() {
-		return cand
+	if isHandciumCheckout(c.Root) {
+		cand := filepath.Join(c.Root, "handcium")
+		// The repo root also holds the handcium/ source directory; only a file counts.
+		if info, err := os.Stat(cand); err == nil && !info.IsDir() {
+			return cand
+		}
 	}
-	if exe, err := os.Executable(); err == nil {
+	if exe, err := resolvedExecutable(); err == nil {
 		return exe
 	}
 	return "handcium"
@@ -151,7 +227,6 @@ func blockZed(c Config) map[string]any {
 
 // Harnesses is the register table, in the Python file's order.
 func Harnesses(c Config) []Harness {
-	c = c.withDefaults()
 	j := func(parts ...string) string { return filepath.Join(parts...) }
 	return []Harness{
 		{Key: "opencode", Paths: []string{j(".config", "opencode", "opencode.jsonc")},
@@ -234,17 +309,34 @@ func marshalNoEscape(v any) string {
 
 var secretKeyRe = regexp.MustCompile(`(?i)(token|key|secret|password|auth|cookie|bearer)`)
 var maskRe = regexp.MustCompile(`"([^"]{1,40})"\s*:\s*"(?:[^"\\]|\\.){6,}"`)
+var tomlDoubleMaskRe = regexp.MustCompile(`([A-Za-z0-9_.\-]{1,40}|"[^"]{1,40}"|'[^']{1,40}')(\s*=\s*)"(?:[^"\\]|\\.){6,}"`)
+var tomlSingleMaskRe = regexp.MustCompile(`([A-Za-z0-9_.\-]{1,40}|"[^"]{1,40}"|'[^']{1,40}')(\s*=\s*)'[^'\n]{6,}'`)
 
 // Mask turns a secret's value into [REDACTED]; its key stays readable.
 // Nothing setuptools prints may carry a secret value.
 func Mask(text string) string {
-	return maskRe.ReplaceAllStringFunc(text, func(m string) string {
+	out := maskRe.ReplaceAllStringFunc(text, func(m string) string {
 		sub := maskRe.FindStringSubmatch(m)
 		if len(sub) < 2 || !secretKeyRe.MatchString(sub[1]) {
 			return m
 		}
 		return "\"" + sub[1] + "\": \"[REDACTED]\""
 	})
+	out = tomlDoubleMaskRe.ReplaceAllStringFunc(out, func(m string) string {
+		sub := tomlDoubleMaskRe.FindStringSubmatch(m)
+		if len(sub) < 3 || !secretKeyRe.MatchString(sub[1]) {
+			return m
+		}
+		return sub[1] + sub[2] + `"[REDACTED]"`
+	})
+	out = tomlSingleMaskRe.ReplaceAllStringFunc(out, func(m string) string {
+		sub := tomlSingleMaskRe.FindStringSubmatch(m)
+		if len(sub) < 3 || !secretKeyRe.MatchString(sub[1]) {
+			return m
+		}
+		return sub[1] + sub[2] + `'[REDACTED]'`
+	})
+	return out
 }
 
 // stripJSONC removes // line comments, /* ... */ block comments, and trailing
@@ -374,6 +466,14 @@ func Validate(format, text string) error {
 		return fmt.Errorf("refusing: cannot verify a %s file", format)
 	}
 	return nil
+}
+
+func wrapParentChain(parent []string, key string, block map[string]any) map[string]any {
+	node := map[string]any{key: block}
+	for i := len(parent) - 1; i >= 0; i-- {
+		node = map[string]any{parent[i]: node}
+	}
+	return node
 }
 
 // SpliceJSON inserts one entry after the opening brace of the parent
@@ -538,9 +638,9 @@ func SpliceTOML(text, key string, block map[string]any, array bool, now time.Tim
 	stamp := now.Format("2006-01-02 15:04")
 	var head string
 	if array {
-		head = fmt.Sprintf("\n# dia - written by tools/register.py, %s\n[[mcp_servers]]\nname = %q\n", stamp, key)
+		head = fmt.Sprintf("\n# dia - written by handcium register, %s\n[[mcp_servers]]\nname = %q\n", stamp, key)
 	} else {
-		head = fmt.Sprintf("\n# dia - written by tools/register.py, %s\n[mcp_servers.%s]\n", stamp, key)
+		head = fmt.Sprintf("\n# dia - written by handcium register, %s\n[mcp_servers.%s]\n", stamp, key)
 	}
 	keys := make([]string, 0, len(block))
 	for k := range block {
@@ -586,12 +686,28 @@ func WriteWithBackup(c Config, path, newText string) (string, error) {
 	return bak, nil
 }
 
-func planRegister(c Config, h Harness) (path, old, newText string, err error) {
+type configWritePlanOptions struct {
+	includeAbsPathsInMissing bool
+	checkUnmergeable         bool
+	spliceJSON               func(text string, parent []string, key string, block map[string]any) (string, error)
+}
+
+func planConfigWrite(c Config, h Harness, opts configWritePlanOptions) (path, old, newText string, err error) {
+	c = c.withDefaults()
 	path, ok := Find(c, h)
 	if !ok {
-		looked := strings.Join(h.absPaths(c.withDefaults()), " or ")
-		return "", "", "", fmt.Errorf("no config file at %s. Run %s once so it writes its own config, "+
-			"then retry this command", looked, h.Key)
+		if opts.includeAbsPathsInMissing {
+			looked := strings.Join(h.absPaths(c), " or ")
+			return "", "", "", fmt.Errorf("no config file at %s. Run %s once so it writes its own config, "+
+				"then retry this command.", looked, h.Key)
+		}
+		return "", "", "", fmt.Errorf("no config file for %s. Run %s once so it writes its own config, "+
+			"then retry this command.", h.Key, h.Key)
+	}
+	if opts.checkUnmergeable {
+		if why := unmergeableWhy(path, h.Format, h.Parent); why != "" {
+			return path, "", "", fmt.Errorf("refusing: %s; nothing was written.", why)
+		}
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -599,12 +715,16 @@ func planRegister(c Config, h Harness) (path, old, newText string, err error) {
 	}
 	old = string(data)
 	if h.Format == "json" || h.Format == "jsonc" {
-		newText, err = SpliceJSON(old, h.Parent, "dia", h.build(c.withDefaults()))
+		splicer := opts.spliceJSON
+		if splicer == nil {
+			splicer = SpliceJSON
+		}
+		newText, err = splicer(old, h.Parent, "dia", h.build(c))
 		if err != nil {
 			return path, old, "", err
 		}
 	} else {
-		newText = SpliceTOML(old, "dia", h.build(c.withDefaults()), h.Format == "toml-array", c.withDefaults().Now())
+		newText = SpliceTOML(old, "dia", h.build(c), h.Format == "toml-array", c.Now())
 	}
 	if h.Format == "json" && len(h.Parent) > 0 {
 		newText, _ = StripRootKey(newText, "dia")
@@ -618,43 +738,86 @@ func planRegister(c Config, h Harness) (path, old, newText string, err error) {
 	return path, old, newText, nil
 }
 
-func hasDiaAnyDepth(obj any) bool {
-	m, ok := obj.(map[string]any)
-	if !ok {
-		return false
+func planRegister(c Config, h Harness) (path, old, newText string, err error) {
+	return planConfigWrite(c, h, configWritePlanOptions{
+		includeAbsPathsInMissing: true,
+		spliceJSON:               SpliceJSON,
+	})
+}
+
+type diaSearchOptions struct {
+	allowType   bool
+	walkSlices  bool
+	matchByName bool
+}
+
+func isDiaEntry(m map[string]any, allowType bool) bool {
+	if _, has := m["command"]; has {
+		return true
 	}
-	if dia, ok := m["dia"].(map[string]any); ok {
-		if _, has := dia["command"]; has {
-			return true
-		}
-	}
-	for _, v := range m {
-		if hasDiaAnyDepth(v) {
+	if allowType {
+		if _, has := m["type"]; has {
 			return true
 		}
 	}
 	return false
 }
 
-func hasDiaAt(obj any, parent []string) bool {
+func findDiaIn(obj any, opts diaSearchOptions) map[string]any {
+	switch o := obj.(type) {
+	case map[string]any:
+		if opts.matchByName && o["name"] == "dia" {
+			switch o["command"].(type) {
+			case string, []any:
+				return o
+			}
+		}
+		if dia, ok := o["dia"].(map[string]any); ok && isDiaEntry(dia, opts.allowType) {
+			return dia
+		}
+		for _, v := range o {
+			if found := findDiaIn(v, opts); found != nil {
+				return found
+			}
+		}
+	case []any:
+		if opts.walkSlices {
+			for _, v := range o {
+				if found := findDiaIn(v, opts); found != nil {
+					return found
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func lookupDiaAt(obj any, parent []string, allowType bool) map[string]any {
 	node := obj
-	for _, k := range parent {
+	for _, key := range parent {
 		m, ok := node.(map[string]any)
 		if !ok {
-			return false
+			return nil
 		}
-		node = m[k]
+		node = m[key]
 	}
 	m, ok := node.(map[string]any)
 	if !ok {
-		return false
+		return nil
 	}
 	dia, ok := m["dia"].(map[string]any)
-	if !ok {
-		return false
+	if !ok || !isDiaEntry(dia, allowType) {
+		return nil
 	}
-	_, has := dia["command"]
-	return has
+	return dia
+}
+
+func hasDiaAnyDepth(obj any) bool {
+	return findDiaIn(obj, diaSearchOptions{}) != nil
+}
+
+func hasDiaAt(obj any, parent []string) bool {
+	return lookupDiaAt(obj, parent, false) != nil
 }
 
 var tomlServersRe = regexp.MustCompile(`(?m)^\[\[?mcp_servers`)
@@ -714,8 +877,12 @@ func Verify(c Config) []string {
 	}
 	var problems []string
 	marker := filepath.Join(c.Root, "go.mod")
-	if !fileExists(marker) && !fileExists(filepath.Join(c.Root, "mcp_server.py")) {
-		problems = append(problems, fmt.Sprintf("%s is missing - this is not a dia-mcp checkout", marker))
+	if !isHandciumGoMod(marker) {
+		if !fileExists(marker) {
+			problems = append(problems, fmt.Sprintf("%s is missing - this is not a handcium checkout", marker))
+		} else {
+			problems = append(problems, fmt.Sprintf("%s does not declare module %s - this is not a handcium checkout", marker, handciumModule))
+		}
 	}
 	if !regularFileExists(c.Binary) {
 		problems = append(problems, fmt.Sprintf("the binary %s is missing", c.Binary))
@@ -735,26 +902,12 @@ func fetchHealth(c Config) (map[string]any, error) {
 		context.Background(),
 		bridgecommand.ClientWithTimeout(4*time.Second),
 		strings.TrimRight(c.BridgeURL, "/")+"/health",
+		LoadToken(c),
 	)
 	if res.Status != bridgecommand.HealthOK {
 		return nil, res.Err
 	}
 	return res.Data, nil
-}
-
-func numField(m map[string]any, key string) (float64, bool) {
-	switch v := m[key].(type) {
-	case float64:
-		return v, true
-	case int:
-		return float64(v), true
-	case int64:
-		return float64(v), true
-	case json.Number:
-		f, err := v.Float64()
-		return f, err == nil
-	}
-	return 0, false
 }
 
 func errKind(err error) string {
@@ -858,18 +1011,18 @@ func Doctor(c Config) int {
 		fmt.Fprintf(c.Out, "        start it: %s bridge serve\n", c.Binary)
 	} else {
 		polls := "?"
-		if v, ok := numField(health, "polls"); ok {
+		if v, ok := sysutil.AsFloat(health["polls"]); ok {
 			polls = fmt.Sprintf("%v", v)
 			if v == float64(int64(v)) {
 				polls = fmt.Sprintf("%d", int64(v))
 			}
 		}
 		fmt.Fprintf(c.Out, "  OK  listening, %s polls so far\n", polls)
-		ago, agoOK := numField(health, "last_poll_seconds_ago")
+		ago, agoOK := sysutil.AsFloat(health["last_poll_seconds_ago"])
 		if stale := bridgecommand.PollDiagnosis(health); stale != "" {
 			fmt.Fprintf(c.Out, "  FAIL  %s\n", stale)
 			faults = append(faults, stale)
-		} else if pollers, _ := numField(health, "pollers"); pollers == 0 || (agoOK && ago > 30) {
+		} else if pollers, _ := sysutil.AsFloat(health["pollers"]); pollers == 0 || (agoOK && ago > 30) {
 			when := "no poll since it started"
 			if agoOK {
 				when = fmt.Sprintf("last poll %.0fs ago", ago)

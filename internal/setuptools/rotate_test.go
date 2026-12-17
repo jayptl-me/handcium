@@ -65,7 +65,7 @@ func TestRotateTokenWritesBothKeepsOldNeverPrints(t *testing.T) {
 		t.Fatal("the two copies disagree")
 	}
 
-	archive := filepath.Join(home, ".local", "state", "dia-mcp", "retired-tokens")
+	archive := filepath.Join(home, ".local", "state", "handcium", "retired-tokens")
 	kept, err := os.ReadDir(archive)
 	if err != nil || len(kept) == 0 {
 		t.Fatalf("the old value was not archived: %v %v", kept, err)

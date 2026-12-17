@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/jayptl-me/handcium/internal/lease"
+	"github.com/jayptl-me/handcium/internal/sysutil"
 )
 
 func TestEnsureBridge(t *testing.T) {
@@ -336,7 +337,7 @@ func TestCDPScopedAllowlist(t *testing.T) {
 		}
 	})
 	res, err = s.cdp("Input.insertText", map[string]any{"text": "hi"}, 5)
-	if err != nil || !truthy(res["direct"]) {
+	if err != nil || !sysutil.StrictBool(res["direct"]) {
 		t.Fatalf("cdp flat = (%v, %v), want direct=true", res, err)
 	}
 
@@ -598,5 +599,47 @@ func TestPureHelpers(t *testing.T) {
 	}
 	if got := num(-5, 7, 0, 10); got != 0 {
 		t.Fatalf("num(-5) = %v, want 0", got)
+	}
+}
+
+func TestBridgeTokenPrecedenceAndDeepWalkUp(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "go.mod"), []byte("module github.com/jayptl-me/handcium\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, ".bridge-token"), []byte("walkup-tok\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	nested := filepath.Join(root, "a", "b", "c", "d")
+	if err := os.MkdirAll(nested, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+	if err := os.Chdir(nested); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("DIA_BRIDGE_TOKEN", "")
+	t.Setenv("DIA_BRIDGE_TOKEN_FILE", "")
+	if got := bridgeToken(); got != "walkup-tok" {
+		t.Fatalf("bridgeToken() deep walk-up = %q, want walkup-tok", got)
+	}
+
+	customFile := filepath.Join(t.TempDir(), "custom-tok")
+	if err := os.WriteFile(customFile, []byte("file-tok\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DIA_BRIDGE_TOKEN_FILE", customFile)
+	if got := bridgeToken(); got != "file-tok" {
+		t.Fatalf("bridgeToken() DIA_BRIDGE_TOKEN_FILE = %q, want file-tok", got)
+	}
+
+	t.Setenv("DIA_BRIDGE_TOKEN", "literal-tok")
+	if got := bridgeToken(); got != "literal-tok" {
+		t.Fatalf("bridgeToken() DIA_BRIDGE_TOKEN = %q, want literal-tok", got)
 	}
 }

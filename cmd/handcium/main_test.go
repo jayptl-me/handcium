@@ -6,12 +6,14 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
+	"github.com/jayptl-me/handcium/handcium/hands"
 	"github.com/jayptl-me/handcium/internal/lease"
 )
 
@@ -222,5 +224,101 @@ func TestRunServeErrorStillReleasesOnce(t *testing.T) {
 	}
 	if got := exitCalls.Load(); got != 1 {
 		t.Fatalf("lease exit callback ran %d times, want 1", got)
+	}
+}
+
+func TestRunHandsStartupValidation(t *testing.T) {
+	dir := t.TempDir()
+	// Populate state.json with a legacy hands record to verify startup never falls back to it.
+	statePath := filepath.Join(dir, "state.json")
+	if err := os.WriteFile(statePath, []byte(`{"hands":{"cwd":"`+dir+`","sessionId":"legacy"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HANDCIUM_STATE_PATH", statePath)
+	t.Setenv("HANDCIUM_SESSION_ID", "")
+	t.Setenv("HANDCIUM_CWD", "")
+
+	called := false
+	origServe := serveHands
+	serveHands = func(_ context.Context, _ hands.ServerConfig) error {
+		called = true
+		return nil
+	}
+	t.Cleanup(func() { serveHands = origServe })
+
+	// Missing both --session and --cwd exits with code 2.
+	var code int
+	_, stderr := captureOutput(t, func() {
+		code = run([]string{"handcium", "hands"})
+	})
+	if code != 2 {
+		t.Fatalf("run(hands) = %d, want 2 (stderr=%q)", code, stderr)
+	}
+	if called {
+		t.Fatal("serveHands must not be called when session/cwd are missing")
+	}
+
+	// Missing --cwd exits with code 2.
+	_, stderr = captureOutput(t, func() {
+		code = run([]string{"handcium", "hands", "--session", "sess-a"})
+	})
+	if code != 2 || !strings.Contains(stderr, "--cwd") {
+		t.Fatalf("run(hands --session only) = %d stderr=%q, want 2 mentioning --cwd", code, stderr)
+	}
+
+	// Nonexistent --cwd exits with code 2.
+	_, stderr = captureOutput(t, func() {
+		code = run([]string{"handcium", "hands", "--session", "sess-a", "--cwd", filepath.Join(dir, "does-not-exist")})
+	})
+	if code != 2 {
+		t.Fatalf("run(hands nonexistent cwd) = %d stderr=%q, want 2", code, stderr)
+	}
+
+	// File path as --cwd exits with code 2.
+	filePath := filepath.Join(dir, "not-a-dir.txt")
+	if err := os.WriteFile(filePath, []byte("hi"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, stderr = captureOutput(t, func() {
+		code = run([]string{"handcium", "hands", "--session", "sess-a", "--cwd", filePath})
+	})
+	if code != 2 || !strings.Contains(stderr, "not a directory") {
+		t.Fatalf("run(hands file cwd) = %d stderr=%q, want 2 mentioning not a directory", code, stderr)
+	}
+}
+
+func TestRunHandsFlagsAndEnvFallback(t *testing.T) {
+	dir := t.TempDir()
+	realDir, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		realDir = dir
+	}
+
+	var gotCfg hands.ServerConfig
+	origServe := serveHands
+	serveHands = func(_ context.Context, cfg hands.ServerConfig) error {
+		gotCfg = cfg
+		return nil
+	}
+	t.Cleanup(func() { serveHands = origServe })
+
+	// CLI flags take precedence over env vars.
+	t.Setenv("HANDCIUM_SESSION_ID", "env-sess")
+	t.Setenv("HANDCIUM_CWD", t.TempDir())
+	if code := run([]string{"handcium", "hands", "--session", "flag-sess", "--cwd", dir}); code != 0 {
+		t.Fatalf("run(hands with flags) = %d, want 0", code)
+	}
+	if gotCfg.SessionID != "flag-sess" || gotCfg.CWD != realDir {
+		t.Fatalf("gotCfg = %+v, want {SessionID:flag-sess CWD:%s}", gotCfg, realDir)
+	}
+
+	// Env fallback works when flags are omitted.
+	t.Setenv("HANDCIUM_SESSION_ID", "env-sess")
+	t.Setenv("HANDCIUM_CWD", dir)
+	if code := run([]string{"handcium", "hands"}); code != 0 {
+		t.Fatalf("run(hands with env) = %d, want 0", code)
+	}
+	if gotCfg.SessionID != "env-sess" || gotCfg.CWD != realDir {
+		t.Fatalf("gotCfg = %+v, want {SessionID:env-sess CWD:%s}", gotCfg, realDir)
 	}
 }

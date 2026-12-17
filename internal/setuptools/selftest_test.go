@@ -13,6 +13,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/jayptl-me/handcium/internal/sysutil"
 )
 
 const selftestToken = "walk-token-3dec"
@@ -64,7 +66,7 @@ func TestSelftestSendsTheToken(t *testing.T) {
 	cfg, root := selftestCfg(t, fake.srv.URL)
 	writeFile(t, filepath.Join(root, ".bridge-token"), selftestToken+"\n")
 	res, stop := HTTPCall(cfg, map[string]any{"type": "status"}, 10*time.Second)
-	if stop != nil || !truthyVal(res["ok"]) {
+	if stop != nil || !sysutil.StrictBool(res["ok"]) {
 		t.Fatalf("res=%v stop=%v", res, stop)
 	}
 	fake.mu.Lock()
@@ -375,7 +377,8 @@ func TestSelftestScreenshotWritten(t *testing.T) {
 	dir := t.TempDir()
 	cfg, root := selftestCfg(t, "http://127.0.0.1:9777")
 	cfg.Call = (&fakeDia{fetchValue: 200, requests: requestsOK}).call
-	cfg.ScreenshotPath = filepath.Join(dir, "shot.png")
+	shotDir := filepath.Join(dir, "private-shots")
+	cfg.ScreenshotPath = filepath.Join(shotDir, "shot.png")
 	writeFile(t, filepath.Join(root, ".bridge-token"), "stub-token\n")
 	if code, _ := SelftestRun(cfg); code != 0 {
 		t.Fatalf("code=%d out=%s", code, outText(cfg))
@@ -383,6 +386,20 @@ func TestSelftestScreenshotWritten(t *testing.T) {
 	data, err := os.ReadFile(cfg.ScreenshotPath)
 	if err != nil || string(data) != "hello" {
 		t.Fatalf("screenshot = %q err=%v", data, err)
+	}
+	dirInfo, err := os.Stat(shotDir)
+	if err != nil {
+		t.Fatalf("stat screenshot dir: %v", err)
+	}
+	if perm := dirInfo.Mode().Perm(); perm != 0o700 {
+		t.Fatalf("screenshot dir perm = %o, want 0700", perm)
+	}
+	info, err := os.Stat(cfg.ScreenshotPath)
+	if err != nil {
+		t.Fatalf("stat screenshot: %v", err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("screenshot perm = %o, want 0600", perm)
 	}
 }
 

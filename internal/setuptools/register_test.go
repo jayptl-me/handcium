@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -22,7 +24,7 @@ func testConfig(t *testing.T) (Config, string, string) {
 	if err := os.WriteFile(binary, []byte("#!/bin/sh\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(root, "go.mod"), []byte("module x\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(root, "go.mod"), []byte("module github.com/jayptl-me/handcium\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	cfg := Config{Root: root, Home: home, Binary: binary, Out: &bytes.Buffer{}, Err: &bytes.Buffer{}}
@@ -331,6 +333,72 @@ func TestMaskRedactsSecretsKeepsKeys(t *testing.T) {
 	}
 }
 
+func TestFetchHealthSendsTokenAndRefusesRedirect(t *testing.T) {
+	targetHit := false
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetHit = true
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer target.Close()
+
+	var seenToken string
+	redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenToken = r.Header.Get("x-bridge-token")
+		http.Redirect(w, r, target.URL+"/steal", http.StatusFound)
+	}))
+	defer redirector.Close()
+
+	cfg, root, _ := testConfig(t)
+	cfg.Health = nil
+	cfg.BridgeURL = redirector.URL
+	writeFile(t, filepath.Join(root, ".bridge-token"), "setuptools-secret\n")
+
+	if _, err := fetchHealth(cfg); err == nil {
+		t.Fatal("fetchHealth must fail on HTTP 302 redirect")
+	}
+	if seenToken != "setuptools-secret" {
+		t.Fatalf("fetchHealth x-bridge-token = %q, want setuptools-secret", seenToken)
+	}
+	if targetHit {
+		t.Fatal("fetchHealth followed HTTP 302 redirect")
+	}
+}
+
+func TestMaskRedactsTOMLDoubleAndSingleQuotedSecrets(t *testing.T) {
+	in := strings.Join([]string{
+		`[mcp_servers.other]`,
+		`api_token = "toml-double-secret-value"`,
+		`auth_secret = 'toml-single-secret-value'`,
+		`"bearer_key" = "quoted-key-secret-value"`,
+		`theme = "darkmode"`,
+		`mode = 'readonly'`,
+		`+{"password": "json-secret-value"}`,
+	}, "\n")
+	out := Mask(in)
+	for _, leaked := range []string{
+		"toml-double-secret-value",
+		"toml-single-secret-value",
+		"quoted-key-secret-value",
+		"json-secret-value",
+	} {
+		if strings.Contains(out, leaked) {
+			t.Fatalf("mask leaked %q in:\n%s", leaked, out)
+		}
+	}
+	for _, want := range []string{
+		`api_token = "[REDACTED]"`,
+		`auth_secret = '[REDACTED]'`,
+		`"bearer_key" = "[REDACTED]"`,
+		`theme = "darkmode"`,
+		`mode = 'readonly'`,
+		`"password": "[REDACTED]"`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("mask missing %q in:\n%s", want, out)
+		}
+	}
+}
+
 func TestJSONCStrippingPreservesStringsAndInlineComments(t *testing.T) {
 	// Strings containing //, /* */, and trailing-comma-like sequences must survive,
 	// and inline // comments must be accepted by Validate, Already, and parseForFormat.
@@ -604,5 +672,199 @@ func TestVerifyRejectsDirectoryBinary(t *testing.T) {
 	problems := Verify(cfg)
 	if len(problems) == 0 {
 		t.Fatalf("Verify accepted directory %s as a binary", dirBin)
+	}
+}
+func withExecAndCwd(t *testing.T, exe, cwd string) {
+	t.Helper()
+	oldExe, oldCwd := osExecutable, osGetwd
+	osExecutable = func() (string, error) { return exe, nil }
+	osGetwd = func() (string, error) { return cwd, nil }
+	t.Cleanup(func() {
+		osExecutable = oldExe
+		osGetwd = oldCwd
+	})
+}
+
+func TestFindRepoRootPrioritizesExeAndVerifiesModule(t *testing.T) {
+	t.Run("exe checkout beats cwd checkout and untrusted cwd", func(t *testing.T) {
+		exeRepo := t.TempDir()
+		writeFile(t, filepath.Join(exeRepo, "go.mod"), "module github.com/jayptl-me/handcium\n")
+		exePath := filepath.Join(exeRepo, "bin", "handcium")
+		writeFile(t, exePath, "#!/bin/sh\n")
+
+		cwdRepo := t.TempDir()
+		writeFile(t, filepath.Join(cwdRepo, "go.mod"), "module github.com/jayptl-me/handcium\n")
+
+		withExecAndCwd(t, exePath, cwdRepo)
+		if got := findRepoRoot(); got != exeRepo {
+			t.Fatalf("findRepoRoot() = %q, want exe repo %q", got, exeRepo)
+		}
+	})
+
+	t.Run("untrusted go repo in cwd is ignored", func(t *testing.T) {
+		exeDir := t.TempDir()
+		exePath := filepath.Join(exeDir, "handcium")
+		writeFile(t, exePath, "#!/bin/sh\n")
+
+		untrusted := t.TempDir()
+		writeFile(t, filepath.Join(untrusted, "go.mod"), "module example.com/untrusted\n")
+
+		withExecAndCwd(t, exePath, untrusted)
+		if got := findRepoRoot(); got == untrusted {
+			t.Fatalf("findRepoRoot() accepted untrusted Go repo %q", untrusted)
+		} else if got != exeDir {
+			t.Fatalf("findRepoRoot() = %q, want exe dir fallback %q", got, exeDir)
+		}
+	})
+
+	t.Run("falls back to verified cwd checkout during go run", func(t *testing.T) {
+		goRunDir := t.TempDir()
+		exePath := filepath.Join(goRunDir, "handcium")
+		writeFile(t, exePath, "#!/bin/sh\n")
+
+		checkout := t.TempDir()
+		writeFile(t, filepath.Join(checkout, "go.mod"), "// comment\nmodule github.com/jayptl-me/handcium // inline\n")
+		sub := filepath.Join(checkout, "cmd", "handcium")
+		if err := os.MkdirAll(sub, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		withExecAndCwd(t, exePath, sub)
+		if got := findRepoRoot(); got != checkout {
+			t.Fatalf("findRepoRoot() = %q, want verified cwd checkout %q", got, checkout)
+		}
+	})
+
+	t.Run("resolves symlinked executable before walking up", func(t *testing.T) {
+		checkout := t.TempDir()
+		writeFile(t, filepath.Join(checkout, "go.mod"), "module github.com/jayptl-me/handcium\n")
+		realExe := filepath.Join(checkout, "handcium")
+		writeFile(t, realExe, "#!/bin/sh\n")
+
+		linkDir := t.TempDir()
+		linkExe := filepath.Join(linkDir, "handcium")
+		if err := os.Symlink(realExe, linkExe); err != nil {
+			t.Fatal(err)
+		}
+
+		untrusted := t.TempDir()
+		writeFile(t, filepath.Join(untrusted, "go.mod"), "module example.com/other\n")
+
+		withExecAndCwd(t, linkExe, untrusted)
+		if got := findRepoRoot(); got != checkout {
+			t.Fatalf("findRepoRoot() = %q, want symlink target checkout %q", got, checkout)
+		}
+	})
+}
+
+func TestPickBinaryAndVerifyRequireHandciumModule(t *testing.T) {
+	realExeDir := t.TempDir()
+	realExe := filepath.Join(realExeDir, "handcium")
+	writeFile(t, realExe, "#!/bin/sh\n")
+
+	untrusted := t.TempDir()
+	writeFile(t, filepath.Join(untrusted, "go.mod"), "module example.com/other\n")
+	planted := filepath.Join(untrusted, "handcium")
+	writeFile(t, planted, "#!/bin/sh\n")
+
+	withExecAndCwd(t, realExe, untrusted)
+
+	if got := pickBinary(Config{Root: untrusted}); got != realExe {
+		t.Fatalf("pickBinary(untrusted) = %q, want %q (must not select planted %q)", got, realExe, planted)
+	}
+
+	problems := Verify(Config{Root: untrusted, Binary: realExe})
+	if len(problems) == 0 {
+		t.Fatalf("Verify(untrusted) passed, want module verification failure")
+	}
+
+	legacyOnly := t.TempDir()
+	writeFile(t, filepath.Join(legacyOnly, "mcp_server.py"), "# legacy\n")
+	if probs := Verify(Config{Root: legacyOnly, Binary: realExe}); len(probs) == 0 {
+		t.Fatalf("Verify(legacyOnly without verified go.mod) passed, want failure")
+	}
+
+	verified := t.TempDir()
+	writeFile(t, filepath.Join(verified, "go.mod"), "module github.com/jayptl-me/handcium\n")
+	verifiedBin := filepath.Join(verified, "handcium")
+	writeFile(t, verifiedBin, "#!/bin/sh\n")
+
+	if got := pickBinary(Config{Root: verified}); got != verifiedBin {
+		t.Fatalf("pickBinary(verified) = %q, want %q", got, verifiedBin)
+	}
+	if probs := Verify(Config{Root: verified, Binary: verifiedBin}); len(probs) != 0 {
+		t.Fatalf("Verify(verified) = %v, want no problems", probs)
+	}
+}
+
+func TestHasDiaStrictCommandAndNoSlices(t *testing.T) {
+	// Type-only dia entry must be rejected by hasDiaAt and hasDiaAnyDepth.
+	typeOnly := map[string]any{
+		"mcpServers": map[string]any{
+			"dia": map[string]any{"type": "stdio"},
+		},
+	}
+	if hasDiaAt(typeOnly, []string{"mcpServers"}) {
+		t.Fatal("hasDiaAt must require command, not type")
+	}
+	if hasDiaAnyDepth(typeOnly) {
+		t.Fatal("hasDiaAnyDepth must require command, not type")
+	}
+
+	// Slice-nested dia entry must be ignored by hasDiaAnyDepth.
+	sliceNested := map[string]any{
+		"items": []any{
+			map[string]any{
+				"dia": map[string]any{"command": "/bin/dia"},
+			},
+			map[string]any{
+				"name":    "dia",
+				"command": "/bin/dia",
+			},
+		},
+	}
+	if hasDiaAnyDepth(sliceNested) {
+		t.Fatal("hasDiaAnyDepth must not recurse into slices")
+	}
+
+	// Map-nested dia entry with command must be accepted.
+	withCommand := map[string]any{
+		"mcpServers": map[string]any{
+			"dia": map[string]any{"command": "/bin/dia", "type": "stdio"},
+		},
+	}
+	if !hasDiaAt(withCommand, []string{"mcpServers"}) {
+		t.Fatal("hasDiaAt must accept dia entry with command")
+	}
+	if !hasDiaAnyDepth(withCommand) {
+		t.Fatal("hasDiaAnyDepth must accept dia entry with command")
+	}
+
+	// Already with explicit parent rejects type-only entry.
+	dir := t.TempDir()
+	p := filepath.Join(dir, "claude.json")
+	writeFile(t, p, `{"mcpServers":{"dia":{"type":"stdio"}}}`)
+	if Already(p, []string{"mcpServers"}) {
+		t.Fatal("Already must return false for type-only dia entry")
+	}
+}
+
+func TestStrictSpliceJSONPartialParentAndWrap(t *testing.T) {
+	// Partial parent chain is refused strictly by SpliceJSON.
+	if _, err := SpliceJSON(`{"mcp":{"other":1}}`, []string{"mcp", "servers"}, "dia", testBlock); err == nil {
+		t.Fatal("SpliceJSON must refuse when outer parent exists without inner key")
+	}
+
+	// Absent parent chain wraps all keys in order.
+	out, err := SpliceJSON(`{"theme":"dark"}`, []string{"a", "b", "c"}, "dia", testBlock)
+	if err != nil {
+		t.Fatalf("SpliceJSON failed: %v", err)
+	}
+	if err := Validate("json", out); err != nil {
+		t.Fatalf("SpliceJSON output invalid: %v\n%s", err, out)
+	}
+	obj, err := parseJSONAny(out)
+	if err != nil || !hasDiaAt(obj, []string{"a", "b", "c"}) {
+		t.Fatalf("wrapped chain missing dia at a.b.c: err=%v out=%s", err, out)
 	}
 }
