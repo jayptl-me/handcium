@@ -619,6 +619,28 @@ func TestRepointInSpanHandciumAndSingleQuotedLiterals(t *testing.T) {
 	})
 }
 
+func TestJSONSpanNestedArraysAndMalformed(t *testing.T) {
+	t.Run("valid object with nested arrays and escaped braces", func(t *testing.T) {
+		text := `{"mcpServers":{"dia":{"command":"/old/py","args":["serve",["nested","}]"]],"env":{"NOTE":"a}b"}},"other":{"x":1}}}`
+		start, end, ok := jsonSpan(text)
+		if !ok {
+			t.Fatal("jsonSpan must locate dia object with nested arrays")
+		}
+		got := text[start:end]
+		want := `{"command":"/old/py","args":["serve",["nested","}]"]],"env":{"NOTE":"a}b"}}`
+		if got != want {
+			t.Fatalf("jsonSpan = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("malformed unbalanced array returns false", func(t *testing.T) {
+		text := `{"dia":{"command":"/old/py","args":["serve","unclosed"}`
+		if start, end, ok := jsonSpan(text); ok {
+			t.Fatalf("expected unbalanced array to fail, got (%d, %d, %q)", start, end, text[start:end])
+		}
+	})
+}
+
 func TestVibeTomlArrayEntryAtAndUnmergeableWhy(t *testing.T) {
 	dir := t.TempDir()
 	vibePath := filepath.Join(dir, "config.toml")
@@ -654,5 +676,58 @@ func TestVibeTomlArrayEntryAtAndUnmergeableWhy(t *testing.T) {
 	writeFile(t, vibePath, "mcp_servers = []\n")
 	if why := unmergeableWhy(vibePath, "toml-array", []string{"mcp_servers"}); why == "" {
 		t.Fatal("unmergeableWhy must reject empty inline array mcp_servers for toml-array")
+	}
+}
+
+func TestFindDiaAndEntryAtAcceptTypeAndSlices(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "config.json")
+	writeFile(t, p, `{"mcpServers":{"dia":{"type":"stdio"}}}`)
+
+	got := entryAt(p, "json", []string{"mcpServers"})
+	if got == nil || got["type"] != "stdio" {
+		t.Fatalf("entryAt must accept type-only dia entry, got %#v", got)
+	}
+	if got := diaEntryAnywhere(p, "json"); got == nil || got["type"] != "stdio" {
+		t.Fatalf("diaEntryAnywhere must accept type-only dia entry, got %#v", got)
+	}
+
+	sliceDoc := map[string]any{
+		"servers": []any{
+			map[string]any{"name": "other", "command": "/bin/other"},
+			map[string]any{"name": "dia", "command": "/bin/dia"},
+		},
+	}
+	if found := findDia(sliceDoc); found == nil || found["command"] != "/bin/dia" {
+		t.Fatalf("findDia must recurse into slices for name=dia, got %#v", found)
+	}
+}
+
+func TestSetupPlanVsPlanRegisterBehavior(t *testing.T) {
+	cfg, _, home := setupCfg(t)
+	h, _ := harnessByKey(cfg, "opencode")
+
+	// Missing-file wording differs: setupPlan uses "for <key>", planRegister includes abs path.
+	if _, _, _, err := setupPlan(cfg, h); err == nil || !strings.Contains(err.Error(), "no config file for opencode.") {
+		t.Fatalf("setupPlan missing err = %v", err)
+	}
+	wantPath := filepath.Join(home, ".config", "opencode", "opencode.jsonc")
+	if _, _, _, err := planRegister(cfg, h); err == nil || !strings.Contains(err.Error(), "no config file at "+wantPath) {
+		t.Fatalf("planRegister missing err = %v", err)
+	}
+
+	// Partial parent chain: setupPlan splices inner chain, planRegister refuses strictly.
+	writeFile(t, wantPath, `{ "mcp": { } }`)
+	if _, _, newText, err := setupPlan(cfg, h); err != nil || !strings.Contains(newText, `"servers"`) {
+		t.Fatalf("setupPlan partial parent: err=%v out=%s", err, newText)
+	}
+	if _, _, _, err := planRegister(cfg, h); err == nil || !strings.Contains(err.Error(), "servers") {
+		t.Fatalf("planRegister must refuse partial parent, got err=%v", err)
+	}
+
+	// Unmergeable parent: setupPlan reports unmergeableWhy error.
+	writeFile(t, wantPath, `{ "mcp": "not-an-object" }`)
+	if _, _, _, err := setupPlan(cfg, h); err == nil || !strings.Contains(err.Error(), `holds a str, not an object`) {
+		t.Fatalf("setupPlan unmergeable err = %v", err)
 	}
 }

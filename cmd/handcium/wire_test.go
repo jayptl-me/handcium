@@ -547,7 +547,7 @@ func TestPacerAndStuckAdapters(t *testing.T) {
 	}
 }
 
-func TestStatePathOfAndDetachProcess(t *testing.T) {
+func TestStatePathOf(t *testing.T) {
 	t.Setenv("HANDCIUM_STATE_PATH", "/tmp/custom-state.json")
 	if got := statePathOf(); got != "/tmp/custom-state.json" {
 		t.Fatalf("statePathOf() with env = %q, want /tmp/custom-state.json", got)
@@ -562,7 +562,7 @@ func TestStatePathOfAndDetachProcess(t *testing.T) {
 	sysutil.DetachProcess(cmd)
 	if runtime.GOOS != "windows" {
 		if cmd.SysProcAttr == nil || !cmd.SysProcAttr.Setsid {
-			t.Fatalf("sysutil.DetachProcess did not set SysProcAttr.Setsid = true")
+			t.Fatalf("detachProcess did not set SysProcAttr.Setsid = true")
 		}
 	}
 }

@@ -1,12 +1,10 @@
-// Outside-in parity suite for dia-mcp. Asserts behaviour from diamcp-spec-2026-12-06.md only:
+// Outside-in parity suite for handcium:
 // the MCP server over stdio, the bridge over HTTP, a fake extension polling the bridge. No Dia needed.
-// Run: DIAMCP_ROOT=<repo> DIAMCP_PY=<python> bun test parity/   (or DIAMCP_SERVER_CMD / DIAMCP_BRIDGE_CMD)
+// Run: HANDCIUM_BIN=<path> bun test parity/   (or HANDCIUM_SERVER_CMD / HANDCIUM_BRIDGE_CMD)
 import { describe, test, expect, beforeEach, afterEach } from "bun:test";
 import { Rig, dia, TABS, BASE } from "./lib/env";
 
 const T = 60_000;
-// DIAMCP_LEGACY=1 marks a run against today's Python code: tests for its two known defects are skipped.
-const LEGACY = process.env.DIAMCP_LEGACY === "1";
 let r: Rig;
 beforeEach(async () => { r = new Rig(); await r.startBridge(); });
 afterEach(async () => { await r.stop(); });
@@ -24,7 +22,8 @@ const UNAVAILABLE = ["lighthouse_audit", "performance_start_trace", "performance
   "performance_analyze_insight", "screencast_start", "screencast_stop", "take_heapsnapshot"];
 
 describe("bridge HTTP (spec 2)", () => {
-  test("GET /health needs no token and carries the diagnosis fields", async () => {
+  test("GET /health requires a token and carries the diagnosis fields", async () => {
+    expect((await r.raw("/health", { token: null })).status).toBe(403);
     const h = await r.health();
     for (const k of ["ok", "queued", "leases", "leased_oldest_seconds", "pollers", "polls", "last_poll_seconds_ago", "inflight", "inflight_oldest_seconds",
       "refused_polls", "last_refused_seconds_ago", "refused_since_poll"]) expect(h).toHaveProperty(k);
@@ -123,14 +122,12 @@ describe("bridge delivery rules (spec 2.3, probe P8)", () => {
     expect(res.json.error).toContain("timeout waiting for extension");
   }, T);
 
-  // Known defect D2 (probe P7): a refused request's body is left unread and poisons the next request on
-  // the same keep-alive connection (501 "Unsupported method ('{}GET')"). Skipped for the legacy run only.
-  test.skipIf(LEGACY)("a refused POST with a body does not poison the next request on the same connection", async () => {
+  test("a refused POST with a body does not poison the next request on the same connection", async () => {
     let got = "";
     const sock = await Bun.connect({ hostname: "127.0.0.1", port: Number(new URL(BASE).port), socket: { data(_s, d) { got += new TextDecoder().decode(d); } } });
-    sock.write("POST /request HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: 2\r\nx-bridge-token: bad\r\n\r\n{}");
+    sock.write("POST /request HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 2\r\nx-bridge-token: bad\r\n\r\n{}");
     await Bun.sleep(300);
-    sock.write("GET /health HTTP/1.1\r\nHost: x\r\n\r\n");
+    sock.write(`GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nx-bridge-token: ${r.token}\r\n\r\n`);
     await Bun.sleep(600); sock.end();
     expect(got).toContain("403");
     expect(got).not.toContain("501");
@@ -239,9 +236,7 @@ describe("MCP server over stdio (spec 3)", () => {
     for (const c of claims) expect(c.force).toBeUndefined();
   }, T);
 
-  // Spec 2.7. Today's Python server sends NO release when stdin closes: its token read fails during
-  // interpreter shutdown (probe P6, 6 Dec). Known defect D1: skipped for the legacy run only.
-  test.skipIf(LEGACY)("ending the session sends exactly one release for its own agent", async () => {
+  test("ending the session sends exactly one release for its own agent", async () => {
     const e = r.ext(dia());
     const s = await r.server();
     await s.call("list_pages");

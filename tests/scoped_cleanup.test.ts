@@ -11,7 +11,9 @@ import { resolveCommandTab } from "../extension/command-tab.js";
 import { batchRefusal } from "../extension/whatsapp-guard.js";
 import { domActBatchRefusal } from "../extension/dom-act-guard.js";
 import * as tabStateOps from "../extension/tab-state.js";
+import * as tabOwnershipOps from "../extension/tab-ownership-guard.js";
 import * as cdpGuardOps from "../extension/cdp-guard.js";
+import * as urlGuardOps from "../extension/url-guard.js";
 
 const source = readFileSync(new URL("../extension/background.js", import.meta.url), "utf8");
 const boundary = source.indexOf("// ---------- long-poll loop");
@@ -120,7 +122,7 @@ async function fixture(initial: [number, string][] = [[1, "A"], [2, "B"]]) {
     ;({ run, dispatchPolled, ownedReady, ownedTabs, ownedWindows, owners, windowOwners, attached, lastTabFor,
         current: () => attachedTabId, select: id => { attachedTabId = lastTabId = id; } })
   `, { chrome, navigator: { userAgent: "fixture" }, Map, Set, ...ownerOps, ...leaseOps, ...pageOps, resolveCommandTab,
-    URL, TextEncoder, ...limitOps, batchRefusal, domActBatchRefusal, ...tabStateOps, ...cdpGuardOps });
+    URL, TextEncoder, ...limitOps, batchRefusal, domActBatchRefusal, ...tabStateOps, ...cdpGuardOps, ...tabOwnershipOps, ...urlGuardOps });
   await state.ownedReady;
   state.ownedWindows.add(7);
   for (const [id, agent] of initial) {

@@ -364,6 +364,7 @@ func newTestServer(t *testing.T, mb *mockBridge) *Server {
 	}
 	s := New()
 	s.bridgeURL = mb.URL
+	s.fileRoot = t.TempDir()
 	s.spawnBridge = func() {}
 	return s
 }

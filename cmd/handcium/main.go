@@ -11,7 +11,9 @@ package main
 import (
 	"context"
 	"errors"
+	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -77,14 +79,7 @@ func run(argv []string) int {
 		}
 		return 0
 	case "hands":
-		if len(args) > 0 && args[0] == "allow" {
-			return hands.AllowMain(ctx, args[1:])
-		}
-		if err := hands.Serve(ctx); err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			return 1
-		}
-		return 0
+		return runHands(ctx, args)
 	case "models":
 		return runModels(args)
 	case "setup":
@@ -99,4 +94,41 @@ func run(argv []string) int {
 		fmt.Fprintf(os.Stderr, usageFmt, prog)
 		return 2
 	}
+}
+
+var serveHands = hands.Serve
+
+func runHands(ctx context.Context, args []string) int {
+	if len(args) > 0 && args[0] == "allow" {
+		return hands.AllowMain(ctx, args[1:])
+	}
+	fs := flag.NewFlagSet("hands", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	var sessionID, cwd string
+	fs.StringVar(&sessionID, "session", "", "session ID to bind this hands server to")
+	fs.StringVar(&cwd, "cwd", "", "project directory to bind this hands server to")
+	if err := fs.Parse(args); err != nil {
+		fmt.Fprintf(os.Stderr, "handcium hands: %v\nusage: handcium hands --session <id> --cwd <dir>\n", err)
+		return 2
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(os.Stderr, "handcium hands: unexpected arguments: %s\nusage: handcium hands --session <id> --cwd <dir>\n", strings.Join(fs.Args(), " "))
+		return 2
+	}
+	if strings.TrimSpace(sessionID) == "" {
+		sessionID = os.Getenv("HANDCIUM_SESSION_ID")
+	}
+	if strings.TrimSpace(cwd) == "" {
+		cwd = os.Getenv("HANDCIUM_CWD")
+	}
+	cfg, err := hands.ResolveServerConfig(sessionID, cwd)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "handcium hands: %v\n", err)
+		return 2
+	}
+	if err := serveHands(ctx, cfg); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	return 0
 }

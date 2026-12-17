@@ -18,6 +18,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/jayptl-me/handcium/internal/lease"
+	"github.com/jayptl-me/handcium/internal/sysutil"
 )
 
 const testToken = "test-token"
@@ -148,7 +149,7 @@ func (f *fixture) livePoller(ack bool, delay time.Duration) {
 		f.seenMu.Unlock()
 		if ack {
 			_, r := f.ack(id, cmd["lease"])
-			if !truthy(r["ok"]) {
+			if !sysutil.StrictBool(r["ok"]) {
 				return // the bridge took it back: never run it
 			}
 		}
@@ -165,7 +166,7 @@ func TestClosedPollerNeverTakesTheCommand(t *testing.T) {
 	f.livePoller(false, 300*time.Millisecond)
 	_, res := f.post(t, "/request", map[string]any{
 		"cmd": map[string]any{"type": "status"}, "timeout": 4.0})
-	if !truthy(res["ok"]) || res["result"] != "status" {
+	if !sysutil.StrictBool(res["ok"]) || res["result"] != "status" {
 		t.Fatalf("res = %v", res)
 	}
 }
@@ -178,7 +179,7 @@ func TestUnconfirmedCommandIsRequeuedToALivePoller(t *testing.T) {
 	f.livePoller(true, 300*time.Millisecond)
 	_, res := f.post(t, "/request", map[string]any{
 		"cmd": map[string]any{"type": "list_tabs"}, "timeout": 5.0})
-	if !truthy(res["ok"]) || res["result"] != "list_tabs" {
+	if !sysutil.StrictBool(res["ok"]) || res["result"] != "list_tabs" {
 		t.Fatalf("res = %v", res)
 	}
 }
@@ -191,7 +192,7 @@ func TestNonConfirmingPollerIsNeverReplayed(t *testing.T) {
 	f.livePoller(false, 300*time.Millisecond)
 	_, res := f.post(t, "/request", map[string]any{
 		"cmd": map[string]any{"type": "click"}, "timeout": 2.0})
-	if truthy(res["ok"]) {
+	if sysutil.StrictBool(res["ok"]) {
 		t.Fatalf("res = %v, want failure", res)
 	}
 	f.seenMu.Lock()
@@ -205,7 +206,7 @@ func TestTimedOutCommandThatNeverStartedIsWithdrawn(t *testing.T) {
 	f := newFixture(t, 500*time.Millisecond, 3*time.Second)
 	_, res := f.post(t, "/request", map[string]any{
 		"cmd": map[string]any{"type": "click"}, "timeout": 0.6})
-	if truthy(res["ok"]) || res["started"] != false || res["withdrawn"] != true {
+	if sysutil.StrictBool(res["ok"]) || res["started"] != false || res["withdrawn"] != true {
 		t.Fatalf("res = %v", res)
 	}
 	if n := len(f.srv.QueueSnapshot()); n != 0 {
@@ -230,10 +231,10 @@ func TestLateAckAfterRequeueIsRejected(t *testing.T) {
 	if cmdA["lease"] == cmdB["lease"] {
 		t.Fatalf("leases must differ, both %v", cmdA["lease"])
 	}
-	if _, late := f.ack(asString(cmdA["id"]), cmdA["lease"]); truthy(late["ok"]) {
+	if _, late := f.ack(asString(cmdA["id"]), cmdA["lease"]); sysutil.StrictBool(late["ok"]) {
 		t.Fatal("late ack for an old lease must be refused")
 	}
-	if _, okResp := f.ack(asString(cmdB["id"]), cmdB["lease"]); !truthy(okResp["ok"]) {
+	if _, okResp := f.ack(asString(cmdB["id"]), cmdB["lease"]); !sysutil.StrictBool(okResp["ok"]) {
 		t.Fatalf("live lease ack refused: %v", okResp)
 	}
 	f.postErr2("/result", map[string]any{"id": cmdB["id"], "ok": true})
@@ -258,7 +259,7 @@ func TestTimeoutWhileUnackedRejectsTheLateAck(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("request never timed out")
 	}
-	if _, late := f.ack(asString(cmd["id"]), cmd["lease"]); truthy(late["ok"]) {
+	if _, late := f.ack(asString(cmd["id"]), cmd["lease"]); sysutil.StrictBool(late["ok"]) {
 		t.Fatal("withdrawn means it must never run")
 	}
 }
@@ -280,7 +281,7 @@ func TestCallerChosenIDIgnored(t *testing.T) {
 func TestAckWithoutIDIsRefused(t *testing.T) {
 	f := newFixture(t, 500*time.Millisecond, 3*time.Second)
 	code, m := f.post(t, "/ack", map[string]any{})
-	if code != 400 || truthy(m["ok"]) {
+	if code != 400 || sysutil.StrictBool(m["ok"]) {
 		t.Fatalf("code=%d res=%v", code, m)
 	}
 }
@@ -291,7 +292,7 @@ func TestStalePollerIsClosedOnTimeout(t *testing.T) {
 	defer stale.Close()
 	_, out := f.post(t, "/request", map[string]any{
 		"cmd": map[string]any{"type": "status"}, "timeout": 1.0})
-	if truthy(out["ok"]) || out["error"] != "timeout waiting for extension" {
+	if sysutil.StrictBool(out["ok"]) || out["error"] != "timeout waiting for extension" {
 		t.Fatalf("out = %v", out)
 	}
 	f.post(t, "/request", map[string]any{
@@ -413,7 +414,7 @@ func TestRefusedPollsCountedOnlyWithHeader(t *testing.T) {
 	if code, _ := f.get("/cmd", ""); code != 403 {
 		t.Fatalf("no token code = %d", code)
 	}
-	_, health := f.get("/health", "")
+	_, health := f.get("/health", testToken)
 	if health["refused_polls"] != float64(1) {
 		t.Fatalf("refused_polls = %v, want 1 (only header-carrying polls count)", health["refused_polls"])
 	}
@@ -427,7 +428,7 @@ func TestRefusedPollsCountedOnlyWithHeader(t *testing.T) {
 
 func TestHealthShape(t *testing.T) {
 	f := newFixture(t, 500*time.Millisecond, 3*time.Second)
-	code, h := f.get("/health", "")
+	code, h := f.get("/health", testToken)
 	if code != 200 || h["ok"] != true || h["queued"] != float64(0) || h["pollers"] != float64(0) {
 		t.Fatalf("health = %v", h)
 	}
@@ -484,6 +485,9 @@ func TestMissingTokenFailsClosed(t *testing.T) {
 
 func TestWalkUpForSkipsDirectories(t *testing.T) {
 	t.Setenv("DIA_BRIDGE_TOKEN_PATH", "")
+	// PR20 adaptation: cwd is only searched inside a verified Handcium
+	// checkout, so the skip-directories walk-up is exercised through the
+	// executable-relative search instead of t.Chdir.
 	root := t.TempDir()
 	realTok := filepath.Join(root, ".bridge-token")
 	if err := os.WriteFile(realTok, []byte("root-secret\n"), 0o600); err != nil {
@@ -493,8 +497,15 @@ func TestWalkUpForSkipsDirectories(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(child, ".bridge-token"), 0o755); err != nil {
 		t.Fatal(err)
 	}
+	exePath := filepath.Join(child, "handcium")
+	if err := os.MkdirAll(filepath.Dir(exePath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(exePath, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	withBridgeExecAndCwd(t, exePath, t.TempDir())
 
-	t.Chdir(child)
 	got := DefaultTokenPath()
 	wantEval, _ := filepath.EvalSymlinks(realTok)
 	gotEval, _ := filepath.EvalSymlinks(got)
@@ -537,7 +548,14 @@ func TestDefaultTokenPathAndLoadToken(t *testing.T) {
 
 	t.Run("DefaultTokenPath walks up from cwd", func(t *testing.T) {
 		t.Setenv("DIA_BRIDGE_TOKEN_PATH", "")
+		// PR20 adaptation: cwd is only searched inside a verified Handcium
+		// checkout (module identity), and the executable's directory is
+		// searched first. Pin the exe to an empty dir so the verified-cwd
+		// fallback is what resolves.
 		root := t.TempDir()
+		if err := os.WriteFile(filepath.Join(root, "go.mod"), []byte("module github.com/jayptl-me/handcium\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
 		tokFile := filepath.Join(root, ".bridge-token")
 		if err := os.WriteFile(tokFile, []byte("tok"), 0o600); err != nil {
 			t.Fatal(err)
@@ -546,6 +564,12 @@ func TestDefaultTokenPathAndLoadToken(t *testing.T) {
 		if err := os.MkdirAll(sub, 0o755); err != nil {
 			t.Fatal(err)
 		}
+		exeDir := t.TempDir()
+		exePath := filepath.Join(exeDir, "handcium")
+		if err := os.WriteFile(exePath, []byte("#!/bin/sh\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		withBridgeExecAndCwd(t, exePath, sub)
 		t.Chdir(sub)
 		got := DefaultTokenPath()
 		// Compare via EvalSymlinks in case /tmp is a symlink on some systems.
@@ -860,5 +884,480 @@ func TestPackageServe(t *testing.T) {
 	t.Setenv("DIA_BRIDGE_TOKEN_PATH", filepath.Join(dir, "missing-token"))
 	if err := Serve(context.Background(), nil); err == nil {
 		t.Fatal("Serve(nil) with missing token must fail closed")
+	}
+}
+func withBridgeExecAndCwd(t *testing.T, exe, cwd string) {
+	t.Helper()
+	oldExe, oldCwd := osExecutable, osGetwd
+	osExecutable = func() (string, error) { return exe, nil }
+	osGetwd = func() (string, error) { return cwd, nil }
+	t.Cleanup(func() {
+		osExecutable = oldExe
+		osGetwd = oldCwd
+	})
+}
+
+func TestDefaultTokenPath(t *testing.T) {
+	t.Setenv("DIA_BRIDGE_TOKEN_PATH", "")
+
+	t.Run("env override wins", func(t *testing.T) {
+		custom := filepath.Join(t.TempDir(), "custom-token")
+		t.Setenv("DIA_BRIDGE_TOKEN_PATH", custom)
+		if got := DefaultTokenPath(); got != custom {
+			t.Fatalf("DefaultTokenPath() = %q, want %q", got, custom)
+		}
+	})
+
+	t.Run("executable path wins over cwd token", func(t *testing.T) {
+		exeRoot := t.TempDir()
+		exeTok := filepath.Join(exeRoot, ".bridge-token")
+		if err := os.WriteFile(exeTok, []byte("exe-tok\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		exePath := filepath.Join(exeRoot, "bin", "handcium")
+		if err := os.MkdirAll(filepath.Dir(exePath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(exePath, []byte("#!/bin/sh\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		cwdRoot := t.TempDir()
+		if err := os.WriteFile(filepath.Join(cwdRoot, "go.mod"), []byte("module github.com/jayptl-me/handcium\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(cwdRoot, ".bridge-token"), []byte("cwd-tok\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		withBridgeExecAndCwd(t, exePath, cwdRoot)
+		if got := DefaultTokenPath(); got != exeTok {
+			t.Fatalf("DefaultTokenPath() = %q, want %q", got, exeTok)
+		}
+	})
+
+	t.Run("planted token in untrusted repo is ignored and falls back to exe dir", func(t *testing.T) {
+		exeDir := t.TempDir()
+		exePath := filepath.Join(exeDir, "handcium")
+		if err := os.WriteFile(exePath, []byte("#!/bin/sh\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		untrusted := t.TempDir()
+		if err := os.WriteFile(filepath.Join(untrusted, "go.mod"), []byte("module example.com/evil\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(untrusted, ".bridge-token"), []byte("evil-tok\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		withBridgeExecAndCwd(t, exePath, untrusted)
+		want := filepath.Join(exeDir, ".bridge-token")
+		if got := DefaultTokenPath(); got != want {
+			t.Fatalf("DefaultTokenPath() = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("verified handcium checkout cwd fallback works during go run", func(t *testing.T) {
+		goRunDir := t.TempDir()
+		exePath := filepath.Join(goRunDir, "handcium")
+		if err := os.WriteFile(exePath, []byte("#!/bin/sh\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		checkout := t.TempDir()
+		if err := os.WriteFile(filepath.Join(checkout, "go.mod"), []byte("module github.com/jayptl-me/handcium\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		tok := filepath.Join(checkout, ".bridge-token")
+		if err := os.WriteFile(tok, []byte("dev-tok\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		sub := filepath.Join(checkout, "internal", "bridge")
+		if err := os.MkdirAll(sub, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		withBridgeExecAndCwd(t, exePath, sub)
+		if got := DefaultTokenPath(); got != tok {
+			t.Fatalf("DefaultTokenPath() = %q, want %q", got, tok)
+		}
+	})
+
+	t.Run("token above verified checkout root is not matched via cwd fallback", func(t *testing.T) {
+		goRunDir := t.TempDir()
+		exePath := filepath.Join(goRunDir, "handcium")
+		if err := os.WriteFile(exePath, []byte("#!/bin/sh\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		parent := t.TempDir()
+		if err := os.WriteFile(filepath.Join(parent, ".bridge-token"), []byte("outer-tok\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		checkout := filepath.Join(parent, "handcium")
+		if err := os.MkdirAll(checkout, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(checkout, "go.mod"), []byte("module github.com/jayptl-me/handcium\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		withBridgeExecAndCwd(t, exePath, checkout)
+		want := filepath.Join(goRunDir, ".bridge-token")
+		if got := DefaultTokenPath(); got != want {
+			t.Fatalf("DefaultTokenPath() = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("symlinked executable locates token in target checkout", func(t *testing.T) {
+		checkout := t.TempDir()
+		tok := filepath.Join(checkout, ".bridge-token")
+		if err := os.WriteFile(tok, []byte("real-tok\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		realExe := filepath.Join(checkout, "handcium")
+		if err := os.WriteFile(realExe, []byte("#!/bin/sh\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		linkDir := t.TempDir()
+		linkExe := filepath.Join(linkDir, "handcium")
+		if err := os.Symlink(realExe, linkExe); err != nil {
+			t.Fatal(err)
+		}
+
+		untrusted := t.TempDir()
+		if err := os.WriteFile(filepath.Join(untrusted, ".bridge-token"), []byte("planted\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		withBridgeExecAndCwd(t, linkExe, untrusted)
+		if got := DefaultTokenPath(); got != tok {
+			t.Fatalf("DefaultTokenPath() = %q, want %q", got, tok)
+		}
+	})
+}
+
+func TestHTTPServerSetsReadHeaderTimeout(t *testing.T) {
+	s, err := New(Config{Token: testToken, Out: io.Discard})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	hs := s.HTTPServer()
+	if hs.ReadHeaderTimeout <= 0 {
+		t.Fatalf("ReadHeaderTimeout = %v, want > 0", hs.ReadHeaderTimeout)
+	}
+}
+
+func TestHealthRequiresAuth(t *testing.T) {
+	f := newFixture(t, 500*time.Millisecond, 3*time.Second)
+	if code, _ := f.get("/health", ""); code != http.StatusForbidden {
+		t.Fatalf("GET /health without token = %d, want 403", code)
+	}
+	if code, _ := f.get("/health", "wrong-token"); code != http.StatusForbidden {
+		t.Fatalf("GET /health with wrong token = %d, want 403", code)
+	}
+	if code, h := f.get("/health", testToken); code != http.StatusOK || h["ok"] != true {
+		t.Fatalf("GET /health with token = %d %v, want 200 ok:true", code, h)
+	}
+}
+
+func TestHostHeaderValidation(t *testing.T) {
+	f := newFixture(t, 500*time.Millisecond, 3*time.Second)
+	h := f.srv.Handler()
+
+	for _, badHost := range []string{
+		"",
+		"evil.example",
+		"evil.example:9777",
+		"127.0.0.1.evil.example",
+		"localhost.evil.example:9777",
+		"127.0.0.1:notaport",
+		"x",
+	} {
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:9777/cmd", nil)
+		req.Host = badHost
+		req.Header.Set("x-bridge-token", "wrong-token")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("Host %q: code = %d, want 403", badHost, rec.Code)
+		}
+	}
+
+	// Refused invalid-Host /cmd requests must not poison refused_polls.
+	_, health := f.get("/health", testToken)
+	if health["refused_polls"] != float64(0) {
+		t.Fatalf("refused_polls = %v, want 0 after invalid Host rejections", health["refused_polls"])
+	}
+
+	for _, goodHost := range []string{
+		"127.0.0.1",
+		"127.0.0.1:9777",
+		"localhost",
+		"LOCALHOST:9777",
+		"[::1]",
+		"[::1]:9777",
+	} {
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:9777/health", nil)
+		req.Host = goodHost
+		req.Header.Set("x-bridge-token", testToken)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("Host %q: code = %d, want 200", goodHost, rec.Code)
+		}
+	}
+}
+
+func TestOriginHeaderValidation(t *testing.T) {
+	f := newFixture(t, 500*time.Millisecond, 3*time.Second)
+	h := f.srv.Handler()
+
+	for _, badOrigin := range []string{
+		"https://evil.example",
+		"http://127.0.0.1:9777",
+		"http://localhost:9777",
+		"null",
+		"chrome-extension://",
+		"chrome-extension://abc/evil",
+	} {
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:9777/cmd", nil)
+		req.Host = "127.0.0.1:9777"
+		req.Header.Set("Origin", badOrigin)
+		req.Header.Set("x-bridge-token", "wrong-token")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("Origin %q: code = %d, want 403", badOrigin, rec.Code)
+		}
+	}
+
+	// Refused untrusted-Origin /cmd requests must not poison refused_polls.
+	_, health := f.get("/health", testToken)
+	if health["refused_polls"] != float64(0) {
+		t.Fatalf("refused_polls = %v, want 0 after untrusted Origin rejections", health["refused_polls"])
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:9777/health", nil)
+	req.Host = "127.0.0.1:9777"
+	req.Header.Set("Origin", "chrome-extension://abcdefghijklmnopabcdefghijklmnop")
+	req.Header.Set("x-bridge-token", testToken)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("chrome-extension Origin: code = %d, want 200", rec.Code)
+	}
+}
+
+type trackingBody struct {
+	data []byte
+	read bool
+}
+
+func (b *trackingBody) Read(p []byte) (int, error) {
+	b.read = true
+	if len(b.data) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(p, b.data)
+	b.data = b.data[n:]
+	return n, nil
+}
+
+func (b *trackingBody) Close() error { return nil }
+
+func TestPostUnknownOrUnauthedDoesNotReadBody(t *testing.T) {
+	f := newFixture(t, 500*time.Millisecond, 3*time.Second)
+	h := f.srv.Handler()
+
+	// Unknown POST path without auth -> 404 without reading body.
+	body1 := &trackingBody{data: []byte(`{"huge":"payload"}`)}
+	req1 := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:9777/unknown", body1)
+	req1.Host = "127.0.0.1:9777"
+	req1.ContentLength = int64(len(body1.data))
+	rec1 := httptest.NewRecorder()
+	h.ServeHTTP(rec1, req1)
+	if rec1.Code != http.StatusNotFound {
+		t.Fatalf("POST /unknown: code = %d, want 404", rec1.Code)
+	}
+	if body1.read {
+		t.Fatal("POST /unknown read request body before rejecting unknown path")
+	}
+
+	// Known POST path without auth -> 403 without reading body.
+	body2 := &trackingBody{data: []byte(`{"cmd":{"type":"status"}}`)}
+	req2 := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:9777/request", body2)
+	req2.Host = "127.0.0.1:9777"
+	req2.ContentLength = int64(len(body2.data))
+	rec2 := httptest.NewRecorder()
+	h.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusForbidden {
+		t.Fatalf("POST /request unauthed: code = %d, want 403", rec2.Code)
+	}
+	if body2.read {
+		t.Fatal("POST /request read request body before verifying authentication")
+	}
+}
+
+func hmacRequest(method, rawURL, pathAndQuery string, body []byte, token, nonce, ts string) *http.Request {
+	var rdr io.Reader
+	if body != nil {
+		rdr = bytes.NewReader(body)
+	}
+	req, _ := http.NewRequest(method, rawURL, rdr)
+	if body != nil {
+		req.Header.Set("content-type", "application/json")
+	}
+	req.Header.Set(HeaderBridgeNonce, nonce)
+	req.Header.Set(HeaderBridgeTimestamp, ts)
+	req.Header.Set(HeaderBridgeSig, ComputeRequestSig(token, method, pathAndQuery, ts, nonce))
+	return req
+}
+
+func TestHMACMutualAuthRoundTrip(t *testing.T) {
+	f := newFixture(t, 500*time.Millisecond, 500*time.Millisecond)
+	ts := func() string { return strings.TrimSpace(time.Now().Format("2006")) }
+	_ = ts
+
+	// Fixed cross-language test vector (mirrored in tests/bridge_auth.test.ts).
+	wantReqSig := ComputeRequestSig("vector-secret", "GET", "/cmd?ack=1", "1700000000", "0123456789abcdef0123456789abcdef")
+	if len(wantReqSig) != 64 {
+		t.Fatalf("unexpected sig length: %q", wantReqSig)
+	}
+
+	// Empty poll -> 204 with valid X-Bridge-Sig over empty body.
+	nonce204 := "11111111111111111111111111111111"
+	nowStr := func() string { return strings.TrimSpace(asString(time.Now().Unix())) }
+	resp204, err := f.client.Do(hmacRequest(http.MethodGet, f.url("/cmd?ack=1"), "/cmd?ack=1", nil, testToken, nonce204, nowStr()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw204, _ := io.ReadAll(resp204.Body)
+	resp204.Body.Close()
+	if resp204.StatusCode != http.StatusNoContent {
+		t.Fatalf("empty poll status = %d, want 204", resp204.StatusCode)
+	}
+	if got := resp204.Header.Get(HeaderBridgeSig); got != ComputeResponseSig(testToken, nonce204, raw204) {
+		t.Fatalf("204 X-Bridge-Sig = %q, want %q", got, ComputeResponseSig(testToken, nonce204, raw204))
+	}
+
+	// Full round-trip: caller POST /request, extension polls /cmd?ack=1, /ack, /result via HMAC.
+	done := make(chan map[string]any, 1)
+	go func() {
+		_, res := f.postErr2("/request", map[string]any{
+			"cmd": map[string]any{"type": "status"}, "timeout": 4.0,
+		})
+		done <- res
+	}()
+
+	nonceCmd := "22222222222222222222222222222222"
+	respCmd, err := f.client.Do(hmacRequest(http.MethodGet, f.url("/cmd?ack=1"), "/cmd?ack=1", nil, testToken, nonceCmd, nowStr()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawCmd, _ := io.ReadAll(respCmd.Body)
+	respCmd.Body.Close()
+	if respCmd.StatusCode != http.StatusOK {
+		t.Fatalf("/cmd status = %d, want 200", respCmd.StatusCode)
+	}
+	if got := respCmd.Header.Get(HeaderBridgeSig); got != ComputeResponseSig(testToken, nonceCmd, rawCmd) {
+		t.Fatalf("/cmd X-Bridge-Sig mismatch: got %q", got)
+	}
+	var cmd map[string]any
+	if err := json.Unmarshal(rawCmd, &cmd); err != nil {
+		t.Fatal(err)
+	}
+
+	// POST /ack via HMAC
+	nonceAck := "33333333333333333333333333333333"
+	ackBody, _ := json.Marshal(map[string]any{"id": cmd["id"], "lease": cmd["lease"]})
+	respAck, err := f.client.Do(hmacRequest(http.MethodPost, f.url("/ack"), "/ack", ackBody, testToken, nonceAck, nowStr()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawAck, _ := io.ReadAll(respAck.Body)
+	respAck.Body.Close()
+	if respAck.StatusCode != http.StatusOK {
+		t.Fatalf("/ack status = %d, want 200", respAck.StatusCode)
+	}
+	if got := respAck.Header.Get(HeaderBridgeSig); got != ComputeResponseSig(testToken, nonceAck, rawAck) {
+		t.Fatalf("/ack X-Bridge-Sig mismatch: got %q", got)
+	}
+
+	// POST /result via HMAC
+	nonceRes := "44444444444444444444444444444444"
+	resBody, _ := json.Marshal(map[string]any{"id": cmd["id"], "ok": true, "result": "hmac-ok"})
+	respRes, err := f.client.Do(hmacRequest(http.MethodPost, f.url("/result"), "/result", resBody, testToken, nonceRes, nowStr()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawRes, _ := io.ReadAll(respRes.Body)
+	respRes.Body.Close()
+	if respRes.StatusCode != http.StatusOK {
+		t.Fatalf("/result status = %d, want 200", respRes.StatusCode)
+	}
+	if got := respRes.Header.Get(HeaderBridgeSig); got != ComputeResponseSig(testToken, nonceRes, rawRes) {
+		t.Fatalf("/result X-Bridge-Sig mismatch: got %q", got)
+	}
+
+	out := <-done
+	if !truthy(out["ok"]) || out["result"] != "hmac-ok" {
+		t.Fatalf("round-trip result = %v", out)
+	}
+}
+
+func TestHMACRejectsReplayExpiredAndBadSig(t *testing.T) {
+	f := newFixture(t, 500*time.Millisecond, 3*time.Second)
+	nowStr := asString(time.Now().Unix())
+
+	// First use of nonce succeeds on /health.
+	nonce := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	resp1, err := f.client.Do(hmacRequest(http.MethodGet, f.url("/health"), "/health", nil, testToken, nonce, nowStr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp1.Body.Close()
+	if resp1.StatusCode != http.StatusOK {
+		t.Fatalf("first HMAC /health = %d, want 200", resp1.StatusCode)
+	}
+
+	// Replaying the exact same nonce must be rejected with 403 and no X-Bridge-Sig.
+	resp2, err := f.client.Do(hmacRequest(http.MethodGet, f.url("/health"), "/health", nil, testToken, nonce, nowStr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp2.Body.Close()
+	if resp2.StatusCode != http.StatusForbidden {
+		t.Fatalf("replayed nonce status = %d, want 403", resp2.StatusCode)
+	}
+	if sig := resp2.Header.Get(HeaderBridgeSig); sig != "" {
+		t.Fatalf("403 must not carry X-Bridge-Sig, got %q", sig)
+	}
+
+	// Expired timestamp (> 60s old) must be rejected with 403.
+	oldTs := asString(time.Now().Add(-2 * time.Minute).Unix())
+	resp3, err := f.client.Do(hmacRequest(http.MethodGet, f.url("/health"), "/health", nil, testToken, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", oldTs))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp3.Body.Close()
+	if resp3.StatusCode != http.StatusForbidden {
+		t.Fatalf("expired timestamp status = %d, want 403", resp3.StatusCode)
+	}
+
+	// Wrong token HMAC poll on /cmd must be rejected with 403 and increment refused_polls.
+	resp4, err := f.client.Do(hmacRequest(http.MethodGet, f.url("/cmd?ack=1"), "/cmd?ack=1", nil, "wrong-token", "cccccccccccccccccccccccccccccccc", nowStr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp4.Body.Close()
+	if resp4.StatusCode != http.StatusForbidden {
+		t.Fatalf("bad HMAC /cmd status = %d, want 403", resp4.StatusCode)
+	}
+	_, health := f.get("/health", testToken)
+	if health["refused_polls"] != float64(1) {
+		t.Fatalf("refused_polls = %v, want 1 after bad HMAC poll", health["refused_polls"])
 	}
 }

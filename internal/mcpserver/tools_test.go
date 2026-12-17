@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/jayptl-me/handcium/internal/sysutil"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -197,7 +198,7 @@ func TestNavigatePageTool(t *testing.T) {
 		t.Fatalf("reload = %q", out)
 	}
 	reloads := mb.cdpCalls("Page.reload")
-	if len(reloads) != 1 || !truthy(reloads[0]["ignoreCache"]) {
+	if len(reloads) != 1 || !sysutil.StrictBool(reloads[0]["ignoreCache"]) {
 		t.Fatalf("Page.reload calls = %v, want ignoreCache=true", reloads)
 	}
 
@@ -228,7 +229,7 @@ func TestTakeSnapshotFilePath(t *testing.T) {
 	s := newTestServer(t, mb)
 	cs := newTestMCPClient(t, s)
 
-	dest := filepath.Join(t.TempDir(), "snap.txt")
+	dest := filepath.Join(s.fileRoot, "snap.txt")
 	out := callToolText(t, cs, "take_snapshot", map[string]any{
 		"pageId":   1,
 		"filePath": dest,
@@ -486,7 +487,7 @@ func TestEvaluateScriptTool(t *testing.T) {
 	}
 
 	// filePath with plain args
-	dest := filepath.Join(t.TempDir(), "eval.json")
+	dest := filepath.Join(s.fileRoot, "eval.json")
 	out = callToolText(t, cs, "evaluate_script", map[string]any{
 		"pageId":   1,
 		"function": "(a) => a + 1",
@@ -581,7 +582,7 @@ func TestTakeScreenshotTool(t *testing.T) {
 
 	// 3. uid + filePath -> verified element identity on the command
 	mb.resetRequests()
-	dest := filepath.Join(t.TempDir(), "elem.png")
+	dest := filepath.Join(s.fileRoot, "elem.png")
 	out := callToolText(t, cs, "take_screenshot", map[string]any{
 		"pageId":   1,
 		"uid":      "1_1",
@@ -626,4 +627,76 @@ func TestTakeScreenshotTool(t *testing.T) {
 	if errText := callToolError(t, cs, "take_screenshot", map[string]any{"pageId": 1}); !strings.Contains(errText, "invalid screenshot data") {
 		t.Fatalf("invalid base64 err = %q, want invalid screenshot data", errText)
 	}
+}
+func TestValidateWebURLAndNavigationSchemeGuards(t *testing.T) {
+	disallowed := []string{
+		"file:///etc/passwd",
+		"javascript:alert(1)",
+		"data:text/html,<h1>hi</h1>",
+		"chrome://settings/",
+		"chrome-extension://abcdefghijklmnop/shell.html",
+		"about:blank",
+		"about:srcdoc",
+		"ftp://example.com/file.txt",
+		"http://",
+		"https:///no-host",
+		"http://:8080/path",
+		"not a url",
+		"",
+		"   ",
+	}
+
+	t.Run("validateWebURL accepts http and https with host", func(t *testing.T) {
+		for _, raw := range []string{
+			"http://127.0.0.1:9777/health",
+			"https://example.com/path?q=1#top",
+			"  HTTPS://EXAMPLE.COM/  ",
+		} {
+			got, err := validateWebURL(raw)
+			if err != nil {
+				t.Fatalf("validateWebURL(%q) unexpected error: %v", raw, err)
+			}
+			if got == "" {
+				t.Fatalf("validateWebURL(%q) returned empty string", raw)
+			}
+		}
+	})
+
+	t.Run("new_page rejects disallowed schemes before calling bridge", func(t *testing.T) {
+		mb := newMockBridge(t)
+		s := newTestServer(t, mb)
+		cs := newTestMCPClient(t, s)
+
+		for _, bad := range disallowed {
+			mb.resetRequests()
+			errText := callToolError(t, cs, "new_page", map[string]any{"url": bad})
+			if errText == "" {
+				t.Fatalf("new_page(%q) expected error, got none", bad)
+			}
+			if reqs := mb.requests(); len(reqs) != 0 {
+				t.Fatalf("new_page(%q) sent %d bridge requests, want 0: %+v", bad, len(reqs), reqs)
+			}
+		}
+	})
+
+	t.Run("navigate_page rejects disallowed schemes before calling bridge", func(t *testing.T) {
+		mb := newMockBridge(t)
+		s := newTestServer(t, mb)
+		cs := newTestMCPClient(t, s)
+
+		for _, bad := range disallowed {
+			mb.resetRequests()
+			errText := callToolError(t, cs, "navigate_page", map[string]any{
+				"pageId": 1,
+				"type":   "url",
+				"url":    bad,
+			})
+			if errText == "" {
+				t.Fatalf("navigate_page(%q) expected error, got none", bad)
+			}
+			if reqs := mb.requests(); len(reqs) != 0 {
+				t.Fatalf("navigate_page(%q) sent %d bridge requests, want 0: %+v", bad, len(reqs), reqs)
+			}
+		}
+	})
 }

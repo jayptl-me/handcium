@@ -7,7 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"os"
+	"net/url"
 	"strings"
 	"time"
 
@@ -34,17 +34,42 @@ func textResult(text string) *mcp.CallToolResult {
 	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: text}}}
 }
 
-// textTool adapts a locked string-producing handler.
-func (s *Server) textTool(fn func() (string, error)) func(context.Context, *mcp.CallToolRequest, struct{}) (*mcp.CallToolResult, any, error) {
-	return func(_ context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, any, error) {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		out, err := fn()
-		if err != nil {
-			return nil, nil, err
-		}
-		return textResult(out), nil, nil
-	}
+// addTextTool registers a locked string-producing tool handler.
+func addTextTool[In any](srv *mcp.Server, s *Server, name, description string, fn func(In) (string, error)) {
+	mcp.AddTool(srv, &mcp.Tool{Name: name, Description: description},
+		func(_ context.Context, _ *mcp.CallToolRequest, in In) (*mcp.CallToolResult, any, error) {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			out, err := fn(in)
+			if err != nil {
+				return nil, nil, err
+			}
+			return textResult(out), nil, nil
+		})
+}
+
+// addDataTool registers a locked structured-data tool handler.
+func addDataTool[In, Out any](srv *mcp.Server, s *Server, name, description string, fn func(In) (Out, error)) {
+	mcp.AddTool(srv, &mcp.Tool{Name: name, Description: description},
+		func(_ context.Context, _ *mcp.CallToolRequest, in In) (*mcp.CallToolResult, any, error) {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			out, err := fn(in)
+			if err != nil {
+				return nil, nil, err
+			}
+			return nil, out, nil
+		})
+}
+
+// addResultTool registers a locked handler that builds its own CallToolResult.
+func addResultTool[In any](srv *mcp.Server, s *Server, name, description string, fn func(In) (*mcp.CallToolResult, any, error)) {
+	mcp.AddTool(srv, &mcp.Tool{Name: name, Description: description},
+		func(_ context.Context, _ *mcp.CallToolRequest, in In) (*mcp.CallToolResult, any, error) {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			return fn(in)
+		})
 }
 
 func (s *Server) snapshotSuffix(pageID int64, include bool) (string, error) {
@@ -56,177 +81,97 @@ func (s *Server) snapshotSuffix(pageID int64, include bool) (string, error) {
 
 func (s *Server) register(srv *mcp.Server) {
 	// --- pages ---
-	mcp.AddTool(srv, &mcp.Tool{Name: "list_pages", Description: "List only tabs verified as owned by this MCP session.\n\nEach line is `pageId: title (url)`. Pass the pageId to the other tools."},
-		s.textTool(func() (string, error) { return s.pagesText() }))
+	addTextTool(srv, s, "list_pages", "List only tabs verified as owned by this MCP session.\n\nEach line is `pageId: title (url)`. Pass the pageId to the other tools.",
+		func(_ struct{}) (string, error) { return s.pagesText() })
 
-	mcp.AddTool(srv, &mcp.Tool{Name: "new_page", Description: "Open a URL in a new tab and switch to it."},
-		func(_ context.Context, _ *mcp.CallToolRequest, in newPageIn) (*mcp.CallToolResult, any, error) {
-			s.mu.Lock()
-			defer s.mu.Unlock()
-			out, err := s.newPage(in)
-			if err != nil {
-				return nil, nil, err
-			}
-			return textResult(out), nil, nil
-		})
+	addTextTool(srv, s, "new_page", "Open a URL in a new tab and switch to it.", s.newPage)
 
-	mcp.AddTool(srv, &mcp.Tool{Name: "close_page", Description: "Close a page."},
-		func(_ context.Context, _ *mcp.CallToolRequest, in pageIDIn) (*mcp.CallToolResult, any, error) {
-			s.mu.Lock()
-			defer s.mu.Unlock()
-			out, err := s.closePage(in.PageID)
-			if err != nil {
-				return nil, nil, err
-			}
-			return textResult(out), nil, nil
-		})
+	addTextTool(srv, s, "close_page", "Close a page.",
+		func(in pageIDIn) (string, error) { return s.closePage(in.PageID) })
 
-	mcp.AddTool(srv, &mcp.Tool{Name: "select_page", Description: "Make a page the current one for later calls."},
-		func(_ context.Context, _ *mcp.CallToolRequest, in selectPageIn) (*mcp.CallToolResult, any, error) {
-			s.mu.Lock()
-			defer s.mu.Unlock()
+	addTextTool(srv, s, "select_page", "Make a page the current one for later calls.",
+		func(in selectPageIn) (string, error) {
 			if _, err := s.usePage(&in.PageID); err != nil {
-				return nil, nil, err
+				return "", err
 			}
-			return textResult(fmt.Sprintf("selected page %d", in.PageID)), nil, nil
+			return fmt.Sprintf("selected page %d", in.PageID), nil
 		})
 
-	mcp.AddTool(srv, &mcp.Tool{Name: "navigate_page", Description: "Navigate, go back, go forward, or reload a page."},
-		func(_ context.Context, _ *mcp.CallToolRequest, in navigateIn) (*mcp.CallToolResult, any, error) {
-			s.mu.Lock()
-			defer s.mu.Unlock()
-			out, err := s.navigate(in)
-			if err != nil {
-				return nil, nil, err
-			}
-			return textResult(out), nil, nil
-		})
+	addTextTool(srv, s, "navigate_page", "Navigate, go back, go forward, or reload a page.", s.navigate)
 
-	mcp.AddTool(srv, &mcp.Tool{Name: "take_snapshot", Description: "Capture this page as a list of elements. Use its fresh uids for click, hover, fill, fill_form or take_screenshot. Refresh after an action or navigation."},
-		func(_ context.Context, _ *mcp.CallToolRequest, in snapshotIn) (*mcp.CallToolResult, any, error) {
-			s.mu.Lock()
-			defer s.mu.Unlock()
+	addTextTool(srv, s, "take_snapshot", "Capture this page as a list of elements. Use its fresh uids for click, hover, fill, fill_form or take_screenshot. Refresh after an action or navigation.",
+		func(in snapshotIn) (string, error) {
 			pid, err := s.usePage(in.PageID)
 			if err != nil {
-				return nil, nil, err
+				return "", err
 			}
 			text, err := s.snapshotText(pid)
 			if err != nil {
-				return nil, nil, err
+				return "", err
 			}
 			if ptrStr(in.FilePath) != "" {
-				if err := os.WriteFile(*in.FilePath, []byte(text), 0o644); err != nil {
-					return nil, nil, err
+				savedPath, err := s.writeConfinedFile(*in.FilePath, []byte(text))
+				if err != nil {
+					return "", err
 				}
-				return textResult(fmt.Sprintf("snapshot saved to %s (%d chars)", *in.FilePath, len(text))), nil, nil
+				return fmt.Sprintf("snapshot saved to %s (%d chars)", savedPath, len(text)), nil
 			}
-			return textResult(text), nil, nil
+			return text, nil
 		})
 
-	mcp.AddTool(srv, &mcp.Tool{Name: "click", Description: "Click an element."},
-		func(_ context.Context, _ *mcp.CallToolRequest, in clickIn) (*mcp.CallToolResult, any, error) {
-			s.mu.Lock()
-			defer s.mu.Unlock()
-			out, err := s.click(in)
-			if err != nil {
-				return nil, nil, err
-			}
-			return textResult(out), nil, nil
+	addTextTool(srv, s, "click", "Click an element.", s.click)
+
+	addTextTool(srv, s, "fill", "Fill one non-sensitive visible text/search input or textarea from a fresh snapshot.",
+		func(in fillIn) (string, error) {
+			return s.fill(in.PageID, in.UID, in.Value, in.IncludeSnapshot)
 		})
 
-	mcp.AddTool(srv, &mcp.Tool{Name: "fill", Description: "Fill one non-sensitive visible text/search input or textarea from a fresh snapshot."},
-		func(_ context.Context, _ *mcp.CallToolRequest, in fillIn) (*mcp.CallToolResult, any, error) {
-			s.mu.Lock()
-			defer s.mu.Unlock()
-			out, err := s.fill(in.PageID, in.UID, in.Value, in.IncludeSnapshot)
-			if err != nil {
-				return nil, nil, err
-			}
-			return textResult(out), nil, nil
-		})
+	addTextTool(srv, s, "fill_form", "Fill 1–32 non-sensitive visible text/search fields on one page, from a fresh snapshot. Values are never echoed.", s.fillForm)
 
-	mcp.AddTool(srv, &mcp.Tool{Name: "fill_form", Description: "Fill 1–32 non-sensitive visible text/search fields on one page, from a fresh snapshot. Values are never echoed."},
-		func(_ context.Context, _ *mcp.CallToolRequest, in fillFormIn) (*mcp.CallToolResult, any, error) {
-			s.mu.Lock()
-			defer s.mu.Unlock()
-			out, err := s.fillForm(in)
-			if err != nil {
-				return nil, nil, err
-			}
-			return textResult(out), nil, nil
-		})
-
-	mcp.AddTool(srv, &mcp.Tool{Name: "hover", Description: "Dispatch a hover on a visible element from a fresh snapshot."},
-		func(_ context.Context, _ *mcp.CallToolRequest, in hoverIn) (*mcp.CallToolResult, any, error) {
-			s.mu.Lock()
-			defer s.mu.Unlock()
-			out, err := s.hover(in)
-			if err != nil {
-				return nil, nil, err
-			}
-			return textResult(out), nil, nil
-		})
+	addTextTool(srv, s, "hover", "Dispatch a hover on a visible element from a fresh snapshot.", s.hover)
 
 	mcp.AddTool(srv, &mcp.Tool{Name: "drag", Description: "Unavailable: a canceled drag cannot guarantee mouse-button release."}, refuseGlobal[dragIn])
 
-	mcp.AddTool(srv, &mcp.Tool{Name: "press_key", Description: "Press a key or a combination like Control+A."},
-		func(_ context.Context, _ *mcp.CallToolRequest, in pressKeyIn) (*mcp.CallToolResult, any, error) {
-			s.mu.Lock()
-			defer s.mu.Unlock()
+	addTextTool(srv, s, "press_key", "Press a key or a combination like Control+A.",
+		func(in pressKeyIn) (string, error) {
 			pid, err := s.usePage(in.PageID)
 			if err != nil {
-				return nil, nil, err
+				return "", err
 			}
 			if err := s.pressKey(in.Key); err != nil {
-				return nil, nil, err
+				return "", err
 			}
 			suf, err := s.snapshotSuffix(pid, in.IncludeSnapshot)
 			if err != nil {
-				return nil, nil, err
+				return "", err
 			}
-			return textResult(fmt.Sprintf("pressed %s%s", in.Key, nl2(suf))), nil, nil
+			return fmt.Sprintf("pressed %s%s", in.Key, nl2(suf)), nil
 		})
 
-	mcp.AddTool(srv, &mcp.Tool{Name: "type_text", Description: "Type text into the focused element."},
-		func(_ context.Context, _ *mcp.CallToolRequest, in typeTextIn) (*mcp.CallToolResult, any, error) {
-			s.mu.Lock()
-			defer s.mu.Unlock()
+	addTextTool(srv, s, "type_text", "Type text into the focused element.",
+		func(in typeTextIn) (string, error) {
 			pid, err := s.usePage(in.PageID)
 			if err != nil {
-				return nil, nil, err
+				return "", err
 			}
 			if _, err := s.cdp("Input.insertText", map[string]any{"text": in.Text}, 0); err != nil {
-				return nil, nil, err
+				return "", err
 			}
 			if ptrStr(in.SubmitKey) != "" {
 				if err := s.pressKey(*in.SubmitKey); err != nil {
-					return nil, nil, err
+					return "", err
 				}
 			}
 			suf, err := s.snapshotSuffix(pid, in.IncludeSnapshot)
 			if err != nil {
-				return nil, nil, err
+				return "", err
 			}
-			return textResult(fmt.Sprintf("typed %d characters%s", len(in.Text), nl2(suf))), nil, nil
+			return fmt.Sprintf("typed %d characters%s", len(in.Text), nl2(suf)), nil
 		})
 
-	mcp.AddTool(srv, &mcp.Tool{Name: "evaluate_script", Description: "Run a JavaScript function in the page and return its value."},
-		func(_ context.Context, _ *mcp.CallToolRequest, in evaluateIn) (*mcp.CallToolResult, any, error) {
-			s.mu.Lock()
-			defer s.mu.Unlock()
-			out, err := s.evaluate(in)
-			if err != nil {
-				return nil, nil, err
-			}
-			return textResult(out), nil, nil
-		})
+	addTextTool(srv, s, "evaluate_script", "Run a JavaScript function in the page and return its value.", s.evaluate)
 
-	mcp.AddTool(srv, &mcp.Tool{Name: "take_screenshot", Description: "Take a screenshot of a page or of one element."},
-		func(_ context.Context, _ *mcp.CallToolRequest, in screenshotIn) (*mcp.CallToolResult, any, error) {
-			s.mu.Lock()
-			defer s.mu.Unlock()
-			return s.screenshot(in)
-		})
+	addResultTool(srv, s, "take_screenshot", "Take a screenshot of a page or of one element.", s.screenshot)
 
 	s.registerRest(srv)
 }
@@ -270,7 +215,7 @@ type navigateIn struct {
 type snapshotIn struct {
 	PageID   *int64  `json:"pageId,omitempty" jsonschema:"Page to snapshot. Defaults to the selected page"`
 	Verbose  bool    `json:"verbose,omitempty" jsonschema:"Include every element, not just named ones"`
-	FilePath *string `json:"filePath,omitempty" jsonschema:"Also write the snapshot here"`
+	FilePath *string `json:"filePath,omitempty" jsonschema:"Path inside the server file root (DIA_FILE_ROOT) to write the snapshot to (must not already exist)"`
 }
 
 type clickIn struct {
@@ -328,7 +273,7 @@ type evaluateIn struct {
 	PageID   *int64  `json:"pageId,omitempty" jsonschema:"Page to evaluate in"`
 	Function string  `json:"function,omitempty" jsonschema:"Function to call, for example () => document.title"`
 	Args     []any   `json:"args,omitempty" jsonschema:"Arguments as plain JSON values"`
-	FilePath *string `json:"filePath,omitempty" jsonschema:"Write the JSON result here instead of returning it"`
+	FilePath *string `json:"filePath,omitempty" jsonschema:"Path inside the server file root (DIA_FILE_ROOT) to write the JSON result to instead of returning it (must not already exist)"`
 }
 
 type screenshotIn struct {
@@ -337,16 +282,39 @@ type screenshotIn struct {
 	Quality  *int64  `json:"quality,omitempty" jsonschema:"Compression quality for jpeg and webp"`
 	UID      *string `json:"uid,omitempty" jsonschema:"Capture only this element"`
 	FullPage bool    `json:"fullPage,omitempty" jsonschema:"Capture the whole scrollable page"`
-	FilePath *string `json:"filePath,omitempty" jsonschema:"Save the image here instead of returning it inline"`
+	FilePath *string `json:"filePath,omitempty" jsonschema:"Path inside the server file root (DIA_FILE_ROOT) to save the image to instead of returning it inline (must not already exist)"`
+}
+
+func validateWebURL(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", errors.New("url is not a valid URL")
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return "", fmt.Errorf("url is not a valid URL: %w", err)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", fmt.Errorf("only http and https URLs are allowed (got %q)", u.Scheme)
+	}
+	if u.Host == "" || u.Hostname() == "" {
+		return "", errors.New("url must include a host")
+	}
+	return u.String(), nil
 }
 
 func (s *Server) newPage(in newPageIn) (string, error) {
+	cleanURL, err := validateWebURL(in.URL)
+	if err != nil {
+		return "", err
+	}
 	timeout := in.Timeout
 	if timeout == 0 {
 		timeout = 15
 	}
 	// Never use the legacy create_tab path, even when the claim failed.
-	created, err := s.claim(claimIn{URL: &in.URL})
+	created, err := s.claim(claimIn{URL: &cleanURL})
 	if err != nil {
 		return "", err
 	}
@@ -408,21 +376,29 @@ func (s *Server) closePage(pageID int64) (string, error) {
 }
 
 func (s *Server) navigate(in navigateIn) (string, error) {
+	typ := in.Type
+	if typ == "" {
+		typ = "url"
+	}
+	var cleanURL string
+	if typ == "url" {
+		if ptrStr(in.URL) == "" {
+			return "", errors.New("url is required when type is url")
+		}
+		var err error
+		cleanURL, err = validateWebURL(*in.URL)
+		if err != nil {
+			return "", err
+		}
+	}
 	pid, err := s.usePage(in.PageID)
 	if err != nil {
 		return "", err
 	}
 	s.forgetSnapshot(pid)
-	typ := in.Type
-	if typ == "" {
-		typ = "url"
-	}
 	switch typ {
 	case "url":
-		if ptrStr(in.URL) == "" {
-			return "", errors.New("url is required when type is url")
-		}
-		resAny, err := s.call(map[string]any{"type": "navigate", "url": *in.URL}, 90)
+		resAny, err := s.call(map[string]any{"type": "navigate", "url": cleanURL}, 90)
 		if err != nil {
 			return "", err
 		}
@@ -603,10 +579,11 @@ func (s *Server) evaluate(in evaluateIn) (string, error) {
 	value = res["value"]
 	if ptrStr(in.FilePath) != "" {
 		b, _ := json.MarshalIndent(value, "", "  ")
-		if err := os.WriteFile(*in.FilePath, b, 0o644); err != nil {
+		savedPath, err := s.writeConfinedFile(*in.FilePath, b)
+		if err != nil {
 			return "", err
 		}
-		return fmt.Sprintf("result saved to %s", *in.FilePath), nil
+		return fmt.Sprintf("result saved to %s", savedPath), nil
 	}
 	out, _ := json.Marshal(map[string]any{"pageId": pid, "result": value})
 	text := string(out)
@@ -661,10 +638,11 @@ func (s *Server) screenshot(in screenshotIn) (*mcp.CallToolResult, any, error) {
 		return nil, nil, errors.New("invalid screenshot data")
 	}
 	if ptrStr(in.FilePath) != "" {
-		if err := os.WriteFile(*in.FilePath, raw, 0o644); err != nil {
+		savedPath, err := s.writeConfinedFile(*in.FilePath, raw)
+		if err != nil {
 			return nil, nil, err
 		}
-		return textResult(fmt.Sprintf("screenshot saved to %s (%d bytes)", *in.FilePath, len(raw))), nil, nil
+		return textResult(fmt.Sprintf("screenshot saved to %s (%d bytes)", savedPath, len(raw))), nil, nil
 	}
 	mime := "image/" + format
 	return &mcp.CallToolResult{Content: []mcp.Content{

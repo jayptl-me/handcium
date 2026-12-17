@@ -16,6 +16,7 @@ import (
 
 	"github.com/jayptl-me/handcium/internal/bridgecommand"
 	"github.com/jayptl-me/handcium/internal/lease"
+	"github.com/jayptl-me/handcium/internal/sysutil"
 )
 
 // Poster sends one JSON payload to a bridge path and returns the decoded
@@ -130,10 +131,7 @@ func Call(post Poster, cmd map[string]any, timeout time.Duration) map[string]any
 	return res
 }
 
-func truthy(v any) bool {
-	b, ok := v.(bool)
-	return ok && b
-}
+func truthy(v any) bool { return sysutil.StrictBool(v) }
 
 // Call sends cmd through this server's Poster (or its real Post).
 func (s *Server) Call(cmd map[string]any, timeout time.Duration) map[string]any {
@@ -244,7 +242,7 @@ func Main(args []string, cfg Config, stdout, stderr io.Writer) int {
 		}
 		res := srv.Call(cmd, cfg.CallWait)
 		fmt.Fprintln(out, truncate(indentJSON(res), 6000))
-		if truthy(res["ok"]) {
+		if sysutil.StrictBool(res["ok"]) {
 			return 0
 		}
 		return 1
@@ -258,7 +256,7 @@ func Main(args []string, cfg Config, stdout, stderr io.Writer) int {
 			ext = "png"
 		}
 		res := srv.Call(map[string]any{"type": "shot", "format": ext}, cfg.CallWait)
-		if !truthy(res["ok"]) {
+		if !sysutil.StrictBool(res["ok"]) {
 			fmt.Fprintln(out, string(marshalJSON(res)))
 			return 1
 		}
@@ -295,7 +293,7 @@ func Main(args []string, cfg Config, stdout, stderr io.Writer) int {
 			v = res
 		}
 		fmt.Fprintln(out, truncate(indentJSON(v), 6000))
-		if truthy(res["ok"]) {
+		if sysutil.StrictBool(res["ok"]) {
 			return 0
 		}
 		return 1
