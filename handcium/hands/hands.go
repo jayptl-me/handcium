@@ -654,7 +654,10 @@ var keepNames = map[string]bool{
 }
 
 // ChildEnv is the environment a command runs in: harmless names kept, live
-// credentials and DIA_* dropped.
+// credentials dropped, and this product's own variables dropped under either
+// prefix — HANDCIUM_* today and the legacy DIA_* — so a child never inherits
+// them by accident. A child that genuinely needs one gets it from its own
+// explicit env, which mcpclient layers on top.
 func ChildEnv() []string {
 	env := []string{}
 	for _, kv := range os.Environ() {
@@ -662,7 +665,9 @@ func ChildEnv() []string {
 		switch {
 		case keepNames[name] || strings.HasPrefix(name, "LC_") || strings.HasPrefix(name, "XDG_"):
 			env = append(env, kv)
-		case secretName.MatchString(name) || strings.HasPrefix(name, "DIA_"):
+		case secretName.MatchString(name) ||
+			strings.HasPrefix(name, envcompat.Prefix) ||
+			strings.HasPrefix(name, envcompat.LegacyPrefix):
 			continue
 		default:
 			env = append(env, kv)
