@@ -18,6 +18,8 @@ extension/bridge-token.txt
 .vscode/
 
 # working notes, not part of the tool (untracked 3 Dec 2026; files stay on disk)
+# docs/research/ is the tracked evidence (Jay's Q22 A); research/ stays ignored for working notes.
 research/
+!docs/research/
 pm/
 HARDENING-PROOF.md
