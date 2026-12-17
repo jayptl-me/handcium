@@ -628,7 +628,7 @@ func TestStartFiltersHostEnvAndAppliesExplicitOverrides(t *testing.T) {
 	t.Setenv("DIA_BRIDGE_SECRET", "strip-dia")
 	t.Setenv("OPENAI_API_KEY", "strip-key")
 	t.Setenv("MY_AUTH_TOKEN", "strip-token")
-	t.Setenv("HANDCIUM_SAFE_HOST_VAR", "keep-me")
+	t.Setenv("MCP_SAFE_HOST_VAR", "keep-me")
 	t.Setenv("HANDCIUM_OVERRIDE_VAR", "host-value")
 
 	s := NewServer("fake", os.Args[0],
@@ -668,8 +668,8 @@ func TestStartFiltersHostEnvAndAppliesExplicitOverrides(t *testing.T) {
 			t.Fatalf("host var %s leaked to child env: %v", stripped, vals)
 		}
 	}
-	if vals := seen["HANDCIUM_SAFE_HOST_VAR"]; len(vals) != 1 || vals[0] != "keep-me" {
-		t.Fatalf("HANDCIUM_SAFE_HOST_VAR = %v, want [keep-me]", vals)
+	if vals := seen["MCP_SAFE_HOST_VAR"]; len(vals) != 1 || vals[0] != "keep-me" {
+		t.Fatalf("MCP_SAFE_HOST_VAR = %v, want [keep-me]", vals)
 	}
 	if vals := seen["CONNECTOR_API_KEY"]; len(vals) != 1 || vals[0] != "explicit-connector-secret" {
 		t.Fatalf("CONNECTOR_API_KEY = %v, want [explicit-connector-secret]", vals)
