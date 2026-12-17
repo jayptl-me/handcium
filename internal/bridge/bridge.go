@@ -42,6 +42,7 @@ import (
 	"time"
 
 	"github.com/jayptl-me/handcium/internal/bridgecommand"
+	"github.com/jayptl-me/handcium/internal/envcompat"
 	"github.com/jayptl-me/handcium/internal/lease"
 	"github.com/jayptl-me/handcium/internal/sysutil"
 )
@@ -61,7 +62,7 @@ const (
 // Config controls a Server. Zero durations take the constants above.
 type Config struct {
 	Token     string // else read from TokenPath (fails closed when empty)
-	TokenPath string // else $DIA_BRIDGE_TOKEN_PATH, else .bridge-token in the cwd
+	TokenPath string // else $HANDCIUM_BRIDGE_TOKEN_PATH (legacy $DIA_BRIDGE_TOKEN_PATH), else .bridge-token in the cwd
 	Addr      string // listen address, default 127.0.0.1:9777
 	BaseURL   string // client/already-serving base, default http://127.0.0.1:9777
 
@@ -199,8 +200,13 @@ func walkUpHandciumRoot(start string) (string, bool) {
 // directory (then the cwd when inside a verified Handcium checkout),
 // else .bridge-token next to the executable.
 func DefaultTokenPath() string {
-	if p := os.Getenv("DIA_BRIDGE_TOKEN_PATH"); p != "" {
-		return p
+	// The same names in the same order as tabdriver.defaultTokenPath: a machine
+	// that exports only HANDCIUM_TOKEN_FILE must not have the bridge fall back to
+	// .bridge-token in the cwd while the tab driver finds the token.
+	for _, suffix := range []string{"TOKEN_FILE", "BRIDGE_TOKEN_PATH"} {
+		if p := envcompat.Get(suffix); p != "" {
+			return p
+		}
 	}
 	exe, exeErr := resolvedExecutable()
 	if exeErr == nil {

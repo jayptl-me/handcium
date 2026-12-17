@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/jayptl-me/handcium/internal/envcompat"
 	"github.com/jayptl-me/handcium/internal/sysutil"
 )
 
@@ -166,7 +167,7 @@ func nowUnix() float64 { return float64(time.Now().UnixMicro()) / 1e6 }
 
 const (
 	ProtocolVersion = 2
-	AgentName       = "dia-agent"
+	AgentName       = "handcium"
 	AgentTitle      = "HANDCIUM"
 	AgentVersion    = "0.0.3"
 	TurnLimitS      = 900.0
@@ -453,7 +454,7 @@ func (s *Server) effortValue(sessionID string, entry map[string]any) string {
 }
 
 // SessionSite is the site this session drives: its stored site, else the
-// DIA_SITE env default, else chatgpt.
+// HANDCIUM_SITE env default (legacy DIA_SITE), else chatgpt.
 func (s *Server) SessionSite(sessionID string, entry map[string]any) string {
 	candidate := strField(entry, "site")
 	if candidate == "" {
@@ -464,7 +465,7 @@ func (s *Server) SessionSite(sessionID string, entry map[string]any) string {
 		s.mu.Unlock()
 	}
 	if candidate == "" {
-		candidate = strings.TrimSpace(os.Getenv("DIA_SITE"))
+		candidate = strings.TrimSpace(envcompat.Get("SITE"))
 	}
 	candidate = strings.ToLower(strings.TrimSpace(candidate))
 	if candidate == "" {

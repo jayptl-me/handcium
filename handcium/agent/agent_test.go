@@ -150,7 +150,7 @@ func TestInitializeV1AndV2(t *testing.T) {
 		t.Fatalf("protocolVersion = %v", m.Result["protocolVersion"])
 	}
 	info, _ := m.Result["agentInfo"].(map[string]any)
-	if info["name"] != "dia-agent" || info["title"] != "HANDCIUM" || info["version"] != "0.0.3" {
+	if info["name"] != "handcium" || info["title"] != "HANDCIUM" || info["version"] != "0.0.3" {
 		t.Fatalf("agentInfo = %v", info)
 	}
 	if caps, _ := m.Result["agentCapabilities"].(map[string]any); caps["loadSession"] != false {
@@ -164,7 +164,7 @@ func TestInitializeV1AndV2(t *testing.T) {
 		t.Fatalf("v2 reply = %+v", m2)
 	}
 	info2, _ := m2.Result["info"].(map[string]any)
-	if info2["name"] != "dia-agent" || info2["title"] != "HANDCIUM" {
+	if info2["name"] != "handcium" || info2["title"] != "HANDCIUM" {
 		t.Fatalf("v2 info = %v", info2)
 	}
 	if _, ok := m2.Result["capabilities"].(map[string]any)["session"]; !ok {

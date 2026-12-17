@@ -28,6 +28,7 @@ import (
 	"time"
 
 	"github.com/jayptl-me/handcium/internal/bridgecommand"
+	"github.com/jayptl-me/handcium/internal/envcompat"
 	"github.com/jayptl-me/handcium/internal/lease"
 	"github.com/jayptl-me/handcium/internal/sysutil"
 )
@@ -35,8 +36,8 @@ import (
 const serverName = "handcium"
 const serverVersion = "0.1.0"
 
-const instructions = "Controls only pages claimed by this session in Dia. Start with dia_claim or new_page, " +
-	"then list_pages and take_snapshot. End with dia_close_session and check failedToClose and failedToDetach. " +
+const instructions = "Controls only pages claimed by this session in Dia. Start with claim or new_page, " +
+	"then list_pages and take_snapshot. End with close_session and check failedToClose and failedToDetach. " +
 	"Global diagnostics, debugger-free DOM commands and CDP methods outside the scoped allowlist are unavailable."
 
 // Server holds all mutable server state. mu serializes tool execution: Python
@@ -51,8 +52,8 @@ type Server struct {
 	releaseOnExit bool
 
 	bridgeURL   string
-	callTimeout float64 // seconds, DIA_CALL_TIMEOUT
-	fileRoot    string  // directory confining MCP file writes/uploads, DIA_FILE_ROOT
+	callTimeout float64 // seconds, HANDCIUM_CALL_TIMEOUT (legacy DIA_)
+	fileRoot    string  // directory confining MCP file writes/uploads, HANDCIUM_FILE_ROOT (legacy DIA_)
 
 	attachedTab *int64
 	current     *int64
@@ -73,14 +74,14 @@ type Server struct {
 }
 
 func New() *Server {
-	bridgeURL := bridgecommand.BridgeURL("DIA_BRIDGE_URL")
+	bridgeURL := bridgecommand.BridgeURL(envcompat.Names("BRIDGE_URL")...)
 	callTimeout := 60.0
-	if v := os.Getenv("DIA_CALL_TIMEOUT"); v != "" {
+	if v := envcompat.Get("CALL_TIMEOUT"); v != "" {
 		if f, err := strconv.ParseFloat(v, 64); err == nil {
 			callTimeout = f
 		}
 	}
-	fileRoot := strings.TrimSpace(os.Getenv("DIA_FILE_ROOT"))
+	fileRoot := strings.TrimSpace(envcompat.Get("FILE_ROOT"))
 	if fileRoot == "" {
 		fileRoot = defaultFileRoot()
 	}
@@ -226,14 +227,14 @@ func walkUpHandciumRoot(start string) (string, bool) {
 // bridgeToken reads the token per call so a rotation takes effect without a
 // restart; the value is never logged.
 func bridgeToken() string {
-	if v := strings.TrimSpace(os.Getenv("DIA_BRIDGE_TOKEN")); v != "" {
+	if v := strings.TrimSpace(envcompat.Get("BRIDGE_TOKEN")); v != "" {
 		return v
 	}
 	candidates := []string{}
-	if v := strings.TrimSpace(os.Getenv("DIA_BRIDGE_TOKEN_PATH")); v != "" {
+	if v := strings.TrimSpace(envcompat.Get("BRIDGE_TOKEN_PATH")); v != "" {
 		candidates = append(candidates, v)
 	}
-	if v := strings.TrimSpace(os.Getenv("DIA_BRIDGE_TOKEN_FILE")); v != "" {
+	if v := strings.TrimSpace(envcompat.Get("BRIDGE_TOKEN_FILE")); v != "" {
 		candidates = append(candidates, v)
 	}
 	if exe, err := resolvedExecutable(); err == nil {
@@ -304,7 +305,7 @@ func (s *Server) bridge(cmd map[string]any, timeout float64) (map[string]any, er
 	if err != nil {
 		return nil, err
 	}
-	if os.Getenv("DIA_WAKE") == "1" {
+	if envcompat.Get("WAKE") == "1" {
 		if age := s.pollerAge(); age == nil || *age > 10 {
 			wakeDia()
 		}
@@ -403,9 +404,9 @@ func (s *Server) pollerAge() *float64 {
 }
 
 // wakeDia brings Dia forward so Chrome revives the parked service worker.
-// Off unless DIA_WAKE=1, because it takes the owner's screen.
+// Off unless HANDCIUM_WAKE=1 (legacy DIA_WAKE), because it takes the owner's screen.
 func wakeDia() bool {
-	if os.Getenv("DIA_WAKE") != "1" {
+	if envcompat.Get("WAKE") != "1" {
 		return false
 	}
 	if _, err := os.Stat("/Applications/Dia.app"); err != nil {

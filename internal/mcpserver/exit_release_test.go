@@ -55,7 +55,7 @@ func TestRunReleasesLeaseOnTransportClose(t *testing.T) {
 	}
 
 	// Claim a tab so the server arms per-client releaseOnExit.
-	_ = callToolText(t, cs, "dia_claim", map[string]any{"url": "https://example.com/"})
+	_ = callToolText(t, cs, "claim", map[string]any{"url": "https://example.com/"})
 	if got := len(mb.cmdsOfType("release")); got != 0 {
 		t.Fatalf("unexpected early release requests: %d", got)
 	}
@@ -113,7 +113,7 @@ func TestRunReleasesLeaseOnContextCancel(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = cs.Close() })
 
-	_ = callToolText(t, cs, "dia_claim", map[string]any{"url": "https://example.com/"})
+	_ = callToolText(t, cs, "claim", map[string]any{"url": "https://example.com/"})
 
 	cancel()
 

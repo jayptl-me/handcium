@@ -1361,3 +1361,39 @@ func TestHMACRejectsReplayExpiredAndBadSig(t *testing.T) {
 		t.Fatalf("refused_polls = %v, want 1 after bad HMAC poll", health["refused_polls"])
 	}
 }
+
+// The asymmetry bug this unit closes: a machine that exported only
+// HANDCIUM_TOKEN_FILE had the tab driver find its token while the bridge
+// quietly fell back to .bridge-token in the cwd. The bridge must read the same
+// names in the same order as tabdriver.defaultTokenPath.
+func TestDefaultTokenPathHonoursTheNewNames(t *testing.T) {
+	for _, name := range []string{
+		"DIA_BRIDGE_TOKEN_PATH", "DIA_TOKEN_FILE",
+		"HANDCIUM_BRIDGE_TOKEN_PATH", "HANDCIUM_TOKEN_FILE",
+	} {
+		t.Setenv(name, "")
+	}
+
+	// Only the new file name set: this is the failing case on today's code.
+	newFile := filepath.Join(t.TempDir(), "new-token-file")
+	t.Setenv("HANDCIUM_TOKEN_FILE", newFile)
+	if got := DefaultTokenPath(); got != newFile {
+		t.Fatalf("DefaultTokenPath with only HANDCIUM_TOKEN_FILE = %q, want %q", got, newFile)
+	}
+
+	// The legacy file name keeps working when it is the only one set.
+	t.Setenv("HANDCIUM_TOKEN_FILE", "")
+	legacyFile := filepath.Join(t.TempDir(), "legacy-token-file")
+	t.Setenv("DIA_TOKEN_FILE", legacyFile)
+	if got := DefaultTokenPath(); got != legacyFile {
+		t.Fatalf("DefaultTokenPath with only DIA_TOKEN_FILE = %q, want %q", got, legacyFile)
+	}
+
+	// And the new bridge path name, ahead of its legacy spelling.
+	t.Setenv("DIA_TOKEN_FILE", "")
+	newPath := filepath.Join(t.TempDir(), "new-bridge-path")
+	t.Setenv("HANDCIUM_BRIDGE_TOKEN_PATH", newPath)
+	if got := DefaultTokenPath(); got != newPath {
+		t.Fatalf("DefaultTokenPath with only HANDCIUM_BRIDGE_TOKEN_PATH = %q, want %q", got, newPath)
+	}
+}

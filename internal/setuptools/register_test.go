@@ -197,11 +197,11 @@ func TestClaudeWritesWhereClaudeReads(t *testing.T) {
 	}
 	servers, ok := after["mcpServers"].(map[string]any)
 	if !ok {
-		t.Fatalf("Claude Code reads mcpServers.dia, got %s", afterText)
+		t.Fatalf("Claude Code reads mcpServers.handcium, got %s", afterText)
 	}
-	dia, ok := servers["dia"].(map[string]any)
-	if !ok || dia["command"] != cfg.Binary {
-		t.Fatalf("dia entry = %v", servers["dia"])
+	entry, ok := servers["handcium"].(map[string]any)
+	if !ok || entry["command"] != cfg.Binary {
+		t.Fatalf("handcium entry = %v", servers["handcium"])
 	}
 	if _, root := after["dia"]; root {
 		t.Fatal("a root-level dia is invisible to Claude Code - never write one")
@@ -230,9 +230,9 @@ func TestStrayRootDiaIsMigrated(t *testing.T) {
 	}
 	servers := after["mcpServers"].(map[string]any)
 	want := blockStdio(cfg)
-	gotdia, _ := servers["dia"].(map[string]any)
-	if gotdia["command"] != want["command"] || gotdia["type"] != "stdio" {
-		t.Fatalf("dia = %v, want %v", gotdia, want)
+	gotEntry, _ := servers["handcium"].(map[string]any)
+	if gotEntry["command"] != want["command"] || gotEntry["type"] != "stdio" {
+		t.Fatalf("handcium = %v, want %v", gotEntry, want)
 	}
 	if !strings.Contains(afterText, `"theme":"dark"`) || !strings.Contains(afterText, `"editor":"vim"`) {
 		t.Fatalf("other keys survive byte-identically: %s", afterText)
@@ -866,5 +866,175 @@ func TestStrictSpliceJSONPartialParentAndWrap(t *testing.T) {
 	obj, err := parseJSONAny(out)
 	if err != nil || !hasDiaAt(obj, []string{"a", "b", "c"}) {
 		t.Fatalf("wrapped chain missing dia at a.b.c: err=%v out=%s", err, out)
+	}
+}
+
+// legacyClaudeConfig is what an older version wrote: one entry, under the
+// legacy name, where Claude Code reads entries.
+const legacyClaudeConfig = `{"theme":"dark","mcpServers":{"dia":{"type":"stdio",` +
+	`"command":"/old/py","args":["/old/mcp_server.py"]}}}`
+
+func claudeServers(t *testing.T, path string) map[string]any {
+	t.Helper()
+	obj, err := parseJSONAny(mustRead(t, path))
+	if err != nil {
+		t.Fatalf("%s: %v", path, err)
+	}
+	root, ok := obj.(map[string]any)
+	if !ok {
+		t.Fatalf("%s: root is not an object", path)
+	}
+	servers, ok := root["mcpServers"].(map[string]any)
+	if !ok {
+		t.Fatalf("%s: mcpServers missing: %s", path, mustRead(t, path))
+	}
+	return servers
+}
+
+// A config an older version wrote is adopted: the entry is renamed in place,
+// so the file holds one entry and not two, and its own values stay.
+func TestRegisterAdoptsALegacyDiaEntry(t *testing.T) {
+	cfg, _, home := testConfig(t)
+	p := filepath.Join(home, ".claude.json")
+	writeFile(t, p, legacyClaudeConfig)
+
+	if rc := Write(cfg, []string{"claude"}, false, false); rc != 0 {
+		t.Fatalf("rc=%d out=%s", rc, cfg.Out.(*bytes.Buffer).String())
+	}
+	servers := claudeServers(t, p)
+	if _, left := servers["dia"]; left {
+		t.Fatalf("the legacy entry is left behind: %v", servers)
+	}
+	entry, ok := servers["handcium"].(map[string]any)
+	if !ok {
+		t.Fatalf("no handcium entry after register: %v", servers)
+	}
+	if len(servers) != 1 {
+		t.Fatalf("want exactly one entry, got %v", servers)
+	}
+	if entry["command"] != "/old/py" {
+		t.Fatalf("renamed in place keeps the entry's own values, got %v", entry)
+	}
+	if after := mustRead(t, p); !strings.Contains(after, `"theme":"dark"`) {
+		t.Fatalf("other keys survive byte-identically: %s", after)
+	}
+	if out := cfg.Out.(*bytes.Buffer).String(); !strings.Contains(out, "renamed the legacy") {
+		t.Fatalf("the write says what it did:\n%s", out)
+	}
+}
+
+// Register twice leaves exactly one entry: the second run has nothing to do.
+func TestRegisterTwiceLeavesOneEntry(t *testing.T) {
+	cfg, _, home := testConfig(t)
+	p := filepath.Join(home, ".claude.json")
+	writeFile(t, p, legacyClaudeConfig)
+	for run := 1; run <= 2; run++ {
+		cfg.Out = &bytes.Buffer{}
+		if rc := Write(cfg, []string{"claude"}, false, false); rc != 0 {
+			t.Fatalf("run %d: rc=%d out=%s", run, rc, cfg.Out.(*bytes.Buffer).String())
+		}
+		servers := claudeServers(t, p)
+		if len(servers) != 1 {
+			t.Fatalf("run %d leaves %d entries: %v", run, len(servers), servers)
+		}
+		if _, ok := servers["handcium"].(map[string]any); !ok {
+			t.Fatalf("run %d leaves %v, want handcium", run, servers)
+		}
+	}
+}
+
+// A config that already holds the new name is left alone, byte for byte.
+func TestRegisterLeavesAnExistingHandciumEntryAlone(t *testing.T) {
+	cfg, _, home := testConfig(t)
+	p := filepath.Join(home, ".claude.json")
+	initial := `{"theme":"dark","mcpServers":{"handcium":{"type":"stdio",` +
+		`"command":"/already/here","args":["serve"]}}}`
+	writeFile(t, p, initial)
+
+	if rc := Write(cfg, []string{"claude"}, false, false); rc != 0 {
+		t.Fatalf("rc=%d out=%s", rc, cfg.Out.(*bytes.Buffer).String())
+	}
+	if after := mustRead(t, p); after != initial {
+		t.Fatalf("the file must be untouched:\nbefore %s\nafter  %s", initial, after)
+	}
+	if backups, _ := filepath.Glob(p + ".bak-dia-*"); len(backups) != 0 {
+		t.Fatalf("nothing was written, so there is no backup: %v", backups)
+	}
+}
+
+// The name = "dia" list form (vibe's config) is adopted the same way.
+func TestRegisterAdoptsALegacyDiaNameInTOMLArray(t *testing.T) {
+	cfg, _, home := testConfig(t)
+	p := filepath.Join(home, ".vibe", "config.toml")
+	writeFile(t, p, "theme = \"dark\"\n\n[[mcp_servers]]\nname = \"dia\"\n"+
+		"command = \"/old/py\"\nargs = [\"/old/mcp_server.py\"]\n")
+
+	if rc := Write(cfg, []string{"vibe"}, false, true); rc != 0 {
+		t.Fatalf("rc=%d out=%s", rc, cfg.Out.(*bytes.Buffer).String())
+	}
+	if err := Validate("toml-array", mustRead(t, p)); err != nil {
+		t.Fatalf("output must still parse: %v", err)
+	}
+	doc, err := parseTOML(mustRead(t, p))
+	if err != nil {
+		t.Fatal(err)
+	}
+	servers, ok := doc["mcp_servers"].([]any)
+	if !ok || len(servers) != 1 {
+		t.Fatalf("want exactly one mcp_servers element, got %#v", doc["mcp_servers"])
+	}
+	element, ok := servers[0].(map[string]any)
+	if !ok || element["name"] != "handcium" {
+		t.Fatalf("element = %#v, want name = handcium", servers[0])
+	}
+	if element["command"] != "/old/py" {
+		t.Fatalf("renamed in place keeps the element's own values, got %#v", element)
+	}
+}
+
+// The [mcp_servers.dia] map form (codex's config) is adopted too.
+func TestRegisterAdoptsALegacyDiaTableInTOML(t *testing.T) {
+	cfg, _, home := testConfig(t)
+	p := filepath.Join(home, ".codex", "config.toml")
+	writeFile(t, p, "theme = \"dark\"\n\n[mcp_servers.dia]\ncommand = \"/old/py\"\n"+
+		"args = [\"/old/mcp_server.py\"]\n")
+
+	if rc := Write(cfg, []string{"codex"}, false, false); rc != 0 {
+		t.Fatalf("rc=%d out=%s", rc, cfg.Out.(*bytes.Buffer).String())
+	}
+	doc, err := parseTOML(mustRead(t, p))
+	if err != nil {
+		t.Fatal(err)
+	}
+	servers, ok := doc["mcp_servers"].(map[string]any)
+	if !ok || len(servers) != 1 {
+		t.Fatalf("want exactly one mcp_servers table, got %#v", doc["mcp_servers"])
+	}
+	entry, ok := servers["handcium"].(map[string]any)
+	if !ok {
+		t.Fatalf("the table is renamed, not left beside a new one: %#v", servers)
+	}
+	if entry["command"] != "/old/py" {
+		t.Fatalf("renamed in place keeps the table's own values, got %#v", entry)
+	}
+}
+
+// The documented rule holds: a nested or commented "dia" is not the root entry.
+func TestNestedOrCommentedDiaIsNotTheRootEntry(t *testing.T) {
+	if _, _, ok := RootKeySpan(`{"mcpServers":{"dia":{"command":"/x/py"}}}`, "dia"); ok {
+		t.Error("a nested dia is not the root entry")
+	}
+	if _, _, ok := RootKeySpan(`{"dia":{"command":"/x/py"}}`, "dia"); !ok {
+		t.Error("a real root dia must be found")
+	}
+
+	dir := t.TempDir()
+	p := filepath.Join(dir, "opencode.jsonc")
+	writeFile(t, p, "{\n  // \"dia\": {\"command\": \"/x/py\"}, // the old shape\n  \"theme\": \"dark\"\n}\n")
+	if Already(p, []string{"mcp", "servers"}) {
+		t.Error("a commented dia is not an entry the harness reads")
+	}
+	if Already(p, nil) {
+		t.Error("a commented dia is not an entry at any depth")
 	}
 }

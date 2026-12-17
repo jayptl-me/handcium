@@ -21,6 +21,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/jayptl-me/handcium/internal/envcompat"
 	"github.com/jayptl-me/handcium/internal/sysutil"
 	"mvdan.cc/sh/v3/syntax"
 )
@@ -39,11 +40,12 @@ const (
 
 var phoneSent atomic.Int64
 
-// Mode is DIA_HANDS_MODE: safe (read-only verbs), trusted, or dangerous.
+// Mode is HANDCIUM_HANDS_MODE (legacy DIA_HANDS_MODE): safe (read-only
+// verbs), trusted, or dangerous.
 var Mode = envMode()
 
 func envMode() string {
-	m := strings.ToLower(strings.TrimSpace(os.Getenv("DIA_HANDS_MODE")))
+	m := strings.ToLower(strings.TrimSpace(envcompat.Get("HANDS_MODE")))
 	if m == "" {
 		return "safe"
 	}

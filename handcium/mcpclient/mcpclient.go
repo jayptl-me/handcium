@@ -25,7 +25,7 @@ import (
 const Protocol = "2024-11-05"
 
 // ClientInfo identifies this client to servers.
-var ClientInfo = map[string]any{"name": "dia-agent", "version": "0.0.3"}
+var ClientInfo = map[string]any{"name": "handcium", "version": "0.0.3"}
 
 // Error is a server that cannot be reached, or answered with an error.
 type Error struct{ Msg string }

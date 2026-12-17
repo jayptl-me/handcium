@@ -138,7 +138,7 @@ func TestToolsListAndListPages(t *testing.T) {
 	for _, tool := range listed.Tools {
 		names[tool.Name] = true
 	}
-	for _, want := range []string{"list_pages", "take_snapshot", "dia_claim", "dia_close_session", "evaluate_script", "lighthouse_audit"} {
+	for _, want := range []string{"list_pages", "take_snapshot", "claim", "close_session", "evaluate_script", "lighthouse_audit"} {
 		if !names[want] {
 			t.Fatalf("tool %q missing from tools/list (%d tools)", want, len(listed.Tools))
 		}
@@ -220,40 +220,40 @@ func TestDiaCDPAllowlist(t *testing.T) {
 	}
 	for _, method := range blocked {
 		res, err := cs.CallTool(ctx, &mcp.CallToolParams{
-			Name:      "dia_cdp",
+			Name:      "cdp",
 			Arguments: map[string]any{"method": method},
 		})
 		if err != nil {
-			t.Fatalf("dia_cdp(%q) transport error: %v", method, err)
+			t.Fatalf("cdp(%q) transport error: %v", method, err)
 		}
 		if !res.IsError {
-			t.Fatalf("dia_cdp(%q) succeeded, want refusal error", method)
+			t.Fatalf("cdp(%q) succeeded, want refusal error", method)
 		}
 		tc, ok := res.Content[0].(*mcp.TextContent)
 		if !ok {
-			t.Fatalf("dia_cdp(%q) content = %T, want TextContent", method, res.Content[0])
+			t.Fatalf("cdp(%q) content = %T, want TextContent", method, res.Content[0])
 		}
 		if !strings.Contains(tc.Text, "not allowed") || !strings.Contains(tc.Text, method) {
-			t.Fatalf("dia_cdp(%q) error = %q, want refusal naming method", method, tc.Text)
+			t.Fatalf("cdp(%q) error = %q, want refusal naming method", method, tc.Text)
 		}
 	}
 	mu.Lock()
 	gotBlocked := len(cmds)
 	mu.Unlock()
 	if gotBlocked != 0 {
-		t.Fatalf("blocked dia_cdp calls reached bridge: %+v", cmds)
+		t.Fatalf("blocked cdp calls reached bridge: %+v", cmds)
 	}
 
 	// Allowlisted method succeeds and forwards to the bridge.
 	res, err := cs.CallTool(ctx, &mcp.CallToolParams{
-		Name:      "dia_cdp",
+		Name:      "cdp",
 		Arguments: map[string]any{"method": "Page.reload", "params": map[string]any{"ignoreCache": true}},
 	})
 	if err != nil {
-		t.Fatalf("dia_cdp(Page.reload) transport error: %v", err)
+		t.Fatalf("cdp(Page.reload) transport error: %v", err)
 	}
 	if res.IsError {
-		t.Fatalf("dia_cdp(Page.reload) returned error: %+v", res.Content)
+		t.Fatalf("cdp(Page.reload) returned error: %+v", res.Content)
 	}
 	var sawReload bool
 	mu.Lock()
@@ -320,7 +320,7 @@ func TestToolSchemasAndDataToolErrors(t *testing.T) {
 		"list_network_requests": {"pageId", "pageSize", "pageIdx", "types"},
 		"list_console_messages": {"pageId", "pageSize", "pageIdx", "types"},
 		"evaluate_script":       {"pageId", "function", "args", "filePath"},
-		"dia_cdp":               {"method", "params"},
+		"cdp":               {"method", "params"},
 	}
 	for toolName, props := range wantProps {
 		tool, ok := byName[toolName]
@@ -344,46 +344,46 @@ func TestToolSchemasAndDataToolErrors(t *testing.T) {
 	}
 
 	// addDataTool success returns structured content.
-	statusRes, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "dia_status"})
+	statusRes, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "status"})
 	if err != nil {
-		t.Fatalf("dia_status call failed: %v", err)
+		t.Fatalf("status call failed: %v", err)
 	}
 	if statusRes.IsError {
-		t.Fatalf("dia_status returned error: %+v", statusRes.Content)
+		t.Fatalf("status returned error: %+v", statusRes.Content)
 	}
 	if statusRes.StructuredContent == nil {
-		t.Fatalf("dia_status returned nil StructuredContent")
+		t.Fatalf("status returned nil StructuredContent")
 	}
 
 	// Refused tool returns IsError without structured payload.
 	domErrRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
-		Name:      "dia_dom",
+		Name:      "dom",
 		Arguments: map[string]any{"action": "read", "tab_id": 101},
 	})
 	if err != nil {
-		t.Fatalf("dia_dom call failed: %v", err)
+		t.Fatalf("dom call failed: %v", err)
 	}
 	if !domErrRes.IsError {
-		t.Fatalf("dia_dom should return IsError under scoped protocol")
+		t.Fatalf("dom should return IsError under scoped protocol")
 	}
 	if domErrRes.StructuredContent != nil {
-		t.Fatalf("dia_dom error returned non-nil StructuredContent: %#v", domErrRes.StructuredContent)
+		t.Fatalf("dom error returned non-nil StructuredContent: %#v", domErrRes.StructuredContent)
 	}
 
 	// addDataTool error (both refused method and bridge error) must return IsError without structured payload.
 	for _, method := range []string{"Runtime.fail", "Page.reload"} {
 		cdpErrRes, err := cs.CallTool(ctx, &mcp.CallToolParams{
-			Name:      "dia_cdp",
+			Name:      "cdp",
 			Arguments: map[string]any{"method": method},
 		})
 		if err != nil {
-			t.Fatalf("dia_cdp(%s) call failed: %v", method, err)
+			t.Fatalf("cdp(%s) call failed: %v", method, err)
 		}
 		if !cdpErrRes.IsError {
-			t.Fatalf("dia_cdp(%s) should return IsError", method)
+			t.Fatalf("cdp(%s) should return IsError", method)
 		}
 		if cdpErrRes.StructuredContent != nil {
-			t.Fatalf("dia_cdp(%s) error returned non-nil StructuredContent: %#v", method, cdpErrRes.StructuredContent)
+			t.Fatalf("cdp(%s) error returned non-nil StructuredContent: %#v", method, cdpErrRes.StructuredContent)
 		}
 	}
 }
@@ -482,26 +482,26 @@ func TestDiaDetach(t *testing.T) {
 		t.Fatalf("expected attachedTab, current, and uids to be populated before detach")
 	}
 
-	out := callToolText(t, cs, "dia_detach", nil)
+	out := callToolText(t, cs, "detach", nil)
 	if out != "detached" {
-		t.Fatalf("dia_detach = %q, want %q", out, "detached")
+		t.Fatalf("detach = %q, want %q", out, "detached")
 	}
 	if detachCalls != 1 {
 		t.Fatalf("detachCalls = %d, want 1", detachCalls)
 	}
 	if s.attachedTab != nil || s.current != nil || len(s.uids) != 0 {
-		t.Fatalf("state not cleared after dia_detach: attachedTab=%v current=%v uids=%v", s.attachedTab, s.current, s.uids)
+		t.Fatalf("state not cleared after detach: attachedTab=%v current=%v uids=%v", s.attachedTab, s.current, s.uids)
 	}
 
 	// Re-attach and verify bridge failure propagates as IsError while retaining selection.
 	_ = callToolText(t, cs, "take_snapshot", map[string]any{"pageId": 1})
 	failDetach = true
-	errRes, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "dia_detach"})
+	errRes, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "detach"})
 	if err != nil {
-		t.Fatalf("dia_detach error call failed: %v", err)
+		t.Fatalf("detach error call failed: %v", err)
 	}
 	if !errRes.IsError {
-		t.Fatalf("expected dia_detach to return IsError on bridge failure")
+		t.Fatalf("expected detach to return IsError on bridge failure")
 	}
 	if s.attachedTab == nil || *s.attachedTab != 101 {
 		t.Fatalf("failed detach must retain attachedTab=101, got %v", s.attachedTab)

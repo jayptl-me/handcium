@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/jayptl-me/handcium/internal/bridgecommand"
+	"github.com/jayptl-me/handcium/internal/envcompat"
 	"github.com/jayptl-me/handcium/internal/lease"
 )
 
@@ -28,7 +29,8 @@ const (
 	TabWait  = 20 * time.Second
 )
 
-// TokenPath is where the bridge token file lives (DIA_BRIDGE_TOKEN value wins in Token).
+// TokenPath is where the bridge token file lives (the HANDCIUM_BRIDGE_TOKEN
+// value wins in Token; its legacy DIA_ spelling is still read).
 var TokenPath string
 
 const handciumModule = "github.com/jayptl-me/handcium"
@@ -102,12 +104,13 @@ func walkUpHandciumRoot(start string) (string, bool) {
 }
 
 // defaultTokenPath mirrors bridge.DefaultTokenPath: env override
-// (DIA_TOKEN_FILE, then HANDCIUM_TOKEN_FILE, then DIA_BRIDGE_TOKEN_PATH),
-// then walk up from the executable's directory, then walk up from cwd when
-// inside a verified Handcium checkout, else .bridge-token next to the executable.
+// (HANDCIUM_TOKEN_FILE, then its legacy DIA_TOKEN_FILE, then
+// HANDCIUM_BRIDGE_TOKEN_PATH, then its legacy DIA_BRIDGE_TOKEN_PATH), then walk
+// up from the executable's directory, then walk up from cwd when inside a
+// verified Handcium checkout, else .bridge-token next to the executable.
 func defaultTokenPath() string {
-	for _, env := range []string{"DIA_TOKEN_FILE", "HANDCIUM_TOKEN_FILE", "DIA_BRIDGE_TOKEN_PATH"} {
-		if v := os.Getenv(env); v != "" {
+	for _, suffix := range []string{"TOKEN_FILE", "BRIDGE_TOKEN_PATH"} {
+		if v := envcompat.Get(suffix); v != "" {
 			return v
 		}
 	}
@@ -164,13 +167,14 @@ func init() {
 	TokenPath = defaultTokenPath()
 }
 
-// BridgeURL is DIA_BRIDGE, refused unless loopback http: this process sends
-// the bridge token to it, so a non-loopback URL would leak the credential.
+// BridgeURL is HANDCIUM_BRIDGE (legacy DIA_BRIDGE), refused unless loopback
+// http: this process sends the bridge token to it, so a non-loopback URL would
+// leak the credential.
 func BridgeURL() (string, error) {
-	raw := bridgecommand.BridgeURL("DIA_BRIDGE")
+	raw := bridgecommand.BridgeURL(envcompat.Names("BRIDGE")...)
 	scoped, err := lease.ScopedURL(raw)
 	if err != nil {
-		return "", fmt.Errorf("DIA_BRIDGE must be a loopback http origin: %w", err)
+		return "", fmt.Errorf("HANDCIUM_BRIDGE (legacy DIA_BRIDGE) must be a loopback http origin: %w", err)
 	}
 	return strings.TrimSuffix(scoped, lease.ScopedPath), nil
 }
@@ -185,10 +189,10 @@ type TabClosed struct{ Msg string }
 
 func (e *TabClosed) Error() string { return e.Msg }
 
-// Token reads the bridge token: the DIA_BRIDGE_TOKEN value wins (matching
-// mcpserver), then the token file at TokenPath.
+// Token reads the bridge token: the HANDCIUM_BRIDGE_TOKEN value wins (legacy
+// DIA_BRIDGE_TOKEN, matching mcpserver), then the token file at TokenPath.
 func Token() (string, error) {
-	if v := strings.TrimSpace(os.Getenv("DIA_BRIDGE_TOKEN")); v != "" {
+	if v := strings.TrimSpace(envcompat.Get("BRIDGE_TOKEN")); v != "" {
 		return v, nil
 	}
 	return bridgecommand.ReadTokenFile(TokenPath)

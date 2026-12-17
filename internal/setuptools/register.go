@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/jayptl-me/handcium/internal/bridgecommand"
+	"github.com/jayptl-me/handcium/internal/envcompat"
 	"github.com/jayptl-me/handcium/internal/sysutil"
 )
 
@@ -29,7 +30,7 @@ type Config struct {
 	Home   string
 	Binary string
 
-	BridgeURL string // default $DIA_BRIDGE_URL, else http://127.0.0.1:9777
+	BridgeURL string // default $HANDCIUM_BRIDGE_URL (legacy $DIA_BRIDGE_URL), else http://127.0.0.1:9777
 	Out       io.Writer
 	Err       io.Writer
 
@@ -156,7 +157,7 @@ func (c Config) withDefaults() Config {
 		c.Binary = pickBinary(c)
 	}
 	if c.BridgeURL == "" {
-		c.BridgeURL = bridgecommand.BridgeURL("DIA_BRIDGE_URL")
+		c.BridgeURL = bridgecommand.BridgeURL(envcompat.Names("BRIDGE_URL")...)
 	}
 	if c.Out == nil {
 		c.Out = os.Stdout
@@ -633,14 +634,14 @@ func StripRootKey(text, key string) (string, bool) {
 	return text[:start] + text[end:], true
 }
 
-// SpliceTOML appends the dia table (or table-array element) to a TOML config.
+// SpliceTOML appends the entry table (or table-array element) to a TOML config.
 func SpliceTOML(text, key string, block map[string]any, array bool, now time.Time) string {
 	stamp := now.Format("2006-01-02 15:04")
 	var head string
 	if array {
-		head = fmt.Sprintf("\n# dia - written by handcium register, %s\n[[mcp_servers]]\nname = %q\n", stamp, key)
+		head = fmt.Sprintf("\n# %s - written by handcium register, %s\n[[mcp_servers]]\nname = %q\n", key, stamp, key)
 	} else {
-		head = fmt.Sprintf("\n# dia - written by handcium register, %s\n[mcp_servers.%s]\n", stamp, key)
+		head = fmt.Sprintf("\n# %s - written by handcium register, %s\n[mcp_servers.%s]\n", key, stamp, key)
 	}
 	keys := make([]string, 0, len(block))
 	for k := range block {
@@ -657,6 +658,91 @@ func SpliceTOML(text, key string, block map[string]any, array bool, now time.Tim
 		}
 	}
 	return strings.TrimRight(text, "\n") + "\n" + head + scalars.String() + lists.String()
+}
+
+// A harness config holds one relay entry. Older versions wrote the legacy name;
+// this version writes entryName, and adopts a legacy entry by renaming its key
+// in place, so no config ends up holding both.
+const (
+	entryName       = "handcium"
+	entryLegacyName = "dia"
+)
+
+// entryNames is the order entries are read in: what this version writes first,
+// then the name a config written by an older version still holds.
+var entryNames = []string{entryName, entryLegacyName}
+
+// tomlNameLineRe matches one table-array element's own name line, never a
+// commented or nested one.
+var tomlNameLineRe = regexp.MustCompile(`^([ \t]*name[ \t]*=[ \t]*)"([^"\n]*)"([ \t]*)$`)
+
+// adoptLegacyEntry renames a legacy entry to name in place, so a harness reads
+// one entry and not two. Only the key token changes: the entry's own values,
+// and every other byte of the file, stay.
+func adoptLegacyEntry(text, format string, parent []string, name string) (string, bool) {
+	if len(parent) == 0 {
+		return text, false
+	}
+	switch format {
+	case "json", "jsonc":
+		return adoptLegacyJSONKey(text, parent, name)
+	case "toml", "toml-array":
+		return adoptLegacyTOMLKey(text, parent, name)
+	}
+	return text, false
+}
+
+// adoptLegacyJSONKey renames the entry's key inside the object the harness
+// reads. The object is found the way SpliceJSON inserts: by the last name in
+// the parent chain.
+func adoptLegacyJSONKey(text string, parent []string, name string) (string, bool) {
+	anchor := regexp.MustCompile(`"` + regexp.QuoteMeta(parent[len(parent)-1]) + `"\s*:\s*\{`).FindStringIndex(text)
+	if anchor == nil {
+		return text, false
+	}
+	brace := anchor[1] - 1
+	sub := text[brace:]
+	start, _, ok := RootKeySpan(sub, entryLegacyName)
+	if !ok {
+		return text, false
+	}
+	if _, _, has := RootKeySpan(sub, name); has {
+		return text, false
+	}
+	end, err := jsonStringEnd(sub, start)
+	if err != nil {
+		return text, false
+	}
+	return text[:brace+start] + fmt.Sprintf("%q", name) + text[brace+end:], true
+}
+
+// adoptLegacyTOMLKey renames the legacy table with its sub-tables, or the one
+// table-array element whose own name line is the legacy one.
+func adoptLegacyTOMLKey(text string, parent []string, name string) (string, bool) {
+	table := regexp.QuoteMeta(parent[0])
+	header := regexp.MustCompile(`(?m)^([ \t]*\[` + table + `\.)` + entryLegacyName + `(\.|\][ \t]*$)`)
+	if header.MatchString(text) {
+		return header.ReplaceAllString(text, "${1}"+name+"${2}"), true
+	}
+	lines := strings.Split(text, "\n")
+	renamed, inElement := false, false
+	for i, line := range lines {
+		if trimmed := strings.TrimSpace(line); strings.HasPrefix(trimmed, "[") {
+			inElement = trimmed == "[["+parent[0]+"]]"
+			continue
+		}
+		if !inElement {
+			continue
+		}
+		if m := tomlNameLineRe.FindStringSubmatch(line); m != nil && m[2] == entryLegacyName {
+			lines[i] = m[1] + fmt.Sprintf("%q", name) + m[3]
+			renamed = true
+		}
+	}
+	if !renamed {
+		return text, false
+	}
+	return strings.Join(lines, "\n"), true
 }
 
 // WriteWithBackup copies the original beside itself (one backup per run),
@@ -690,6 +776,7 @@ type configWritePlanOptions struct {
 	includeAbsPathsInMissing bool
 	checkUnmergeable         bool
 	spliceJSON               func(text string, parent []string, key string, block map[string]any) (string, error)
+	entryName                string // "" keeps the legacy name
 }
 
 func planConfigWrite(c Config, h Harness, opts configWritePlanOptions) (path, old, newText string, err error) {
@@ -714,20 +801,34 @@ func planConfigWrite(c Config, h Harness, opts configWritePlanOptions) (path, ol
 		return path, "", "", err
 	}
 	old = string(data)
-	if h.Format == "json" || h.Format == "jsonc" {
+	key := opts.entryName
+	if key == "" {
+		key = entryLegacyName
+	}
+	// A config written by an older version is adopted: the legacy key is
+	// renamed in place, so the harness reads one entry and not two.
+	base := old
+	if key != entryLegacyName {
+		if renamed, changed := adoptLegacyEntry(old, h.Format, h.Parent, key); changed {
+			base = renamed
+		}
+	}
+	if base != old {
+		newText = base
+	} else if h.Format == "json" || h.Format == "jsonc" {
 		splicer := opts.spliceJSON
 		if splicer == nil {
 			splicer = SpliceJSON
 		}
-		newText, err = splicer(old, h.Parent, "dia", h.build(c))
+		newText, err = splicer(base, h.Parent, key, h.build(c))
 		if err != nil {
 			return path, old, "", err
 		}
 	} else {
-		newText = SpliceTOML(old, "dia", h.build(c), h.Format == "toml-array", c.Now())
+		newText = SpliceTOML(base, key, h.build(c), h.Format == "toml-array", c.Now())
 	}
 	if h.Format == "json" && len(h.Parent) > 0 {
-		newText, _ = StripRootKey(newText, "dia")
+		newText, _ = StripRootKey(newText, entryLegacyName)
 	}
 	if newText == old {
 		return path, old, old, nil
@@ -742,6 +843,7 @@ func planRegister(c Config, h Harness) (path, old, newText string, err error) {
 	return planConfigWrite(c, h, configWritePlanOptions{
 		includeAbsPathsInMissing: true,
 		spliceJSON:               SpliceJSON,
+		entryName:                entryName,
 	})
 }
 
@@ -763,27 +865,39 @@ func isDiaEntry(m map[string]any, allowType bool) bool {
 	return false
 }
 
+// findDiaIn walks a parsed config for the relay entry. Both names count: a
+// config written by an older version still holds the legacy one.
 func findDiaIn(obj any, opts diaSearchOptions) map[string]any {
+	return findEntryIn(obj, opts, entryNames)
+}
+
+func findEntryIn(obj any, opts diaSearchOptions, names []string) map[string]any {
 	switch o := obj.(type) {
 	case map[string]any:
-		if opts.matchByName && o["name"] == "dia" {
-			switch o["command"].(type) {
-			case string, []any:
-				return o
+		if opts.matchByName {
+			for _, name := range names {
+				if o["name"] == name {
+					switch o["command"].(type) {
+					case string, []any:
+						return o
+					}
+				}
 			}
 		}
-		if dia, ok := o["dia"].(map[string]any); ok && isDiaEntry(dia, opts.allowType) {
-			return dia
+		for _, name := range names {
+			if entry, ok := o[name].(map[string]any); ok && isDiaEntry(entry, opts.allowType) {
+				return entry
+			}
 		}
 		for _, v := range o {
-			if found := findDiaIn(v, opts); found != nil {
+			if found := findEntryIn(v, opts, names); found != nil {
 				return found
 			}
 		}
 	case []any:
 		if opts.walkSlices {
 			for _, v := range o {
-				if found := findDiaIn(v, opts); found != nil {
+				if found := findEntryIn(v, opts, names); found != nil {
 					return found
 				}
 			}
@@ -793,6 +907,10 @@ func findDiaIn(obj any, opts diaSearchOptions) map[string]any {
 }
 
 func lookupDiaAt(obj any, parent []string, allowType bool) map[string]any {
+	return lookupEntryAt(obj, parent, allowType, entryNames)
+}
+
+func lookupEntryAt(obj any, parent []string, allowType bool, names []string) map[string]any {
 	node := obj
 	for _, key := range parent {
 		m, ok := node.(map[string]any)
@@ -805,11 +923,12 @@ func lookupDiaAt(obj any, parent []string, allowType bool) map[string]any {
 	if !ok {
 		return nil
 	}
-	dia, ok := m["dia"].(map[string]any)
-	if !ok || !isDiaEntry(dia, allowType) {
-		return nil
+	for _, name := range names {
+		if entry, ok := m[name].(map[string]any); ok && isDiaEntry(entry, allowType) {
+			return entry
+		}
 	}
-	return dia
+	return nil
 }
 
 func hasDiaAnyDepth(obj any) bool {
@@ -822,11 +941,22 @@ func hasDiaAt(obj any, parent []string) bool {
 
 var tomlServersRe = regexp.MustCompile(`(?m)^\[\[?mcp_servers`)
 
-// Already reports whether the dia entry is really there and the file still
-// parses. A nil parent means the any-depth search; a non-nil parent (even
-// empty) is the exact chain the harness reads. An unreadable file is never
-// "already": that guard saying done is worse than no guard.
+// Already reports whether the relay entry is really there, under either name,
+// and the file still parses. A nil parent means the any-depth search; a
+// non-nil parent (even empty) is the exact chain the harness reads. An
+// unreadable file is never "already": that guard saying done is worse than no
+// guard.
 func Already(path string, parent []string) bool {
+	return alreadyUnder(path, parent, entryNames)
+}
+
+// alreadyNamed answers the same question about one name: a read takes either
+// name, a write takes the one it writes.
+func alreadyNamed(path string, parent []string, name string) bool {
+	return alreadyUnder(path, parent, []string{name})
+}
+
+func alreadyUnder(path string, parent []string, names []string) bool {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return false
@@ -839,9 +969,9 @@ func Already(path string, parent []string) bool {
 			return false
 		}
 		if parent != nil {
-			return hasDiaAt(obj, parent)
+			return lookupEntryAt(obj, parent, false, names) != nil
 		}
-		return hasDiaAnyDepth(obj)
+		return findEntryIn(obj, diaSearchOptions{}, names) != nil
 	}
 	if tomlServersRe.MatchString(text) {
 		doc, err := parseTOML(text)
@@ -850,14 +980,26 @@ func Already(path string, parent []string) bool {
 		}
 		switch servers := doc["mcp_servers"].(type) {
 		case map[string]any:
-			if dia, ok := servers["dia"].(map[string]any); ok {
-				_, has := dia["command"]
-				return has
+			for _, name := range names {
+				entry, ok := servers[name].(map[string]any)
+				if !ok {
+					continue
+				}
+				if _, has := entry["command"]; has {
+					return true
+				}
 			}
 		case []any:
 			for _, s := range servers {
-				if m, ok := s.(map[string]any); ok && m["name"] == "dia" {
-					if _, has := m["command"]; has {
+				m, ok := s.(map[string]any)
+				if !ok {
+					continue
+				}
+				if _, has := m["command"]; !has {
+					continue
+				}
+				for _, name := range names {
+					if m["name"] == name {
 						return true
 					}
 				}
@@ -865,8 +1007,13 @@ func Already(path string, parent []string) bool {
 		}
 		return false
 	}
-	return regexp.MustCompile(`"dia"\s*:`).MatchString(text) ||
-		regexp.MustCompile(`name\s*=\s*"dia"`).MatchString(text)
+	for _, name := range names {
+		if regexp.MustCompile(`"`+regexp.QuoteMeta(name)+`"\s*:`).MatchString(text) ||
+			regexp.MustCompile(`name\s*=\s*"`+regexp.QuoteMeta(name)+`"`).MatchString(text) {
+			return true
+		}
+	}
+	return false
 }
 
 // Verify lists install faults (empty when healthy).
@@ -1220,10 +1367,11 @@ func Write(c Config, keys []string, dry, force bool) int {
 			continue
 		}
 		path, found := Find(c, h)
-		if found && Already(path, h.Parent) {
+		if found && alreadyNamed(path, h.Parent, entryName) {
 			fmt.Fprintf(c.Out, "%s: already registered in %s\n", key, path)
 			continue
 		}
+		adopting := found && alreadyNamed(path, h.Parent, entryLegacyName)
 		path, old, newText, err := planRegister(c, h)
 		if err != nil {
 			fmt.Fprintf(c.Out, "%s: %s\n", key, err)
@@ -1242,6 +1390,10 @@ func Write(c Config, keys []string, dry, force bool) int {
 		}
 		if dry {
 			fmt.Fprintf(c.Out, "%s: would write %s\n", key, path)
+			if adopting {
+				fmt.Fprintf(c.Out, "%s: would rename the legacy %q entry to %q - the harness reads one entry\n",
+					key, entryLegacyName, entryName)
+			}
 			if migrated {
 				fmt.Fprintf(c.Out, "%s: would also remove a stray root-level \"dia\" - "+
 					"this harness reads it under %s\n", key, strings.Join(h.Parent, "."))
@@ -1258,6 +1410,10 @@ func Write(c Config, keys []string, dry, force bool) int {
 			continue
 		}
 		fmt.Fprintf(c.Out, "%s: registered in %s (backup %s)\n", key, path, filepath.Base(bak))
+		if adopting {
+			fmt.Fprintf(c.Out, "%s: renamed the legacy %q entry to %q in place - not duplicated\n",
+				key, entryLegacyName, entryName)
+		}
 		if migrated {
 			fmt.Fprintf(c.Out, "%s: removed a stray root-level \"dia\" - "+
 				"this harness reads it under %s\n", key, strings.Join(h.Parent, "."))

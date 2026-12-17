@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/jayptl-me/handcium/internal/bridgecommand"
+	"github.com/jayptl-me/handcium/internal/envcompat"
 	"github.com/jayptl-me/handcium/internal/lease"
 	"github.com/jayptl-me/handcium/internal/sysutil"
 )
@@ -49,10 +50,11 @@ type CannotRun struct {
 
 func (e *CannotRun) Error() string { return e.Line }
 
-// TokenPath is $DIA_BRIDGE_TOKEN_PATH, else .bridge-token at the root.
+// TokenPath is $HANDCIUM_BRIDGE_TOKEN_PATH (legacy $DIA_BRIDGE_TOKEN_PATH),
+// else .bridge-token at the root.
 func TokenPath(c Config) string {
 	return bridgecommand.TokenPath(bridgecommand.TokenPathOptions{
-		EnvVars:  []string{"DIA_BRIDGE_TOKEN_PATH"},
+		EnvVars:  envcompat.Names("BRIDGE_TOKEN_PATH"),
 		Fallback: filepath.Join(c.withDefaults().Root, bridgecommand.DefaultTokenFile),
 	})
 }
@@ -518,6 +520,12 @@ func runChecks(c Config, results *[]bool) (stop *CannotRun) {
 			"expression": "fetch('/?dia-body=1',{cache:'no-store'}).then(r=>r.status)", "awaitPromise": true},
 			40*time.Second)
 		c.Sleep(time.Second)
+		// network and body follow the worker's legacy selection, and a scoped
+		// attach deliberately leaves that alone (background.js:206, :249), so
+		// without this the probe is read from the session that never saw it and
+		// Network.getResponseBody answers -32000 (measured 17 Dec 2026). Our own
+		// tab is owned, so naming it here is allowed and moves only the reader.
+		call(map[string]any{"type": "attach", "tabId": ownTab}, 20*time.Second)
 		ownRes := defaultCall(map[string]any{"type": "network", "limit": 20})
 		ownReqs, _ := resultMap(ownRes)["requests"].([]any)
 		var ownProbe []map[string]any

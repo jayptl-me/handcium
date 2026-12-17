@@ -13,7 +13,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-// registerRest adds the network, console, dialog, emulation and dia_* tools.
+// registerRest adds the network, console, dialog, emulation and the scoped browser tools.
 func (s *Server) registerRest(srv *mcp.Server) {
 	// Fail before usePage can focus or attach a tab. These buffers belong to
 	// the whole worker, not to this caller.
@@ -37,18 +37,18 @@ func (s *Server) registerRest(srv *mcp.Server) {
 			"chrome-devtools-mcp with Chrome, or `npx lighthouse` against the URL"},
 		{"performance_start_trace", "Start a performance trace. Not available on Dia.",
 			"Trace collection needs the browser-level Tracing domain, which the extension cannot reach.",
-			"dia_cdp or DevTools open on that tab"},
+			"cdp or DevTools open on that tab"},
 		{"performance_stop_trace", "Stop a performance trace. Not available on Dia.",
 			"No trace can be started without the Tracing domain.",
-			"dia_cdp or DevTools open on that tab"},
+			"cdp or DevTools open on that tab"},
 		{"performance_analyze_insight", "Explain one performance insight. Not available on Dia.",
 			"There is no trace to analyse when driving Dia.",
 			"the Chrome DevTools Performance panel"},
 		{"screencast_start", "Record the page as video. Not available on Dia.",
 			"Frame streaming needs continuous events from the tab beyond the extension bridge.",
-			"dia_screenshot in a loop, or QuickTime screen recording"},
+			"take_screenshot in a loop, or QuickTime screen recording"},
 		{"screencast_stop", "Stop a screencast. Not available on Dia.",
-			"No screencast can be started.", "dia_screenshot"},
+			"No screencast can be started.", "take_screenshot"},
 		{"take_heapsnapshot", "Capture a JS heap snapshot. Not available on Dia.",
 			"The heap profiler streams chunks over browser-level events the bridge does not carry (it also fails on Dia when using chrome-devtools-mcp directly).",
 			"the Chrome DevTools Memory panel"},
@@ -62,7 +62,7 @@ func (s *Server) registerRest(srv *mcp.Server) {
 	}
 
 	// Extras beyond the chrome-devtools-mcp surface.
-	addDataTool(srv, s, "dia_status", "Diagnostics: this session’s attachment, pages and worker capability.\n\nNot part of chrome-devtools-mcp; useful when something looks wrong.",
+	addDataTool(srv, s, "status", "Diagnostics: this session’s attachment, pages and worker capability.\n\nNot part of chrome-devtools-mcp; useful when something looks wrong.",
 		func(_ struct{}) (map[string]any, error) {
 			resAny, err := s.call(map[string]any{"type": "status"}, 20)
 			if err != nil {
@@ -88,20 +88,20 @@ func (s *Server) registerRest(srv *mcp.Server) {
 			}, nil
 		})
 
-	addTextTool(srv, s, "dia_detach", "Detach only this session's attached tab. If none is selected, do nothing.",
+	addTextTool(srv, s, "detach", "Detach only this session's attached tab. If none is selected, do nothing.",
 		func(_ struct{}) (string, error) { return s.callDetachLocked() })
 
-	mcp.AddTool(srv, &mcp.Tool{Name: "dia_dom", Description: "Unavailable: the scoped browser protocol does not support direct DOM commands."}, refuseGlobal[domIn])
+	mcp.AddTool(srv, &mcp.Tool{Name: "dom", Description: "Unavailable: the scoped browser protocol does not support direct DOM commands."}, refuseGlobal[domIn])
 
-	addDataTool(srv, s, "dia_claim", "Open a session-owned tab in a managed window, or attach to a specific tab already owned by this session. Finish with dia_close_session.", s.claim)
+	addDataTool(srv, s, "claim", "Open a session-owned tab in a managed window, or attach to a specific tab already owned by this session. Finish with close_session.", s.claim)
 
-	addDataTool(srv, s, "dia_release", "Release only this session's tabs. Return closed, detached, failedToClose, failedToDetach and unattributed IDs. Recovered tabs are not eligible. Check the failure lists before assuming cleanup completed.",
+	addDataTool(srv, s, "release", "Release only this session's tabs. Return closed, detached, failedToClose, failedToDetach and unattributed IDs. Recovered tabs are not eligible. Check the failure lists before assuming cleanup completed.",
 		func(in releaseIn) (map[string]any, error) { return s.release(in.IncludeRecovered) })
 
-	addDataTool(srv, s, "dia_close_session", "Release this session's tabs once. The worker handles detach and returns the complete cleanup receipt, including any failures or retained window.",
+	addDataTool(srv, s, "close_session", "Release this session's tabs once. The worker handles detach and returns the complete cleanup receipt, including any failures or retained window.",
 		func(_ struct{}) (map[string]any, error) { return s.release(false) })
 
-	addDataTool(srv, s, "dia_cdp", "Send an allowed Input or Page.reload command to this session’s selected page. Other CDP methods are refused.",
+	addDataTool(srv, s, "cdp", "Send an allowed Input or Page.reload command to this session’s selected page. Other CDP methods are refused.",
 		func(in cdpIn) (map[string]any, error) {
 			if err := cdpMethodRefusal(in.Method); err != nil {
 				return nil, err
@@ -147,7 +147,7 @@ func cdpMethodRefusal(method string) error {
 	if allowedCDPMethods[method] {
 		return nil
 	}
-	return fmt.Errorf("%w: CDP method %q is not allowed; only allowlisted tab-scoped methods may be called via dia_cdp", errUnscopedTool, method)
+	return fmt.Errorf("%w: CDP method %q is not allowed; only allowlisted tab-scoped methods may be called via cdp", errUnscopedTool, method)
 }
 
 type netListIn struct {
@@ -214,7 +214,7 @@ type cssIn struct {
 type uploadIn struct {
 	PageID   *int64 `json:"pageId,omitempty" jsonschema:"Page holding the input"`
 	UID      string `json:"uid,omitempty" jsonschema:"Element uid of the file input"`
-	FilePath string `json:"filePath,omitempty" jsonschema:"Path to a regular file inside the server file root (DIA_FILE_ROOT)"`
+	FilePath string `json:"filePath,omitempty" jsonschema:"Path to a regular file inside the server file root (HANDCIUM_FILE_ROOT, legacy DIA_FILE_ROOT)"`
 }
 
 type unsupportedIn struct {
@@ -228,7 +228,7 @@ type unsupportedIn struct {
 
 type domIn struct {
 	Action  string         `json:"action" jsonschema:"One of read, click, fill, key, scroll, collect, open_chat, search, type, send"`
-	TabID   int64          `json:"tab_id" jsonschema:"The tab to drive (from dia_list_tabs / list_pages)"`
+	TabID   int64          `json:"tab_id" jsonschema:"The tab to drive (from list_pages)"`
 	Args    map[string]any `json:"args,omitempty" jsonschema:"The action's arguments"`
 	Timeout float64        `json:"timeout,omitempty" jsonschema:"Seconds to wait for the answer"`
 }

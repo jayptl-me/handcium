@@ -1155,3 +1155,19 @@ func TestHealthSendsTokenHeader(t *testing.T) {
 		t.Fatalf("x-bridge-token = %q, want health-secret", gotToken)
 	}
 }
+
+// The read-old / write-new contract: a machine that exports only the new name
+// must find its token, and the new name must win when both are set.
+func TestDefaultTokenPathHonoursTheNewName(t *testing.T) {
+	newPath := filepath.Join(t.TempDir(), "new-token")
+	t.Setenv("DIA_TOKEN_FILE", "")
+	t.Setenv("DIA_BRIDGE_TOKEN_PATH", "")
+	t.Setenv("HANDCIUM_TOKEN_FILE", newPath)
+	if got := defaultTokenPath(); got != newPath {
+		t.Fatalf("HANDCIUM_TOKEN_FILE: got %q want %q", got, newPath)
+	}
+	t.Setenv("DIA_TOKEN_FILE", filepath.Join(t.TempDir(), "legacy-token"))
+	if got := defaultTokenPath(); got != newPath {
+		t.Fatalf("HANDCIUM_TOKEN_FILE must win over DIA_TOKEN_FILE: got %q want %q", got, newPath)
+	}
+}

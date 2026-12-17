@@ -22,9 +22,9 @@ const SAMPLE: Record<string, any> = {
   upload_file: { uid: "1_1", filePath: "/tmp/x.txt" }, handle_dialog: { action: "dismiss", promptText: "p" },
   wait_for: { text: ["hi"], timeout: 1500 }, evaluate_script: { function: "() => 1" }, get_css_styles: { uid: "1_1" },
   list_network_requests: {}, get_network_request: {}, list_console_messages: {}, get_console_message: { msgid: 1 },
-  emulate: { viewport: "800x600", colorScheme: "dark" }, resize_page: {}, dia_status: {}, dia_detach: {},
-  dia_cdp: { method: "Page.reload", params: { ignoreCache: true } }, dia_claim: { url: "https://claim.test/" },
-  dia_release: {}, dia_close_session: {}, dia_dom: { action: "read", tab_id: 101 },
+  emulate: { viewport: "800x600", colorScheme: "dark" }, resize_page: {}, status: {}, detach: {},
+  cdp: { method: "Page.reload", params: { ignoreCache: true } }, claim: { url: "https://claim.test/" },
+  release: {}, close_session: {}, dom: { action: "read", tab_id: 101 },
   lighthouse_audit: {}, performance_start_trace: {}, performance_stop_trace: {}, performance_analyze_insight: {},
   screencast_start: {}, screencast_stop: {}, take_heapsnapshot: {},
 };
@@ -102,7 +102,7 @@ for (const v of ["3", "6", undefined]) {
     const r = new Rig();
     const s = await r.server({ DIA_BRIDGE_URL: `http://127.0.0.1:${fake.port}`, ...(v ? { DIA_CALL_TIMEOUT: v } : {}) });
     await s.call("list_pages", {}); await s.call("wait_for", { text: ["x"], timeout: 4000 });
-    await s.call("dia_dom", { action: "read", tab_id: 7, timeout: 9 });
+    await s.call("dom", { action: "read", tab_id: 7, timeout: 9 });
     await s.close();
     out(`P4b fakebridge call_timeout=${v ?? "unset"}`, seen.map((x) => ({ p: x.path, m: x.method, t: x.body?.timeout, type: x.body?.cmd?.type, cmdTimeout: x.body?.cmd?.timeout, hdrs: x.hdrs })));
     await r.stop().catch(() => {});

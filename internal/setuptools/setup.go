@@ -198,8 +198,8 @@ func diaEntryAnywhere(path, format string) map[string]any {
 	return findDia(obj)
 }
 
-// entryAt is the dia entry where the harness actually reads it, or nil.
-// A stray root-level "dia" does not count: the harness reads parent.dia.
+// entryAt is our entry (either name) where the harness actually reads it, or
+// nil. A stray root-level "dia" does not count: the harness reads parent.dia.
 func entryAt(path, format string, parent []string) map[string]any {
 	obj, ok := readParsedConfig(path, format)
 	if !ok {
@@ -218,16 +218,18 @@ func entryAt(path, format string, parent []string) map[string]any {
 		if !ok {
 			return nil
 		}
-		for _, elem := range arr {
-			m, ok := elem.(map[string]any)
-			if !ok || m["name"] != "dia" {
-				continue
-			}
-			if _, has := m["command"]; has {
-				return m
-			}
-			if _, has := m["type"]; has {
-				return m
+		for _, name := range entryNames {
+			for _, elem := range arr {
+				m, ok := elem.(map[string]any)
+				if !ok || m["name"] != name {
+					continue
+				}
+				if _, has := m["command"]; has {
+					return m
+				}
+				if _, has := m["type"]; has {
+					return m
+				}
 			}
 		}
 		return nil
@@ -341,20 +343,27 @@ func spliceSetupJSON(text string, parent []string, key string, block map[string]
 	return insertAfterBrace(text, firstBrace+1, full[1:len(full)-1], "  "), nil
 }
 
-var diaObjectRe = regexp.MustCompile(`"dia"\s*:\s*\{`)
+// entryObjectRe matches one entry name as a JSON key holding an object.
+func entryObjectRe(name string) *regexp.Regexp {
+	return regexp.MustCompile(`"` + regexp.QuoteMeta(name) + `"\s*:\s*\{`)
+}
 
-// jsonSpan returns the dia object's offsets: its { to the matching }.
+// jsonSpan returns our entry object's offsets: its { to the matching }.
+// Both names count, the one this version writes first.
 func jsonSpan(text string) (int, int, bool) {
-	loc := diaObjectRe.FindStringIndex(text)
-	if loc == nil {
-		return 0, 0, false
+	for _, name := range entryNames {
+		loc := entryObjectRe(name).FindStringIndex(text)
+		if loc == nil {
+			continue
+		}
+		start := loc[1] - 1
+		end, err := jsonValueEnd(text, start)
+		if err != nil {
+			continue
+		}
+		return start, end, true
 	}
-	start := loc[1] - 1
-	end, err := jsonValueEnd(text, start)
-	if err != nil {
-		return 0, 0, false
-	}
-	return start, end, true
+	return 0, 0, false
 }
 
 type tomlSection struct {
@@ -402,8 +411,9 @@ func tomlSectionHasName(body, want string) bool {
 	return false
 }
 
-// tomlSpan returns the [mcp_servers.dia] table's (or matching [[mcp_servers]]
-// entry's) offsets to the next real table header.
+// tomlSpan returns the [mcp_servers.<name>] table's (or matching
+// [[mcp_servers]] entry's) offsets to the next real table header. Both names
+// count, the one this version writes first.
 func tomlSpan(text string) (int, int, bool) {
 	var sections []tomlSection
 	atLineStart := true
@@ -550,17 +560,19 @@ func tomlSpan(text string) (int, int, bool) {
 		}
 	}
 
-	for idx, sec := range sections {
-		end := len(text)
-		if idx+1 < len(sections) {
-			end = sections[idx+1].start
-		}
-		if !sec.isArray && len(sec.segs) == 2 && sec.segs[0] == "mcp_servers" && sec.segs[1] == "dia" {
-			return sec.start, end, true
-		}
-		if sec.isArray && len(sec.segs) == 1 && sec.segs[0] == "mcp_servers" {
-			if tomlSectionHasName(text[sec.headerEnd:end], "dia") {
+	for _, name := range entryNames {
+		for idx, sec := range sections {
+			end := len(text)
+			if idx+1 < len(sections) {
+				end = sections[idx+1].start
+			}
+			if !sec.isArray && len(sec.segs) == 2 && sec.segs[0] == "mcp_servers" && sec.segs[1] == name {
 				return sec.start, end, true
+			}
+			if sec.isArray && len(sec.segs) == 1 && sec.segs[0] == "mcp_servers" {
+				if tomlSectionHasName(text[sec.headerEnd:end], name) {
+					return sec.start, end, true
+				}
 			}
 		}
 	}
@@ -804,7 +816,7 @@ func humanStep(c Config) {
 	fmt.Fprintln(c.Out)
 	fmt.Fprintf(c.Out, "  1. Open your browser's extensions page (chrome://extensions), turn on Developer mode,\n")
 	fmt.Fprintf(c.Out, "     click Load unpacked, and choose:  %s\n", ext)
-	fmt.Fprintf(c.Out, "  2. Say `dia_status` (or `%s register --doctor`) in a new agent session.\n", c.Binary)
+	fmt.Fprintf(c.Out, "  2. Say `status` (or `%s register --doctor`) in a new agent session.\n", c.Binary)
 	fmt.Fprintln(c.Out)
 	fmt.Fprintln(c.Out, "If you made the token just now and the extension was already loaded, press Reload on its card.")
 }

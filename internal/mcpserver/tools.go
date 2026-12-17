@@ -215,7 +215,7 @@ type navigateIn struct {
 type snapshotIn struct {
 	PageID   *int64  `json:"pageId,omitempty" jsonschema:"Page to snapshot. Defaults to the selected page"`
 	Verbose  bool    `json:"verbose,omitempty" jsonschema:"Include every element, not just named ones"`
-	FilePath *string `json:"filePath,omitempty" jsonschema:"Path inside the server file root (DIA_FILE_ROOT) to write the snapshot to (must not already exist)"`
+	FilePath *string `json:"filePath,omitempty" jsonschema:"Path inside the server file root (HANDCIUM_FILE_ROOT, legacy DIA_FILE_ROOT) to write the snapshot to (must not already exist)"`
 }
 
 type clickIn struct {
@@ -273,7 +273,7 @@ type evaluateIn struct {
 	PageID   *int64  `json:"pageId,omitempty" jsonschema:"Page to evaluate in"`
 	Function string  `json:"function,omitempty" jsonschema:"Function to call, for example () => document.title"`
 	Args     []any   `json:"args,omitempty" jsonschema:"Arguments as plain JSON values"`
-	FilePath *string `json:"filePath,omitempty" jsonschema:"Path inside the server file root (DIA_FILE_ROOT) to write the JSON result to instead of returning it (must not already exist)"`
+	FilePath *string `json:"filePath,omitempty" jsonschema:"Path inside the server file root (HANDCIUM_FILE_ROOT, legacy DIA_FILE_ROOT) to write the JSON result to instead of returning it (must not already exist)"`
 }
 
 type screenshotIn struct {
@@ -282,7 +282,7 @@ type screenshotIn struct {
 	Quality  *int64  `json:"quality,omitempty" jsonschema:"Compression quality for jpeg and webp"`
 	UID      *string `json:"uid,omitempty" jsonschema:"Capture only this element"`
 	FullPage bool    `json:"fullPage,omitempty" jsonschema:"Capture the whole scrollable page"`
-	FilePath *string `json:"filePath,omitempty" jsonschema:"Path inside the server file root (DIA_FILE_ROOT) to save the image to instead of returning it inline (must not already exist)"`
+	FilePath *string `json:"filePath,omitempty" jsonschema:"Path inside the server file root (HANDCIUM_FILE_ROOT, legacy DIA_FILE_ROOT) to save the image to instead of returning it inline (must not already exist)"`
 }
 
 func validateWebURL(raw string) (string, error) {
