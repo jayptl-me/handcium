@@ -245,6 +245,36 @@ func TestClientIgnoresProxyAndCarriesToken(t *testing.T) {
 	}
 }
 
+func TestClientRefusesRedirects(t *testing.T) {
+	targetHit := false
+	var leakedToken string
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetHit = true
+		leakedToken = r.Header.Get(TokenHeader)
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}))
+	defer target.Close()
+
+	redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+"/steal", http.StatusFound)
+	}))
+	defer redirector.Close()
+
+	req, err := NewRequestWithToken(http.MethodPost, redirector.URL+"/request",
+		strings.NewReader(`{"cmd":{"type":"status"}}`), "secret-token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := Client().Do(req)
+	if err == nil {
+		resp.Body.Close()
+		t.Fatal("expected error when server returns HTTP 302 redirect")
+	}
+	if targetHit {
+		t.Fatalf("redirect target was contacted (leaked token: %q)", leakedToken)
+	}
+}
+
 func TestClientWithTimeout(t *testing.T) {
 	c := ClientWithTimeout(4 * time.Second)
 	if c.Timeout != 4*time.Second {
@@ -454,4 +484,171 @@ func TestProbeHealth(t *testing.T) {
 			t.Fatalf("PollDiagnosis = %q", said)
 		}
 	})
+	t.Run("attaches optional x-bridge-token header", func(t *testing.T) {
+		var seenToken string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			seenToken = r.Header.Get(TokenHeader)
+			_, _ = io.WriteString(w, `{"ok":true}`)
+		}))
+		defer srv.Close()
+
+		res := ProbeHealth(context.Background(), Client(), srv.URL+"/health", "probe-secret")
+		if res.Status != HealthOK || seenToken != "probe-secret" {
+			t.Fatalf("got status=%v token=%q, want HealthOK and probe-secret", res.Status, seenToken)
+		}
+	})
+
+}
+
+func TestBridgeURL(t *testing.T) {
+	t.Setenv("TEST_BRIDGE_A", "")
+	t.Setenv("TEST_BRIDGE_B", "")
+
+	if got := BridgeURL(); got != DefaultBridgeURL {
+		t.Fatalf("BridgeURL() = %q, want %q", got, DefaultBridgeURL)
+	}
+	if got := BridgeURL("TEST_BRIDGE_A", "TEST_BRIDGE_B"); got != DefaultBridgeURL {
+		t.Fatalf("BridgeURL(unset) = %q, want %q", got, DefaultBridgeURL)
+	}
+
+	t.Setenv("TEST_BRIDGE_B", "http://127.0.0.1:9888")
+	if got := BridgeURL("TEST_BRIDGE_A", "TEST_BRIDGE_B"); got != "http://127.0.0.1:9888" {
+		t.Fatalf("BridgeURL(second set) = %q, want http://127.0.0.1:9888", got)
+	}
+
+	t.Setenv("TEST_BRIDGE_A", "http://localhost:9999")
+	if got := BridgeURL("TEST_BRIDGE_A", "TEST_BRIDGE_B"); got != "http://localhost:9999" {
+		t.Fatalf("BridgeURL(first wins) = %q, want http://localhost:9999", got)
+	}
+}
+
+func TestTokenPath(t *testing.T) {
+	t.Run("env var precedence wins over walk-up and fallback", func(t *testing.T) {
+		t.Setenv("TEST_TOK_1", "")
+		t.Setenv("TEST_TOK_2", "/tmp/second-token")
+
+		got := TokenPath(TokenPathOptions{
+			EnvVars:  []string{"TEST_TOK_1", "TEST_TOK_2"},
+			WalkUp:   true,
+			Fallback: "/tmp/fallback-token",
+		})
+		if got != "/tmp/second-token" {
+			t.Fatalf("TokenPath = %q, want /tmp/second-token", got)
+		}
+
+		t.Setenv("TEST_TOK_1", "/tmp/first-token")
+		got = TokenPath(TokenPathOptions{
+			EnvVars:  []string{"TEST_TOK_1", "TEST_TOK_2"},
+			WalkUp:   true,
+			Fallback: "/tmp/fallback-token",
+		})
+		if got != "/tmp/first-token" {
+			t.Fatalf("TokenPath = %q, want /tmp/first-token", got)
+		}
+	})
+
+	t.Run("walk-up finds ancestor .bridge-token from deeply nested cwd", func(t *testing.T) {
+		root := t.TempDir()
+		tokenFile := filepath.Join(root, DefaultTokenFile)
+		if err := os.WriteFile(tokenFile, []byte("nested-tok\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		nested := filepath.Join(root, "a", "b", "c", "d")
+		if err := os.MkdirAll(nested, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		origWD, err := os.Getwd()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chdir(origWD) })
+		if err := os.Chdir(nested); err != nil {
+			t.Fatal(err)
+		}
+
+		got := TokenPath(TokenPathOptions{
+			EnvVars: []string{"TEST_UNSET_TOKEN_ENV"},
+			WalkUp:  true,
+		})
+		wantReal, err := filepath.EvalSymlinks(tokenFile)
+		if err != nil {
+			wantReal = tokenFile
+		}
+		gotReal, err := filepath.EvalSymlinks(got)
+		if err != nil {
+			gotReal = got
+		}
+		if gotReal != wantReal {
+			t.Fatalf("TokenPath walk-up = %q, want %q", got, tokenFile)
+		}
+	})
+
+	t.Run("explicit fallback used when walk-up disabled and env unset", func(t *testing.T) {
+		t.Setenv("TEST_UNSET_TOKEN_ENV", "")
+		got := TokenPath(TokenPathOptions{
+			EnvVars:  []string{"TEST_UNSET_TOKEN_ENV"},
+			WalkUp:   false,
+			Fallback: "/custom/root/.bridge-token",
+		})
+		if got != "/custom/root/.bridge-token" {
+			t.Fatalf("TokenPath fallback = %q, want /custom/root/.bridge-token", got)
+		}
+	})
+
+	t.Run("default fallback ends in .bridge-token when nothing matches", func(t *testing.T) {
+		empty := t.TempDir()
+		origWD, err := os.Getwd()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chdir(origWD) })
+		if err := os.Chdir(empty); err != nil {
+			t.Fatal(err)
+		}
+
+		got := TokenPath(TokenPathOptions{WalkUp: false})
+		if !strings.HasSuffix(got, DefaultTokenFile) {
+			t.Fatalf("TokenPath default fallback = %q, want suffix %q", got, DefaultTokenFile)
+		}
+	})
+}
+
+func TestReadTokenFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, DefaultTokenFile)
+	if err := os.WriteFile(path, []byte("  secret-value-123 \r\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := ReadTokenFile(path)
+	if err != nil {
+		t.Fatalf("ReadTokenFile(%q) error = %v", path, err)
+	}
+	if got != "secret-value-123" {
+		t.Fatalf("ReadTokenFile(%q) = %q, want %q", path, got, "secret-value-123")
+	}
+
+	// Relative path works too.
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+	if err := os.Chdir(dir); err != nil {
+		t.Fatal(err)
+	}
+	got, err = ReadTokenFile(DefaultTokenFile)
+	if err != nil || got != "secret-value-123" {
+		t.Fatalf("ReadTokenFile(relative) = (%q, %v), want (%q, nil)", got, err, "secret-value-123")
+	}
+
+	// Missing file returns error.
+	if _, err := ReadTokenFile(filepath.Join(dir, "missing")); err == nil {
+		t.Fatal("ReadTokenFile(missing) = nil error, want non-nil")
+	}
+
+	// Empty path returns error.
+	if _, err := ReadTokenFile(""); err == nil {
+		t.Fatal("ReadTokenFile(\"\") = nil error, want non-nil")
+	}
 }

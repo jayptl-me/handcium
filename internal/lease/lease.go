@@ -192,6 +192,9 @@ var (
 // returns true when this call armed it. register may be nil, in which case
 // RunExit is the only trigger; tests pass a recording register.
 func Arm(fn func(), register func(func())) bool {
+	if fn == nil {
+		return false
+	}
 	armMu.Lock()
 	if armed {
 		armMu.Unlock()
@@ -229,4 +232,12 @@ func RunExit() {
 	}
 	defer func() { _ = recover() }()
 	fn()
+}
+
+// ResetForTest clears armed exit state for offline tests.
+func ResetForTest() {
+	armMu.Lock()
+	armed = false
+	exitFn = nil
+	armMu.Unlock()
 }

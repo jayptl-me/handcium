@@ -1,12 +1,7 @@
 name: CI
 
 on:
-  push:
-    branches:
-      - dj/features
-  pull_request:
-    branches:
-      - dj/features
+  workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}

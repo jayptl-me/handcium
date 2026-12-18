@@ -1031,18 +1031,18 @@ func TestWaitBridgeAsleepUnreadableCancelAndTimeout(t *testing.T) {
 // ---- Commit 4: Offline lifecycle tests & ReceiptDir -------------------------
 
 type fakeDriver struct {
-	mu           sync.Mutex
-	ensureWinID  int
-	ensureErr    error
-	claimTabs    []Tab
-	claimErrs    []error
-	claimWinIDs  []int
-	activated    []int
-	attachTab    Tab
-	attachErr    error
-	closedTabs   []int
-	tidyCalls    int
-	tidyErr      error
+	mu          sync.Mutex
+	ensureWinID int
+	ensureErr   error
+	claimTabs   []Tab
+	claimErrs   []error
+	claimWinIDs []int
+	activated   []int
+	attachTab   Tab
+	attachErr   error
+	closedTabs  []int
+	tidyCalls   int
+	tidyErr     error
 }
 
 func (d *fakeDriver) EnsureWindow(_ context.Context) (int, error) {
@@ -1388,9 +1388,9 @@ func TestAskLifecycleAndReceipts(t *testing.T) {
 	pacer.blockedMsg = ""
 	pacer.limitResult = true
 	tab := &fakeTab{
-		id:      33,
-		types:   []string{`{"ok":true,"draft":"hello ask"}`},
-		sends:   []string{`{"ok":true}`},
+		id:    33,
+		types: []string{`{"ok":true,"draft":"hello ask"}`},
+		sends: []string{`{"ok":true}`},
 		samples: []string{
 			`{"composer":true,"stop":false,"assistants":1,"url":"https://chatgpt.com/c/abc12345","text":"old"}`, // Settled before send
 			`{"composer":true,"stop":true,"assistants":1,"url":"https://chatgpt.com/c/abc12345","text":"old"}`,  // confirmSent

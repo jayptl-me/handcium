@@ -6,8 +6,11 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
+
+	"github.com/jayptl-me/handcium/internal/sysutil"
 )
 
 const setupTotal = 4
@@ -41,7 +44,7 @@ func TokenState(c Config) string {
 }
 
 func binaryStep(c Config, dry bool) bool {
-	if fileExists(c.Binary) {
+	if regularFileExists(c.Binary) {
 		say(c, 1, fmt.Sprintf("binary          already there: %s", c.Binary))
 		return true
 	}
@@ -131,9 +134,23 @@ func unmergeableWhy(path, format string, parent []string) string {
 	if !isMap {
 		return fmt.Sprintf("its top level is a %s, not an object", pythonTypeName(obj))
 	}
-	for _, key := range parent {
+	for i, key := range parent {
 		next, present := node[key]
 		if !present {
+			return ""
+		}
+		if format == "toml-array" && i == len(parent)-1 {
+			arr, isArr := next.([]any)
+			if !isArr || len(arr) == 0 {
+				return fmt.Sprintf("%q holds a %s, not an array of tables, so there is nothing "+
+					"safe to merge into", key, pythonTypeName(next))
+			}
+			for _, elem := range arr {
+				if _, ok := elem.(map[string]any); !ok {
+					return fmt.Sprintf("%q holds a %s element, not a table, so there is nothing "+
+						"safe to merge into", key, pythonTypeName(elem))
+				}
+			}
 			return ""
 		}
 		nextMap, isMap := next.(map[string]any)
@@ -146,86 +163,78 @@ func unmergeableWhy(path, format string, parent []string) string {
 	return ""
 }
 
-// findDia finds our entry structurally: a name=dia object with a command,
-// or a dia object carrying a command (or a type).
-func findDia(obj any) map[string]any {
-	switch o := obj.(type) {
-	case map[string]any:
-		if o["name"] == "dia" {
-			switch o["command"].(type) {
-			case string, []any:
-				return o
-			}
-		}
-		if dia, ok := o["dia"].(map[string]any); ok {
-			if _, has := dia["command"]; has {
-				return dia
-			}
-			if _, has := dia["type"]; has {
-				return dia
-			}
-		}
-		for _, v := range o {
-			if found := findDia(v); found != nil {
-				return found
-			}
-		}
-	case []any:
-		for _, v := range o {
-			if found := findDia(v); found != nil {
-				return found
-			}
-		}
-	}
-	return nil
-}
-
-func diaEntryAnywhere(path, format string) map[string]any {
-	data, err := os.ReadFile(path)
+func readParsedConfig(path, format string) (any, bool) {
+	root, err := os.OpenRoot(filepath.Dir(path))
 	if err != nil {
-		return nil
+		return nil, false
+	}
+	defer root.Close()
+	data, err := root.ReadFile(filepath.Base(path))
+	if err != nil {
+		return nil, false
 	}
 	obj, err := parseForFormat(string(data), format)
 	if err != nil {
+		return nil, false
+	}
+	return obj, true
+}
+
+// findDia finds our entry structurally: a name=dia object with a command,
+// or a dia object carrying a command (or a type).
+func findDia(obj any) map[string]any {
+	return findDiaIn(obj, diaSearchOptions{
+		allowType:   true,
+		walkSlices:  true,
+		matchByName: true,
+	})
+}
+
+func diaEntryAnywhere(path, format string) map[string]any {
+	obj, ok := readParsedConfig(path, format)
+	if !ok {
 		return nil
 	}
 	return findDia(obj)
 }
 
-// entryAt is the dia entry where the harness actually reads it, or nil.
-// A stray root-level "dia" does not count: the harness reads parent.dia.
+// entryAt is our entry (either name) where the harness actually reads it, or
+// nil. A stray root-level "dia" does not count: the harness reads parent.dia.
 func entryAt(path, format string, parent []string) map[string]any {
-	data, err := os.ReadFile(path)
-	if err != nil {
+	obj, ok := readParsedConfig(path, format)
+	if !ok {
 		return nil
 	}
-	obj, err := parseForFormat(string(data), format)
-	if err != nil {
-		return nil
-	}
-	node := obj
-	for _, key := range parent {
-		m, ok := node.(map[string]any)
+	if format == "toml-array" {
+		node := obj
+		for _, key := range parent {
+			m, ok := node.(map[string]any)
+			if !ok {
+				return nil
+			}
+			node = m[key]
+		}
+		arr, ok := node.([]any)
 		if !ok {
 			return nil
 		}
-		node = m[key]
-	}
-	m, ok := node.(map[string]any)
-	if !ok {
+		for _, name := range entryNames {
+			for _, elem := range arr {
+				m, ok := elem.(map[string]any)
+				if !ok || m["name"] != name {
+					continue
+				}
+				if _, has := m["command"]; has {
+					return m
+				}
+				if _, has := m["type"]; has {
+					return m
+				}
+			}
+		}
 		return nil
 	}
-	dia, ok := m["dia"].(map[string]any)
-	if !ok {
-		return nil
-	}
-	if _, has := dia["command"]; has {
-		return dia
-	}
-	if _, has := dia["type"]; has {
-		return dia
-	}
-	return nil
+	return lookupDiaAt(obj, parent, true)
 }
 
 // pathsIn lists every path an entry names: command (string or list) and args.
@@ -316,7 +325,7 @@ func spliceSetupJSON(text string, parent []string, key string, block map[string]
 	body := marshalNoEscape(block)
 	firstBrace := strings.Index(text, "{")
 	if firstBrace < 0 {
-		return "", errors.New("refusing: the config has no object to insert into; nothing was written.")
+		return "", errors.New("refusing: the config has no object to insert into; nothing was written")
 	}
 	if len(parent) == 0 {
 		return insertAfterBrace(text, firstBrace+1, fmt.Sprintf("%q: %s", key, body), "  "), nil
@@ -325,59 +334,34 @@ func spliceSetupJSON(text string, parent []string, key string, block map[string]
 	if anchor != nil {
 		return insertAfterBrace(text, anchor[1], fmt.Sprintf("%q: %s", key, body), "    "), nil
 	}
-	var node any = map[string]any{key: block}
-	for i := len(parent[1:]) - 1; i >= 0; i-- {
-		node = map[string]any{parent[1:][i]: node}
-	}
-	inner := marshalNoEscape(node)
-	inner = inner[1 : len(inner)-1]
 	rootAnchor := regexp.MustCompile(`"` + regexp.QuoteMeta(parent[0]) + `"\s*:\s*\{`).FindStringIndex(text)
 	if rootAnchor != nil { // outer key there, rest of the chain is not
-		return insertAfterBrace(text, rootAnchor[1], inner, "    "), nil
+		inner := marshalNoEscape(wrapParentChain(parent[1:], key, block))
+		return insertAfterBrace(text, rootAnchor[1], inner[1:len(inner)-1], "    "), nil
 	}
-	node = map[string]any{key: block}
-	for i := len(parent) - 1; i >= 0; i-- {
-		node = map[string]any{parent[i]: node}
-	}
-	full := marshalNoEscape(node)
+	full := marshalNoEscape(wrapParentChain(parent, key, block))
 	return insertAfterBrace(text, firstBrace+1, full[1:len(full)-1], "  "), nil
 }
 
-var diaObjectRe = regexp.MustCompile(`"dia"\s*:\s*\{`)
+// entryObjectRe matches one entry name as a JSON key holding an object.
+func entryObjectRe(name string) *regexp.Regexp {
+	return regexp.MustCompile(`"` + regexp.QuoteMeta(name) + `"\s*:\s*\{`)
+}
 
-// jsonSpan returns the dia object's offsets: its { to the matching }.
+// jsonSpan returns our entry object's offsets: its { to the matching }.
+// Both names count, the one this version writes first.
 func jsonSpan(text string) (int, int, bool) {
-	loc := diaObjectRe.FindStringIndex(text)
-	if loc == nil {
-		return 0, 0, false
-	}
-	start := loc[1] - 1
-	depth := 0
-	inString := false
-	escaped := false
-	for i := start; i < len(text); i++ {
-		ch := text[i]
-		if inString {
-			if escaped {
-				escaped = false
-			} else if ch == '\\' {
-				escaped = true
-			} else if ch == '"' {
-				inString = false
-			}
+	for _, name := range entryNames {
+		loc := entryObjectRe(name).FindStringIndex(text)
+		if loc == nil {
 			continue
 		}
-		switch ch {
-		case '"':
-			inString = true
-		case '{':
-			depth++
-		case '}':
-			depth--
-			if depth == 0 {
-				return start, i + 1, true
-			}
+		start := loc[1] - 1
+		end, err := jsonValueEnd(text, start)
+		if err != nil {
+			continue
 		}
+		return start, end, true
 	}
 	return 0, 0, false
 }
@@ -391,72 +375,8 @@ type tomlSection struct {
 
 func parseTOMLHeaderAt(text string, pos int) (segs []string, isArray bool, headerEnd int, ok bool) {
 	p := &tomlParser{s: text, pos: pos}
-	if p.eof() || p.s[p.pos] != '[' {
-		return nil, false, 0, false
-	}
-	p.pos++ // [
-	if !p.eof() && p.s[p.pos] == '[' {
-		isArray = true
-		p.pos++
-	}
-	start := p.pos
-	inBasic, inLiteral, escaped := false, false, false
-	for !p.eof() {
-		c := p.s[p.pos]
-		if c == '\n' {
-			return nil, false, 0, false
-		}
-		if inBasic {
-			if escaped {
-				escaped = false
-			} else if c == '\\' {
-				escaped = true
-			} else if c == '"' {
-				inBasic = false
-			}
-			p.pos++
-			continue
-		}
-		if inLiteral {
-			if c == '\'' {
-				inLiteral = false
-			}
-			p.pos++
-			continue
-		}
-		if c == '"' {
-			inBasic = true
-			p.pos++
-			continue
-		}
-		if c == '\'' {
-			inLiteral = true
-			p.pos++
-			continue
-		}
-		if c == ']' {
-			break
-		}
-		p.pos++
-	}
-	if p.eof() {
-		return nil, false, 0, false
-	}
-	inner := p.s[start:p.pos]
-	p.pos++ // ]
-	if isArray {
-		if p.eof() || p.s[p.pos] != ']' {
-			return nil, false, 0, false
-		}
-		p.pos++
-	}
-	sub := &tomlParser{s: inner}
-	segs, err := sub.parseDottedKey()
+	segs, isArray, err := p.scanHeader()
 	if err != nil {
-		return nil, false, 0, false
-	}
-	sub.skipInlineWS()
-	if !sub.eof() {
 		return nil, false, 0, false
 	}
 	if err := p.expectLineEnd(); err != nil {
@@ -491,8 +411,9 @@ func tomlSectionHasName(body, want string) bool {
 	return false
 }
 
-// tomlSpan returns the [mcp_servers.dia] table's (or matching [[mcp_servers]]
-// entry's) offsets to the next real table header.
+// tomlSpan returns the [mcp_servers.<name>] table's (or matching
+// [[mcp_servers]] entry's) offsets to the next real table header. Both names
+// count, the one this version writes first.
 func tomlSpan(text string) (int, int, bool) {
 	var sections []tomlSection
 	atLineStart := true
@@ -639,17 +560,19 @@ func tomlSpan(text string) (int, int, bool) {
 		}
 	}
 
-	for idx, sec := range sections {
-		end := len(text)
-		if idx+1 < len(sections) {
-			end = sections[idx+1].start
-		}
-		if !sec.isArray && len(sec.segs) == 2 && sec.segs[0] == "mcp_servers" && sec.segs[1] == "dia" {
-			return sec.start, end, true
-		}
-		if sec.isArray && len(sec.segs) == 1 && sec.segs[0] == "mcp_servers" {
-			if tomlSectionHasName(text[sec.headerEnd:end], "dia") {
+	for _, name := range entryNames {
+		for idx, sec := range sections {
+			end := len(text)
+			if idx+1 < len(sections) {
+				end = sections[idx+1].start
+			}
+			if !sec.isArray && len(sec.segs) == 2 && sec.segs[0] == "mcp_servers" && sec.segs[1] == name {
 				return sec.start, end, true
+			}
+			if sec.isArray && len(sec.segs) == 1 && sec.segs[0] == "mcp_servers" {
+				if tomlSectionHasName(text[sec.headerEnd:end], name) {
+					return sec.start, end, true
+				}
 			}
 		}
 	}
@@ -664,7 +587,7 @@ func repointInSpan(c Config, span string, entry map[string]any) (string, bool) {
 	for _, old := range pathsIn(entry) {
 		var repl string
 		switch baseName(old) {
-		case "python", "python.exe", "python3":
+		case "python", "python.exe", "python3", "handcium", "handcium.exe":
 			repl = c.Binary
 		case "mcp_server.py":
 			repl = "serve"
@@ -679,50 +602,33 @@ func repointInSpan(c Config, span string, entry map[string]any) (string, bool) {
 			span = strings.ReplaceAll(span, quotedOld, marshalNoEscape(repl))
 			changed = true
 		}
+		if !strings.ContainsAny(old, "'\r\n") {
+			litOld := "'" + old + "'"
+			if strings.Contains(span, litOld) {
+				litRepl := "'" + repl + "'"
+				if strings.ContainsAny(repl, "'\r\n") {
+					litRepl = marshalNoEscape(repl)
+				}
+				span = strings.ReplaceAll(span, litOld, litRepl)
+				changed = true
+			}
+		}
 	}
 	return span, changed
 }
 
 func setupPlan(c Config, h Harness) (string, string, string, error) {
-	path, ok := Find(c, h)
-	if !ok {
-		return "", "", "", fmt.Errorf("no config file for %s. Run %s once so it writes its own config, "+
-			"then retry this command.", h.Key, h.Key)
-	}
-	if why := unmergeableWhy(path, h.Format, h.Parent); why != "" {
-		return path, "", "", fmt.Errorf("refusing: %s; nothing was written.", why)
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return path, "", "", err
-	}
-	old := string(data)
-	var newText string
-	if h.Format == "json" || h.Format == "jsonc" {
-		newText, err = spliceSetupJSON(old, h.Parent, "dia", h.build(c))
-		if err != nil {
-			return path, old, "", err
-		}
-	} else {
-		newText = SpliceTOML(old, "dia", h.build(c), h.Format == "toml-array", c.Now())
-	}
-	if h.Format == "json" && len(h.Parent) > 0 {
-		newText, _ = StripRootKey(newText, "dia")
-	}
-	if newText == old {
-		return path, old, old, nil
-	}
-	if err := Validate(h.Format, newText); err != nil {
-		return path, old, "", err
-	}
-	return path, old, newText, nil
+	return planConfigWrite(c, h, configWritePlanOptions{
+		checkUnmergeable: true,
+		spliceJSON:       spliceSetupJSON,
+	})
 }
 
 func setupReplace(c Config, h Harness) (string, string, string, error) {
 	path, ok := Find(c, h)
 	if !ok {
 		return "", "", "", fmt.Errorf("no config file for %s. Run %s once so it writes its own config, "+
-			"then retry this command.", h.Key, h.Key)
+			"then retry this command", h.Key, h.Key)
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -738,7 +644,7 @@ func setupReplace(c Config, h Harness) (string, string, string, error) {
 	}
 	if !found {
 		return path, old, "", errors.New("refusing: its dia entry is not in a shape this reader can place, so " +
-			"nothing was written; edit that entry by hand.")
+			"nothing was written; edit that entry by hand")
 	}
 	entry := diaEntryAnywhere(path, h.Format)
 	if entry == nil {
@@ -747,7 +653,7 @@ func setupReplace(c Config, h Harness) (string, string, string, error) {
 	body, changed := repointInSpan(c, old[start:end], entry)
 	if !changed {
 		return path, old, "", errors.New("refusing: no interpreter or mcp_server.py path inside the dia entry could " +
-			"be identified, so nothing was written; edit that entry by hand.")
+			"be identified, so nothing was written; edit that entry by hand")
 	}
 	newText := old[:start] + body + old[end:]
 	if err := Validate(h.Format, newText); err != nil {
@@ -893,11 +799,11 @@ func bridgeState(c Config, dry bool) {
 		return
 	}
 	when := "no poll since start"
-	if ago, ok := numField(health, "last_poll_seconds_ago"); ok {
+	if ago, ok := sysutil.AsFloat(health["last_poll_seconds_ago"]); ok {
 		when = fmt.Sprintf("last poll %.0fs ago", ago)
 	}
 	state := "polling"
-	if pollers, _ := numField(health, "pollers"); pollers == 0 {
+	if pollers, _ := sysutil.AsFloat(health["pollers"]); pollers == 0 {
 		state = fmt.Sprintf("parked (%s)", when)
 	}
 	say(c, 4, fmt.Sprintf("bridge        up, extension %s", state))
@@ -910,7 +816,7 @@ func humanStep(c Config) {
 	fmt.Fprintln(c.Out)
 	fmt.Fprintf(c.Out, "  1. Open your browser's extensions page (chrome://extensions), turn on Developer mode,\n")
 	fmt.Fprintf(c.Out, "     click Load unpacked, and choose:  %s\n", ext)
-	fmt.Fprintf(c.Out, "  2. Say `dia_status` (or `%s register --doctor`) in a new agent session.\n", c.Binary)
+	fmt.Fprintf(c.Out, "  2. Say `status` (or `%s register --doctor`) in a new agent session.\n", c.Binary)
 	fmt.Fprintln(c.Out)
 	fmt.Fprintln(c.Out, "If you made the token just now and the extension was already loaded, press Reload on its card.")
 }
