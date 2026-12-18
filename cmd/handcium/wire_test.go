@@ -547,7 +547,7 @@ func TestPacerAndStuckAdapters(t *testing.T) {
 	}
 }
 
-func TestStatePathOfAndDetachProcess(t *testing.T) {
+func TestStatePathOf(t *testing.T) {
 	t.Setenv("HANDCIUM_STATE_PATH", "/tmp/custom-state.json")
 	if got := statePathOf(); got != "/tmp/custom-state.json" {
 		t.Fatalf("statePathOf() with env = %q, want /tmp/custom-state.json", got)

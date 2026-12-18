@@ -182,7 +182,7 @@ func TestScopedOwnersOverlapAndOnlyExitingLeaseEnds(t *testing.T) {
 	aCmd := take("one", "eval", 11)
 	b := start("two", "eval", 22)
 	bCmd := take("two", "eval", 22)
-	if _, health := f.get("/health", ""); health["inflight"] != float64(2) {
+	if _, health := f.get("/health", testToken); health["inflight"] != float64(2) {
 		t.Fatal("bridge serialized independent requests")
 	}
 	finish(aCmd, a, map[string]any{"value": "first"})
@@ -332,7 +332,7 @@ func TestLostReleaseResultUnblocksAfterCallWait(t *testing.T) {
 	for time.Now().Before(deadline) {
 		if s.beginRequest("one") {
 			s.endRequest("one", false)
-			if _, health := f.get("/health", ""); health["inflight"] != float64(0) {
+			if _, health := f.get("/health", testToken); health["inflight"] != float64(0) {
 				t.Fatalf("stale release remained inflight: %v", health)
 			}
 			return

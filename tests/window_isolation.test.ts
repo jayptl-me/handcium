@@ -22,6 +22,8 @@ import { resolveCommandTab } from "../extension/command-tab.js";
 import { batchRefusal } from "../extension/whatsapp-guard.js";
 import { domActBatchRefusal } from "../extension/dom-act-guard.js";
 import * as tabStateOps from "../extension/tab-state.js";
+import * as tabOwnershipOps from "../extension/tab-ownership-guard.js";
+import * as cdpGuardOps from "../extension/cdp-guard.js";
 import * as urlGuardOps from "../extension/url-guard.js";
 
 const source = readFileSync(new URL("../extension/background.js", import.meta.url), "utf8");
@@ -104,7 +106,7 @@ async function fixture() {
     const polling = false, heartbeat = null;
     ;({ run, dispatchPolled, ownedReady, ownedTabs, ownedWindows, owners, windowOwners, attached, lastTabFor })
   `, { chrome, navigator: { userAgent: "fixture" }, Map, Set, ...ownerOps, ...leaseOps, ...pageOps, resolveCommandTab,
-    URL, TextEncoder, ...limitOps, batchRefusal, domActBatchRefusal, ...tabStateOps, ...urlGuardOps });
+    URL, TextEncoder, ...limitOps, batchRefusal, domActBatchRefusal, ...tabStateOps, ...cdpGuardOps, ...tabOwnershipOps, ...urlGuardOps });
   await state.ownedReady;
 
   let sequence = 0;

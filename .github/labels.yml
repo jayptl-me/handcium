@@ -1,0 +1,16 @@
+# Label set for this repository. Apply with: gh label create <name> --color <hex> --description <text> --force
+- {name: "kind: bug", color: d73a4a, description: "Something is broken"}
+- {name: "kind: feature", color: a2eeef, description: "New capability"}
+- {name: "kind: docs", color: 0075ca, description: "Documentation only"}
+- {name: "area: bridge", color: bfdadc, description: "Local bridge and wire rules"}
+- {name: "area: mcp", color: bfdadc, description: "MCP server and tools"}
+- {name: "area: extension", color: bfdadc, description: "Dia extension"}
+- {name: "area: agent", color: bfdadc, description: "ACP agent and web-chat sites"}
+- {name: "area: models", color: bfdadc, description: "Model catalogs and switching"}
+- {name: "area: setup", color: bfdadc, description: "setup, register, selftest"}
+- {name: "platform: macos", color: ededed, description: "macOS only"}
+- {name: "platform: windows", color: ededed, description: "Windows only"}
+- {name: "platform: linux", color: ededed, description: "Linux only"}
+- {name: "needs-triage", color: fbca04, description: "Not yet looked at"}
+- {name: "good first issue", color: 7057ff, description: "Small and well scoped"}
+- {name: "help wanted", color: 008672, description: "Maintainer would welcome a PR"}
