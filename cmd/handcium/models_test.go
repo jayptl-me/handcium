@@ -166,6 +166,13 @@ func TestRunModelsRefreshMixedTextAndJSON(t *testing.T) {
 		case "eval":
 			id := toInt(req.Cmd["tabId"])
 			site := tabSite[id]
+			if expr, _ := req.Cmd["expression"].(string); site == "chatgpt" &&
+				strings.Contains(expr, "/backend-api/models") {
+				// This fake page has no model list of its own, so the read
+				// falls through to the picker: the partial-row case below.
+				scopedOK(w, map[string]any{"value": `{"ok":false,"why":"no model list on this page"}`})
+				return
+			}
 			evalCounts[id]++
 			n := evalCounts[id]
 			if site == "claude" {
