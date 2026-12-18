@@ -1,4 +1,4 @@
-// Package tabdriver is our side of the Dia bridge: own a tab and talk to it.
+// Package tabdriver is our side of the browser bridge: own a tab and talk to it.
 //
 // Port of dia-agent/tabdriver.py. The extension attaches to the tab each
 // command names; attach and dispatch belong in the same browser worker.
@@ -478,7 +478,7 @@ func NotAwakeNote(state string) string {
 	case "unreadable":
 		return squatterSuffix
 	case "asleep":
-		return "nothing is polling the bridge (Dia's background worker may be asleep)"
+		return "nothing is polling the bridge (the browser's background worker may be asleep)"
 	default:
 		return "the bridge is not answering"
 	}
@@ -509,7 +509,7 @@ func AsleepNote() string {
 	} else if f, isFloat := m["last_poll_seconds_ago"].(float64); isFloat {
 		waited = fmt.Sprintf(", last poll %.0fs ago", f)
 	}
-	return fmt.Sprintf(" — Dia's background worker is asleep (nothing is polling%s); bring Dia to the front and run it again", waited)
+	return fmt.Sprintf(" — the browser's background worker is asleep (nothing is polling%s); bring the browser to the front and run it again", waited)
 }
 
 // ---- Tab -----------------------------------------------------------------

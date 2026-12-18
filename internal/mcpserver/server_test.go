@@ -270,8 +270,8 @@ func TestUsePage(t *testing.T) {
 		s := newTestServer(t, mb)
 
 		_, err := s.usePage(nil)
-		if err == nil || !strings.Contains(err.Error(), "no web tabs open in Dia") {
-			t.Fatalf("err = %v, want no web tabs open in Dia", err)
+		if err == nil || !strings.Contains(err.Error(), "no web tabs open in the browser") {
+			t.Fatalf("err = %v, want no web tabs open in the browser", err)
 		}
 	})
 

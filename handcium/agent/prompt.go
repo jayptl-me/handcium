@@ -50,7 +50,7 @@ func plain(err error) string {
 		return fmt.Sprintf("The browser confirmed the chat tab closed during the turn. (%s)", text)
 	}
 	if strings.Contains(text, "Connection refused") || strings.Contains(text, "urlopen error") {
-		return "the browser bridge is not answering. Open Dia, check the Handcium extension is loaded, and that nothing else took port 9777."
+		return "the browser bridge is not answering. Open the browser, check the Handcium extension is loaded, and that nothing else took port 9777."
 	}
 	var te *turn.TurnError
 	if errors.As(err, &te) {
@@ -398,7 +398,7 @@ func (s *Server) prompt(rid json.RawMessage, params map[string]any) {
 		}
 	} else if result.Outcome == "bridge_asleep" {
 		s.notice(sessionID, "The browser stopped answering",
-			"Open Dia on a chatgpt.com tab and check the extension is awake, then send the message again. The session and its tools were kept.", "warning")
+			"Open the browser on a chatgpt.com tab and check the extension is awake, then send the message again. The session and its tools were kept.", "warning")
 		if v2 {
 			finish("end_turn")
 		} else {

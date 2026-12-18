@@ -30,27 +30,27 @@ func (s *Server) registerRest(srv *mcp.Server) {
 	mcp.AddTool(srv, &mcp.Tool{Name: "get_css_styles", Description: "Unavailable: scoped stylesheet inspection is not supported."}, refuseGlobal[cssIn])
 	mcp.AddTool(srv, &mcp.Tool{Name: "upload_file", Description: "Unavailable: this protocol does not grant local file access to the browser."}, refuseGlobal[uploadIn])
 
-	// Tools Dia cannot support, kept so the surface matches chrome-devtools-mcp.
+	// Tools this browser bridge cannot support, kept so the surface matches chrome-devtools-mcp.
 	unsupportedTools := []struct{ name, desc, why, alt string }{
-		{"lighthouse_audit", "Run a Lighthouse audit. Not available on Dia.",
-			"Lighthouse needs to drive its own browser instance, which Dia cannot offer.",
+		{"lighthouse_audit", "Run a Lighthouse audit. Not available in this browser.",
+			"Lighthouse needs to drive its own browser instance, which this bridge cannot offer.",
 			"chrome-devtools-mcp with Chrome, or `npx lighthouse` against the URL"},
-		{"performance_start_trace", "Start a performance trace. Not available on Dia.",
+		{"performance_start_trace", "Start a performance trace. Not available in this browser.",
 			"Trace collection needs the browser-level Tracing domain, which the extension cannot reach.",
 			"cdp or DevTools open on that tab"},
-		{"performance_stop_trace", "Stop a performance trace. Not available on Dia.",
+		{"performance_stop_trace", "Stop a performance trace. Not available in this browser.",
 			"No trace can be started without the Tracing domain.",
 			"cdp or DevTools open on that tab"},
-		{"performance_analyze_insight", "Explain one performance insight. Not available on Dia.",
-			"There is no trace to analyse when driving Dia.",
+		{"performance_analyze_insight", "Explain one performance insight. Not available in this browser.",
+			"There is no trace to analyse when driving a browser through this bridge.",
 			"the Chrome DevTools Performance panel"},
-		{"screencast_start", "Record the page as video. Not available on Dia.",
+		{"screencast_start", "Record the page as video. Not available in this browser.",
 			"Frame streaming needs continuous events from the tab beyond the extension bridge.",
 			"take_screenshot in a loop, or QuickTime screen recording"},
-		{"screencast_stop", "Stop a screencast. Not available on Dia.",
+		{"screencast_stop", "Stop a screencast. Not available in this browser.",
 			"No screencast can be started.", "take_screenshot"},
-		{"take_heapsnapshot", "Capture a JS heap snapshot. Not available on Dia.",
-			"The heap profiler streams chunks over browser-level events the bridge does not carry (it also fails on Dia when using chrome-devtools-mcp directly).",
+		{"take_heapsnapshot", "Capture a JS heap snapshot. Not available in this browser.",
+			"The heap profiler streams chunks over browser-level events the bridge does not carry (it also fails when using chrome-devtools-mcp directly).",
 			"the Chrome DevTools Memory panel"},
 	}
 	for _, u := range unsupportedTools {

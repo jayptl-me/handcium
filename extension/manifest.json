@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Handcium",
   "version": "0.2.0",
-  "description": "Drive the Dia browser you already have open: read pages, click, type, and talk to web AI chats through it.",
+  "description": "Drive the browser you already have open: read pages, click, type, and talk to web AI chats through it.",
   "permissions": [
     "debugger",
     "tabs",

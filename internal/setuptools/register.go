@@ -1175,13 +1175,13 @@ func Doctor(c Config) int {
 				when = fmt.Sprintf("last poll %.0fs ago", ago)
 			}
 			fmt.Fprintf(c.Out, "  WAIT  the extension is not polling (%s).\n", when)
-			fmt.Fprintln(c.Out, "        Dia must be open with the extension loaded; a parked worker wakes on use.")
+			fmt.Fprintln(c.Out, "        The browser must be open with the extension loaded; a parked worker wakes on use.")
 		} else {
 			fmt.Fprintln(c.Out, "  OK  the extension is polling")
 		}
 	}
 	fmt.Fprintln(c.Out, "extension")
-	fmt.Fprintln(c.Out, "  [--] not checked from here: it is a click in Dia (chrome://extensions, Developer mode, Load unpacked)")
+	fmt.Fprintln(c.Out, "  [--] not checked from here: it is a click in your browser's extension settings (Developer mode, Load unpacked)")
 	fmt.Fprintln(c.Out, "harnesses")
 	for _, h := range Harnesses(c) {
 		where, found := Find(c, h)

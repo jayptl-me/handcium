@@ -216,6 +216,21 @@ func TestNoRedirectOrDowngrade(t *testing.T) {
 	}
 }
 
+func TestNeutralAsleepCopy(t *testing.T) {
+	old := healthFunc
+	t.Cleanup(func() { healthFunc = old })
+
+	healthFunc = func() any { return map[string]any{"pollers": 0} }
+	for _, note := range []string{NotAwakeNote("asleep"), AsleepNote()} {
+		if strings.Contains(note, "Dia") {
+			t.Fatalf("asleep copy still names a browser brand: %q", note)
+		}
+		if !strings.Contains(note, "background worker") {
+			t.Fatalf("asleep copy lost its explanation: %q", note)
+		}
+	}
+}
+
 func TestAsleepNote(t *testing.T) {
 	old := healthFunc
 	t.Cleanup(func() { healthFunc = old })

@@ -1,4 +1,4 @@
-// `handcium models refresh` reads each site's own model menu through Dia
+// `handcium models refresh` reads each site's own model menu through the browser
 // and writes the dated cache the picker serves (Jay's pick, 9 Dec 2026).
 // It never opens T3 and never touches a thread: one tab per site, read,
 // close.
@@ -61,7 +61,7 @@ func runModels(args []string) int {
 			results = append(results, refreshResult{Site: site, Error: err.Error()})
 			continue
 		}
-		// Show the tab before reading: a tab that Dia parks in the
+		// Show the tab before reading: a tab the browser parks in the
 		// background does not render its picker (the same wake the turn
 		// flow does after Open). Closing it right after keeps Jay's
 		// browser as it was, apart from the second it takes to read.

@@ -1,9 +1,9 @@
 // Package mcpserver is the handcium MCP server.
 //
-// It controls the Dia browser the user already has open, through a local bridge
+// It controls the browser the user already has open, through a local bridge
 // and a browser extension. Tool names, pageId routing and uid references mirror
-// chrome-devtools-mcp. Tools Dia cannot support stay present and fail with an
-// explicit message instead of silently missing.
+// chrome-devtools-mcp. Tools the browser cannot support stay present and fail
+// with an explicit message instead of silently missing.
 //
 // One Server per stdio session. Its opaque, non-persistent owner scopes
 // every browser command and the disconnect release to that session alone.
@@ -36,7 +36,7 @@ import (
 const serverName = "handcium"
 const serverVersion = "0.1.0"
 
-const instructions = "Controls only pages claimed by this session in Dia. Start with claim or new_page, " +
+const instructions = "Controls only pages claimed by this session in the browser. Start with claim or new_page, " +
 	"then list_pages and take_snapshot. End with close_session and check failedToClose and failedToDetach. " +
 	"Global diagnostics, debugger-free DOM commands and CDP methods outside the scoped allowlist are unavailable."
 
@@ -307,7 +307,7 @@ func (s *Server) bridge(cmd map[string]any, timeout float64) (map[string]any, er
 	}
 	if envcompat.Get("WAKE") == "1" {
 		if age := s.pollerAge(); age == nil || *age > 10 {
-			wakeDia()
+			wakeBrowser()
 		}
 	}
 	if !s.bridgeAlive() {
@@ -403,19 +403,70 @@ func (s *Server) pollerAge() *float64 {
 	return nil
 }
 
-// wakeDia brings Dia forward so Chrome revives the parked service worker.
-// Off unless HANDCIUM_WAKE=1 (legacy DIA_WAKE), because it takes the owner's screen.
-func wakeDia() bool {
+// browserWake is how to bring one browser forward so its parked extension
+// worker wakes. A browser with no row here must already be open; no OS command
+// is guessed for it.
+type browserWake struct {
+	appPath string // checked before waking; a missing app means no wake
+	appName string // name passed to `open -a`
+}
+
+// browserWakeTable is keyed by the browser id selected with HANDCIUM_BROWSER
+// (legacy DIA_BROWSER). Dia is the only row today: it is the shipped default
+// and the only browser with a known app path. Other drivers supply their own
+// wake path, or run as "already open", in later phases.
+var browserWakeTable = map[string]browserWake{
+	"dia": {appPath: "/Applications/Dia.app", appName: "Dia"},
+}
+
+// defaultBrowserID keeps the shipped behaviour: the Dia bridge.
+const defaultBrowserID = "dia"
+
+// configuredBrowserID is the selected browser id, or the shipped default.
+func configuredBrowserID() string {
+	id := strings.TrimSpace(envcompat.Get("BROWSER"))
+	if id == "" {
+		return defaultBrowserID
+	}
+	return id
+}
+
+// wakeTarget resolves a browser id to its wake instructions. An unknown id
+// (a browser with no OS wake path, or no extension present) resolves to no
+// target, so nothing is launched.
+func wakeTarget(id string) (browserWake, bool) {
+	if id == "" {
+		id = defaultBrowserID
+	}
+	w, ok := browserWakeTable[id]
+	return w, ok
+}
+
+// wakeOpen is the one OS call; tests swap it so wake selection is testable
+// without taking the owner's screen.
+var wakeOpen = func(appName string) error {
+	cmd := exec.Command("open", "-a", appName)
+	cmd.Stdout = io.Discard
+	cmd.Stderr = io.Discard
+	return cmd.Run()
+}
+
+// wakeBrowser brings the selected browser forward so the browser revives the
+// parked service worker. Off unless HANDCIUM_WAKE=1 (legacy DIA_WAKE), because
+// it takes the owner's screen. The defaults are unchanged: Dia is woken only
+// when the gate is on, and only when its app is present.
+func wakeBrowser() bool {
 	if envcompat.Get("WAKE") != "1" {
 		return false
 	}
-	if _, err := os.Stat("/Applications/Dia.app"); err != nil {
-		return false // not macOS layout
+	target, ok := wakeTarget(configuredBrowserID())
+	if !ok {
+		return false // no wake path for this browser: it must already be open
 	}
-	cmd := exec.Command("open", "-a", "Dia")
-	cmd.Stdout = io.Discard
-	cmd.Stderr = io.Discard
-	return cmd.Run() == nil
+	if _, err := os.Stat(target.appPath); err != nil {
+		return false // not the expected macOS layout
+	}
+	return wakeOpen(target.appName) == nil
 }
 
 // scopedCommand is the sole wire shape for MCP. Do not infer isolation
@@ -652,7 +703,7 @@ func (s *Server) usePage(pageID *int64) (int64, error) {
 	}
 	if pid == 0 {
 		if len(pages) == 0 {
-			return 0, errors.New("no web tabs open in Dia")
+			return 0, errors.New("no web tabs open in the browser")
 		}
 		for id := range pages {
 			if id > pid {
@@ -979,7 +1030,7 @@ func (s *Server) snapshotText(pageID int64) (string, error) {
 }
 
 func unsupported(what, why, alternative string) error {
-	return fmt.Errorf("%s is not available when driving Dia. %s Use %s instead", what, why, alternative)
+	return fmt.Errorf("%s is not available in this browser. %s Use %s instead", what, why, alternative)
 }
 
 // num clamps a caller number like run-limits.js; non-numbers take the default.

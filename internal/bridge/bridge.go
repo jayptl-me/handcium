@@ -1,4 +1,4 @@
-// Package bridge is the local half of the Dia bridge: an HTTP server on
+// Package bridge is the local half of the browser bridge: an HTTP server on
 // 127.0.0.1:9777 between the extension's long-poll and local callers.
 //
 //	GET  /health          token required; names pollers, inflight and leases
@@ -1378,7 +1378,7 @@ func (s *Server) ServeContext(ctx context.Context) error {
 			s.cfg.BaseURL, err, s.cfg.BaseURL)
 		return err
 	}
-	fmt.Fprintf(s.cfg.Out, "bridge on %s  (extension must be loaded in Dia)\n", s.cfg.BaseURL)
+	fmt.Fprintf(s.cfg.Out, "bridge on %s  (extension must be loaded in the browser)\n", s.cfg.BaseURL)
 	srv := s.HTTPServer()
 	if done := ctx.Done(); done != nil {
 		go func() {

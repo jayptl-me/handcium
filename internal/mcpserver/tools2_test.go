@@ -512,11 +512,11 @@ func TestRegisteredTools2MCPHandlers(t *testing.T) {
 
 	t.Run("unsupported tools and helper", func(t *testing.T) {
 		direct := unsupported("lighthouse_audit", "Needs own browser.", "npx lighthouse")
-		if direct == nil || !strings.Contains(direct.Error(), "lighthouse_audit is not available when driving Dia.") {
+		if direct == nil || !strings.Contains(direct.Error(), "lighthouse_audit is not available in this browser.") {
 			t.Fatalf("unexpected unsupported() error: %v", direct)
 		}
 		got := callToolError(t, cs, "lighthouse_audit", nil)
-		if !strings.Contains(got, "lighthouse_audit is not available when driving Dia.") {
+		if !strings.Contains(got, "lighthouse_audit is not available in this browser.") {
 			t.Fatalf("unexpected unsupported tool output: %q", got)
 		}
 	})
