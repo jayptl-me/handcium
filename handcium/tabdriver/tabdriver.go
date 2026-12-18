@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -18,6 +19,7 @@ import (
 	"time"
 
 	"github.com/jayptl-me/handcium/internal/bridgecommand"
+	"github.com/jayptl-me/handcium/internal/envcompat"
 	"github.com/jayptl-me/handcium/internal/lease"
 )
 
@@ -27,56 +29,152 @@ const (
 	TabWait  = 20 * time.Second
 )
 
-// TokenPath is where the bridge token file lives (DIA_BRIDGE_TOKEN wins).
+// TokenPath is where the bridge token file lives (the HANDCIUM_BRIDGE_TOKEN
+// value wins in Token; its legacy DIA_ spelling is still read).
 var TokenPath string
 
+const handciumModule = "github.com/jayptl-me/handcium"
+
+var (
+	osExecutable = os.Executable
+	osGetwd      = os.Getwd
+)
+
+func resolvedExecutable() (string, error) {
+	exe, err := osExecutable()
+	if err != nil {
+		return "", err
+	}
+	if resolved, err := filepath.EvalSymlinks(exe); err == nil {
+		exe = resolved
+	}
+	return exe, nil
+}
+
+func isHandciumGoMod(path string) bool {
+	if filepath.Base(path) != "go.mod" {
+		return false
+	}
+	root, err := os.OpenRoot(filepath.Dir(path))
+	if err != nil {
+		return false
+	}
+	defer root.Close()
+	data, err := root.ReadFile("go.mod")
+	if err != nil {
+		return false
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		if i := strings.Index(line, "//"); i >= 0 {
+			line = line[:i]
+		}
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		if fields[0] == "module" {
+			if len(fields) != 2 {
+				return false
+			}
+			return strings.Trim(fields[1], "\"`") == handciumModule
+		}
+	}
+	return false
+}
+
+func walkUpHandciumRoot(start string) (string, bool) {
+	dir := start
+	if abs, err := filepath.Abs(dir); err == nil {
+		dir = abs
+	}
+	for {
+		modPath := filepath.Join(dir, "go.mod")
+		if info, err := os.Stat(modPath); err == nil && !info.IsDir() {
+			if isHandciumGoMod(modPath) {
+				return dir, true
+			}
+			return "", false
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return "", false
+		}
+		dir = parent
+	}
+}
+
 // defaultTokenPath mirrors bridge.DefaultTokenPath: env override
-// (DIA_TOKEN_FILE, then HANDCIUM_TOKEN_FILE, then DIA_BRIDGE_TOKEN_PATH),
-// then walk up from cwd, then walk up from the executable's directory.
+// (HANDCIUM_TOKEN_FILE, then its legacy DIA_TOKEN_FILE, then
+// HANDCIUM_BRIDGE_TOKEN_PATH, then its legacy DIA_BRIDGE_TOKEN_PATH), then walk
+// up from the executable's directory, then walk up from cwd when inside a
+// verified Handcium checkout, else .bridge-token next to the executable.
 func defaultTokenPath() string {
-	for _, env := range []string{"DIA_TOKEN_FILE", "HANDCIUM_TOKEN_FILE", "DIA_BRIDGE_TOKEN_PATH"} {
-		if v := os.Getenv(env); v != "" {
+	for _, suffix := range []string{"TOKEN_FILE", "BRIDGE_TOKEN_PATH"} {
+		if v := envcompat.Get(suffix); v != "" {
 			return v
 		}
 	}
-	if cwd, err := os.Getwd(); err == nil {
-		if found, ok := walkUpToken(cwd); ok {
-			return found
-		}
-	}
-	if exe, err := os.Executable(); err == nil {
+	exe, exeErr := resolvedExecutable()
+	if exeErr == nil {
 		if found, ok := walkUpToken(filepath.Dir(exe)); ok {
 			return found
 		}
 	}
-	if abs, err := filepath.Abs(".bridge-token"); err == nil {
-		return abs
+	if cwd, err := osGetwd(); err == nil {
+		if root, ok := walkUpHandciumRoot(cwd); ok {
+			if found, ok := walkUpTokenWithin(cwd, root); ok {
+				return found
+			}
+		}
+	}
+	if exeErr == nil {
+		return filepath.Join(filepath.Dir(exe), ".bridge-token")
 	}
 	return ".bridge-token"
 }
 
 func walkUpToken(start string) (string, bool) {
-	return bridgecommand.WalkUpFile(start, ".bridge-token")
+	return walkUpTokenWithin(start, "")
+}
+
+func walkUpTokenWithin(start, stopAt string) (string, bool) {
+	dir := start
+	if abs, err := filepath.Abs(dir); err == nil {
+		dir = abs
+	}
+	if stopAt != "" {
+		if abs, err := filepath.Abs(stopAt); err == nil {
+			stopAt = abs
+		}
+	}
+	for {
+		cand := filepath.Join(dir, ".bridge-token")
+		if info, err := os.Stat(cand); err == nil && !info.IsDir() {
+			return cand, true
+		}
+		if stopAt != "" && dir == stopAt {
+			return "", false
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return "", false
+		}
+		dir = parent
+	}
 }
 
 func init() {
-	if v := os.Getenv("DIA_BRIDGE_TOKEN"); v != "" {
-		TokenPath = v
-	} else {
-		TokenPath = defaultTokenPath()
-	}
+	TokenPath = defaultTokenPath()
 }
 
-// BridgeURL is DIA_BRIDGE, refused unless loopback http: this process sends
-// the bridge token to it, so a non-loopback URL would leak the credential.
+// BridgeURL is HANDCIUM_BRIDGE (legacy DIA_BRIDGE), refused unless loopback
+// http: this process sends the bridge token to it, so a non-loopback URL would
+// leak the credential.
 func BridgeURL() (string, error) {
-	raw := os.Getenv("DIA_BRIDGE")
-	if raw == "" {
-		raw = "http://127.0.0.1:9777"
-	}
+	raw := bridgecommand.BridgeURL(envcompat.Names("BRIDGE")...)
 	scoped, err := lease.ScopedURL(raw)
 	if err != nil {
-		return "", fmt.Errorf("DIA_BRIDGE must be a loopback http origin: %w", err)
+		return "", fmt.Errorf("HANDCIUM_BRIDGE (legacy DIA_BRIDGE) must be a loopback http origin: %w", err)
 	}
 	return strings.TrimSuffix(scoped, lease.ScopedPath), nil
 }
@@ -91,23 +189,18 @@ type TabClosed struct{ Msg string }
 
 func (e *TabClosed) Error() string { return e.Msg }
 
-// Token reads the bridge token file.
+// Token reads the bridge token: the HANDCIUM_BRIDGE_TOKEN value wins (legacy
+// DIA_BRIDGE_TOKEN, matching mcpserver), then the token file at TokenPath.
 func Token() (string, error) {
-	b, err := os.ReadFile(TokenPath)
-	if err != nil {
-		return "", err
+	if v := strings.TrimSpace(envcompat.Get("BRIDGE_TOKEN")); v != "" {
+		return v, nil
 	}
-	return strings.TrimSpace(string(b)), nil
+	return bridgecommand.ReadTokenFile(TokenPath)
 }
 
-// No proxies, ever: a request to 127.0.0.1 carrying the token must not go to
-// a proxy named by the environment.
-var httpClient = func() *http.Client {
-	c := bridgecommand.Client()
-	// Do not replay an authenticated command at a different path or host.
-	c.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	return c
-}()
+// No proxies and no redirects, ever: a request to 127.0.0.1 carrying the token
+// must not go to a proxy or follow an HTTP redirect.
+var httpClient = bridgecommand.Client()
 
 // sendFunc is one authenticated POST. Tests swap it.
 var sendFunc = func(path string, body []byte, timeout time.Duration) (map[string]any, error) {
@@ -126,24 +219,34 @@ var sendFunc = func(path string, body []byte, timeout time.Duration) (map[string
 		return nil, err
 	}
 	req.Header.Set("content-type", "application/json")
-	req.Header.Set("x-bridge-token", token)
+	bridgecommand.SetTokenHeader(req, token)
 	resp, err := httpClient.Do(req)
 	if err != nil {
 		return nil, &BridgeUnavailable{Msg: fmt.Sprintf("browser bridge connection failed: %v", err)}
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, &BridgeUnavailable{Msg: fmt.Sprintf("browser bridge refused %s (HTTP %d)", path, resp.StatusCode)}
-	}
 	data, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return nil, err
 	}
-	if len(bytes.TrimSpace(data)) == 0 {
-		data = []byte("{}")
+	trimmed := bytes.TrimSpace(data)
+	if resp.StatusCode != http.StatusOK {
+		if resp.StatusCode >= 400 && len(trimmed) > 0 {
+			var out map[string]any
+			if json.Unmarshal(trimmed, &out) == nil && out != nil {
+				if errMsg, ok := out["error"].(string); ok && strings.TrimSpace(errMsg) != "" {
+					out["ok"] = false
+					return out, nil
+				}
+			}
+		}
+		return nil, &BridgeUnavailable{Msg: fmt.Sprintf("browser bridge refused %s (HTTP %d)", path, resp.StatusCode)}
+	}
+	if len(trimmed) == 0 {
+		trimmed = []byte("{}")
 	}
 	var out map[string]any
-	if err := json.Unmarshal(data, &out); err != nil {
+	if err := json.Unmarshal(trimmed, &out); err != nil {
 		return nil, err
 	}
 	if out == nil {
@@ -308,7 +411,8 @@ func fetchHealth() any {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancel()
-	res := bridgecommand.ProbeHealth(ctx, httpClient, base+"/health")
+	tok, _ := Token()
+	res := bridgecommand.ProbeHealth(ctx, httpClient, base+"/health", tok)
 	switch res.Status {
 	case bridgecommand.HealthOK:
 		return res.Data
@@ -340,7 +444,7 @@ func Count(value any) (int, bool) {
 		// encoding/json without UseNumber lands here; an integral value is
 		// the bridge's int seen through Go's decoder. Wire reads use
 		// UseNumber, so fractional floats stay unreadable via json.Number.
-		if v == float64(int64(v)) {
+		if !math.IsNaN(v) && !math.IsInf(v, 0) && v == float64(int64(v)) {
 			return int(v), true
 		}
 		return 0, false

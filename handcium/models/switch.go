@@ -1,15 +1,10 @@
 package models
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
-	"os"
 	"strings"
 	"time"
-
-	"github.com/jayptl-me/handcium/handcium/tabdriver"
-	"github.com/jayptl-me/handcium/internal/bridgecommand"
 )
 
 // Read scripts: one expression per read of what the page's own picker shows.
@@ -132,31 +127,6 @@ var Menus = map[string]string{
 type Tab interface {
 	JS(expression string) (any, error)
 	CDP(method string, params map[string]any) (any, error)
-}
-
-// BridgeHealth is the bridge health URL (DIA_BRIDGE_HEALTH wins).
-var BridgeHealth = bridgeHealthURL()
-
-func bridgeHealthURL() string {
-	if v := os.Getenv("DIA_BRIDGE_HEALTH"); v != "" {
-		return v
-	}
-	return "http://127.0.0.1:9777/health"
-}
-
-// BridgeReady asks whether an extension is actually polling the bridge. A
-// dead bridge must not hang a picker.
-func BridgeReady(timeout time.Duration) bool {
-	if timeout <= 0 {
-		timeout = 500 * time.Millisecond
-	}
-	res := bridgecommand.ProbeHealth(context.Background(), bridgecommand.ClientWithTimeout(timeout), BridgeHealth)
-	if res.Status != bridgecommand.HealthOK {
-		return false
-	}
-	ok, _ := res.Data["ok"].(bool)
-	count, has := tabdriver.Count(res.Data["pollers"])
-	return ok && has && count > 0
 }
 
 func jsString(tab Tab, script string) (string, error) {
@@ -358,12 +328,24 @@ func Switch(value string, tab Tab, site string) SwitchResult {
 			return err
 		}
 		found := hit(list)
-		if found == nil && site == "claude" {
-			if _, err := jsString(tab, ClaudeExpand); err == nil {
+		if found == nil && (site == "chatgpt" || site == "claude") {
+			raw, err := jsString(tab, SubmenuExpand)
+			if err != nil {
+				return err
+			}
+			var expanded struct {
+				OK bool `json:"ok"`
+			}
+			if err := json.Unmarshal([]byte(rawOrEmpty(raw)), &expanded); err != nil {
+				return err
+			}
+			if expanded.OK {
 				SwitchSleep(700 * time.Millisecond)
-				if list2, err2 := items(); err2 == nil {
-					found = hit(list2)
+				list2, err := items()
+				if err != nil {
+					return err
 				}
+				found = hit(list2)
 			}
 		}
 		if found == nil {
@@ -381,6 +363,16 @@ func Switch(value string, tab Tab, site string) SwitchResult {
 		}
 		SwitchSleep(800 * time.Millisecond)
 		after := Page(tab, site)
+		if okFlag, _ := after["ok"].(bool); !okFlag {
+			label, _ := after["label"].(string)
+			out.Page = label
+			if why, ok := after["why"].(string); ok && why != "" {
+				out.Why = why
+			} else {
+				out.Why = "the page has no model picker"
+			}
+			return nil
+		}
 		if label, ok := after["label"].(string); ok && label != "" {
 			out.Page = label
 		}

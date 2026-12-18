@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/jayptl-me/handcium/internal/bridgecommand"
+	"github.com/jayptl-me/handcium/internal/envcompat"
 	"github.com/jayptl-me/handcium/internal/lease"
 	"github.com/jayptl-me/handcium/internal/sysutil"
 )
@@ -49,22 +50,23 @@ type CannotRun struct {
 
 func (e *CannotRun) Error() string { return e.Line }
 
-// TokenPath is $DIA_BRIDGE_TOKEN_PATH, else .bridge-token at the root.
+// TokenPath is $HANDCIUM_BRIDGE_TOKEN_PATH (legacy $DIA_BRIDGE_TOKEN_PATH),
+// else .bridge-token at the root.
 func TokenPath(c Config) string {
-	if p := os.Getenv("DIA_BRIDGE_TOKEN_PATH"); p != "" {
-		return p
-	}
-	return filepath.Join(c.withDefaults().Root, ".bridge-token")
+	return bridgecommand.TokenPath(bridgecommand.TokenPathOptions{
+		EnvVars:  envcompat.Names("BRIDGE_TOKEN_PATH"),
+		Fallback: filepath.Join(c.withDefaults().Root, bridgecommand.DefaultTokenFile),
+	})
 }
 
 // LoadToken is the bridge's local secret, or "" when there is none. The
 // value is never printed.
 func LoadToken(c Config) string {
-	data, err := os.ReadFile(TokenPath(c))
+	tok, err := bridgecommand.ReadTokenFile(TokenPath(c))
 	if err != nil {
 		return ""
 	}
-	return strings.TrimSpace(string(data))
+	return tok
 }
 
 func missingTokenLine(c Config) string {
@@ -114,7 +116,6 @@ func HTTPCall(c Config, cmd map[string]any, timeout time.Duration) (map[string]a
 		return nil, &CannotRun{Line: unreachableLine(c), Reason: "without the bridge"}
 	}
 	defer resp.Body.Close()
-	data, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode == 403 {
 		return nil, &CannotRun{Line: refusedTokenLine(c), Reason: "with a token the bridge refuses"}
 	}
@@ -122,9 +123,21 @@ func HTTPCall(c Config, cmd map[string]any, timeout time.Duration) (map[string]a
 		return nil, &CannotRun{Line: httpStatusLine(resp.StatusCode),
 			Reason: fmt.Sprintf("while the bridge answers HTTP %d", resp.StatusCode)}
 	}
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, &CannotRun{
+			Line:   fmt.Sprintf("could not read the bridge response (%v)", err),
+			Reason: "while reading the bridge response",
+		}
+	}
 	var m map[string]any
 	if len(bytes.TrimSpace(data)) > 0 {
-		_ = json.Unmarshal(data, &m)
+		if err := json.Unmarshal(data, &m); err != nil {
+			return nil, &CannotRun{
+				Line:   fmt.Sprintf("the bridge returned invalid JSON (%v)", err),
+				Reason: "while the bridge returns invalid JSON",
+			}
+		}
 	}
 	if m == nil {
 		m = map[string]any{}
@@ -507,6 +520,12 @@ func runChecks(c Config, results *[]bool) (stop *CannotRun) {
 			"expression": "fetch('/?dia-body=1',{cache:'no-store'}).then(r=>r.status)", "awaitPromise": true},
 			40*time.Second)
 		c.Sleep(time.Second)
+		// network and body follow the worker's legacy selection, and a scoped
+		// attach deliberately leaves that alone (background.js:206, :249), so
+		// without this the probe is read from the session that never saw it and
+		// Network.getResponseBody answers -32000 (measured 17 Dec 2026). Our own
+		// tab is owned, so naming it here is allowed and moves only the reader.
+		call(map[string]any{"type": "attach", "tabId": ownTab}, 20*time.Second)
 		ownRes := defaultCall(map[string]any{"type": "network", "limit": 20})
 		ownReqs, _ := resultMap(ownRes)["requests"].([]any)
 		var ownProbe []map[string]any
@@ -563,15 +582,22 @@ func runChecks(c Config, results *[]bool) (stop *CannotRun) {
 	}
 	if data != "" {
 		raw, err := base64.StdEncoding.DecodeString(data)
-		if err == nil {
+		if err != nil {
+			appendOK("screenshot",
+				map[string]any{"ok": false, "error": fmt.Sprintf("invalid screenshot base64: %v", err)},
+				"")
+		} else {
 			path := c.ScreenshotPath
 			if path == "" {
 				path = "/tmp/dia-live-selftest.png"
 			}
-			_ = os.WriteFile(path, raw, 0o644)
-			appendOK("screenshot", res, fmt.Sprintf("%d bytes -> %s", len(raw), path))
-		} else {
-			appendOK("screenshot", res, "")
+			if err := writePrivateScreenshot(path, raw); err != nil {
+				appendOK("screenshot",
+					map[string]any{"ok": false, "error": fmt.Sprintf("could not write screenshot %s: %v", path, err)},
+					"")
+			} else {
+				appendOK("screenshot", res, fmt.Sprintf("%d bytes -> %s", len(raw), path))
+			}
 		}
 	} else {
 		appendOK("screenshot", res, "")
@@ -586,6 +612,34 @@ func runChecks(c Config, results *[]bool) (stop *CannotRun) {
 	} else {
 		appendOK("detach (banner cleared)",
 			map[string]any{"ok": false, "error": "no own tab was detached"}, "")
+	}
+	return nil
+}
+
+func writePrivateScreenshot(path string, raw []byte) error {
+	dir := filepath.Dir(path)
+	if dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return err
+		}
+	}
+	f, err := os.CreateTemp(dir, ".dia-selftest-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	if _, err := f.Write(raw); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
 	}
 	return nil
 }
