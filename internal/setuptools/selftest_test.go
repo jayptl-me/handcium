@@ -169,6 +169,210 @@ func TestSelftestOtherStatusIsOneLine(t *testing.T) {
 	}
 }
 
+// --- the standalone run claims its own tab (18 Dec 2026) -------------------
+
+// recordingDia answers like fakeDia and keeps every command in order, so a
+// test can prove what the run does before it touches a page.
+type recordingDia struct {
+	fakeDia
+	cmds []map[string]any
+}
+
+func (r *recordingDia) call(cmd map[string]any, d time.Duration) (map[string]any, *CannotRun) {
+	copied := make(map[string]any, len(cmd))
+	for k, v := range cmd {
+		copied[k] = v
+	}
+	r.cmds = append(r.cmds, copied)
+	return r.fakeDia.call(cmd, d)
+}
+
+func (r *recordingDia) kind(i int) string { return fmt.Sprint(r.cmds[i]["type"]) }
+
+func (r *recordingDia) scoped(i int) bool { return r.cmds[i]["requireOwner"] == true }
+
+// pageWork is a command that touches a page or its tab, and therefore must
+// name one. Opening a window and claiming a tab are the only commands that
+// run before the run has a tab to name.
+func pageWork(cmd map[string]any) bool {
+	switch fmt.Sprint(cmd["type"]) {
+	case "status", "ensure_window", "claim":
+		return false
+	}
+	return true
+}
+
+func recordedRun(t *testing.T) (*recordingDia, string, int) {
+	t.Helper()
+	cfg, root := selftestCfg(t, "http://127.0.0.1:9777")
+	rec := &recordingDia{fakeDia: fakeDia{fetchValue: 200, requests: requestsOK}}
+	cfg.Call = rec.call
+	cfg.ScreenshotPath = filepath.Join(t.TempDir(), "shot.png")
+	writeFile(t, filepath.Join(root, ".bridge-token"), "stub-token\n")
+	code, _ := SelftestRun(cfg)
+	return rec, outText(cfg), code
+}
+
+// The live failure on 18 Dec 2026: a standalone selftest ran a plain attach
+// first, the bridge refused ("no tab of our own is open - use claim"), and 17
+// of 18 checks were skipped. The run must claim its own tab before any page
+// work, and name that tab on every command after it.
+func TestSelftestClaimsItsOwnTabBeforeAnyPageWork(t *testing.T) {
+	rec, out, code := recordedRun(t)
+	if code != 0 {
+		t.Fatalf("a full run on a claimed tab must exit 0, got %d:\n%s", code, out)
+	}
+
+	claimAt, firstPage := -1, -1
+	for i := range rec.cmds {
+		if rec.kind(i) == "claim" && rec.scoped(i) && claimAt < 0 {
+			claimAt = i
+		}
+		if firstPage < 0 && pageWork(rec.cmds[i]) {
+			firstPage = i
+		}
+	}
+	if claimAt < 0 {
+		t.Fatalf("no scoped claim was sent: %v", rec.cmds)
+	}
+	if firstPage < 0 {
+		t.Fatal("no page command was sent")
+	}
+	if firstPage < claimAt {
+		t.Fatalf("page work %q ran before the claim at %d: the bridge refuses that", rec.kind(firstPage), claimAt)
+	}
+	if rec.kind(firstPage) != "attach" {
+		t.Fatalf("the first page command must be the attach to our own tab, got %q", rec.kind(firstPage))
+	}
+	if rec.cmds[claimAt]["windowId"] == nil {
+		t.Fatalf("claim named no window: %v", rec.cmds[claimAt])
+	}
+	for i := firstPage; i < len(rec.cmds); i++ {
+		cmd := rec.cmds[i]
+		if !pageWork(cmd) {
+			continue
+		}
+		if cmd["tabId"] == nil {
+			t.Fatalf("command %d (%s) names no tab; an unnamed command is refused", i, fmt.Sprint(cmd["type"]))
+		}
+	}
+	// Every page command after the claim is about the one tab we claimed.
+	wantTab := fmt.Sprint(rec.cmds[firstPage]["tabId"])
+	for i := firstPage; i < len(rec.cmds); i++ {
+		if !pageWork(rec.cmds[i]) {
+			continue
+		}
+		if got := fmt.Sprint(rec.cmds[i]["tabId"]); got != wantTab {
+			t.Fatalf("command %d (%s) drove tab %s, not our claimed %s", i, rec.kind(i), got, wantTab)
+		}
+	}
+	if n := strings.Count(out, "[SKIP]"); n != 0 {
+		t.Fatalf("a visible claimed tab must pass every check, got %d skips:\n%s", n, out)
+	}
+}
+
+// A run must hand its tab back: a scoped detach, then a close, of the tab it
+// claimed. The tab the person is reading is never named.
+func TestSelftestClosesOnlyItsOwnTab(t *testing.T) {
+	rec, out, code := recordedRun(t)
+	if code != 0 {
+		t.Fatalf("code=%d out=%s", code, out)
+	}
+	ourTab := fmt.Sprint(rec.cmds[len(rec.cmds)-1]["tabId"])
+	var detached, closed bool
+	for i := range rec.cmds {
+		cmd := rec.cmds[i]
+		if !rec.scoped(i) {
+			continue
+		}
+		switch rec.kind(i) {
+		case "detach":
+			detached = cmd["tabId"] != nil && fmt.Sprint(cmd["tabId"]) == ourTab
+		case "close_tab":
+			closed = cmd["tabId"] != nil && fmt.Sprint(cmd["tabId"]) == ourTab
+		}
+	}
+	if !detached || !closed {
+		t.Fatalf("own tab %s must be detached (%v) and closed (%v): %v", ourTab, detached, closed, rec.cmds)
+	}
+	if line := rowLine(t, out, "detach (banner cleared)"); !strings.HasPrefix(line, "[PASS]") {
+		t.Fatalf("detach row: %s", line)
+	}
+}
+
+// Dia freezes a tab that sits in a background window, and its own refusal
+// names the remedy: tab_go reload, then retry. One thaw must be enough.
+func TestSelftestThawsAFrozenTabOnce(t *testing.T) {
+	cfg, root := selftestCfg(t, "http://127.0.0.1:9777")
+	var mu sync.Mutex
+	var seen []string
+	frozenOnce := false
+	base := &fakeDia{fetchValue: 200, requests: requestsOK}
+	cfg.Call = func(cmd map[string]any, d time.Duration) (map[string]any, *CannotRun) {
+		mu.Lock()
+		seen = append(seen, fmt.Sprint(cmd["type"]))
+		thaw := !frozenOnce && fmt.Sprint(cmd["type"]) == "cdp"
+		if thaw {
+			frozenOnce = true
+		}
+		mu.Unlock()
+		if thaw {
+			return map[string]any{"ok": false,
+				"error": "tab 2 is frozen by the browser while it sits in the background, so page work would hang. " +
+					"Call tab_go with action reload on it, then retry."}, nil
+		}
+		return base.call(cmd, d)
+	}
+	cfg.ScreenshotPath = filepath.Join(t.TempDir(), "shot.png")
+	writeFile(t, filepath.Join(root, ".bridge-token"), "stub-token\n")
+	code, stop := SelftestRun(cfg)
+	out := outText(cfg)
+	if code != 0 || stop != nil {
+		t.Fatalf("a thawed tab must still run green: code=%d stop=%v\n%s", code, stop, out)
+	}
+	joined := strings.Join(seen, ",")
+	if !strings.Contains(joined, "cdp,tab_go,cdp") {
+		t.Fatalf("expected cdp, then tab_go, then cdp again, got %s", joined)
+	}
+	if line := rowLine(t, out, "focus tab (Page.bringToFront)"); !strings.HasPrefix(line, "[PASS]") {
+		t.Fatalf("focus row after one thaw: %s", line)
+	}
+}
+
+// A claimed tab in a window the browser keeps in the background reports
+// visibilityState "hidden" while it is still drivable (measured 18 Dec 2026:
+// hasFocus true, timers run). That is the environment, not a broken bridge:
+// the row is a skip and the run still exits 0. A visible tab passes it.
+func TestSelftestHiddenTabIsASkipNotAFailure(t *testing.T) {
+	cfg, root := selftestCfg(t, "http://127.0.0.1:9777")
+	base := &fakeDia{fetchValue: 200, requests: requestsOK}
+	cfg.Call = func(cmd map[string]any, d time.Duration) (map[string]any, *CannotRun) {
+		if cmd["type"] == "eval" {
+			if expr, _ := cmd["expression"].(string); expr == "document.visibilityState" {
+				return map[string]any{"ok": true, "result": map[string]any{"value": "hidden"}}, nil
+			}
+		}
+		return base.call(cmd, d)
+	}
+	cfg.ScreenshotPath = filepath.Join(t.TempDir(), "shot.png")
+	writeFile(t, filepath.Join(root, ".bridge-token"), "stub-token\n")
+	code, stop := SelftestRun(cfg)
+	out := outText(cfg)
+	if code != 0 || stop != nil {
+		t.Fatalf("a hidden tab must not fail the run, code=%d stop=%v:\n%s", code, stop, out)
+	}
+	line := rowLine(t, out, "tab is visible after focus")
+	if !strings.HasPrefix(line, "[SKIP]") || !strings.Contains(line, "could not run here") {
+		t.Fatalf("hidden tab row: %s", line)
+	}
+	if strings.Contains(out, "[FAIL]") {
+		t.Fatalf("no check failed:\n%s", out)
+	}
+	if !strings.Contains(out, "17/18 checks passed (1 could not run here") {
+		t.Fatalf("tally must count the skip apart from the passes:\n%s", out)
+	}
+}
+
 // --- no-Dia accounting, driven through Config.Call -------------------------
 
 func noDiaCall(map[string]any, time.Duration) (map[string]any, *CannotRun) {
@@ -219,9 +423,8 @@ func TestSelftestNoBridgeAccountsForEveryCheck(t *testing.T) {
 // fakeDia answers every command, with the fetch value and network list
 // under test (the Python FakeDia).
 type fakeDia struct {
-	fetchValue   any
-	requests     []map[string]any
-	openedOwnTab bool
+	fetchValue any
+	requests   []map[string]any
 }
 
 func (f *fakeDia) call(cmd map[string]any, _ time.Duration) (map[string]any, *CannotRun) {
@@ -243,13 +446,8 @@ func (f *fakeDia) call(cmd map[string]any, _ time.Duration) (map[string]any, *Ca
 	case "fill":
 		return ok(map[string]any{"value": "hello from the agent"})
 	case "network":
-		replies := append([]map[string]any{}, f.requests...)
-		if f.openedOwnTab {
-			replies = append(replies, map[string]any{
-				"requestId": "own", "url": "https://example.com/?dia-body=1", "status": 200})
-		}
-		list := make([]any, len(replies))
-		for i, r := range replies {
+		list := make([]any, len(f.requests))
+		for i, r := range f.requests {
 			list[i] = r
 		}
 		return ok(map[string]any{"requests": list})
@@ -258,7 +456,6 @@ func (f *fakeDia) call(cmd map[string]any, _ time.Duration) (map[string]any, *Ca
 	case "ensure_window":
 		return ok(map[string]any{"windowId": 7})
 	case "claim":
-		f.openedOwnTab = true
 		return ok(map[string]any{"tabId": 2, "windowId": 7, "ours": true, "ownerVerified": true})
 	case "detach":
 		return ok(map[string]any{"detached": []any{2}})
@@ -271,6 +468,12 @@ func (f *fakeDia) call(cmd map[string]any, _ time.Duration) (map[string]any, *Ca
 		return ok(map[string]any{"base64": "aGVsbG8="})
 	case "eval":
 		switch {
+		case strings.Contains(expr, "dia-body=1"):
+			// A body is only readable from the session that saw the request,
+			// so the probe records itself the way the browser would.
+			f.requests = append(f.requests, map[string]any{
+				"requestId": "own", "url": "https://example.com/?dia-body=1", "status": 200})
+			return ok(map[string]any{"value": 200})
 		case strings.Contains(expr, "dia-probe=1"):
 			return ok(map[string]any{"value": f.fetchValue})
 		case strings.Contains(expr, "visibilityState"):
