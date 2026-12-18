@@ -2,6 +2,7 @@ package setuptools
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"net"
 	"net/http"
@@ -566,8 +567,12 @@ func TestSelftestHiddenTabWithAFailingRowStillFails(t *testing.T) {
 	}
 }
 
-// A refusal that carries its own words must be shown, not replaced by a
-// generic line: the person reads why the bridge said no.
+// A refusal must reach the screen in the shape the bridge really sends it.
+// The only reason+fix refusal in the product is ensure_window, and a refused
+// window is a SUCCESSFUL send whose refusal sits one level down in the result
+// map (extension/background.js:892, forwarded whole by internal/bridge, read
+// from the result map by internal/mcpserver/tools2.go:290-304). A reader that
+// only looks at the top level prints the generic line and hides both.
 func TestSelftestRefusalNamesItsReason(t *testing.T) {
 	cfg, root := selftestCfg(t, "http://127.0.0.1:9777")
 	cfg.Call = func(cmd map[string]any, d time.Duration) (map[string]any, *CannotRun) {
@@ -575,9 +580,11 @@ func TestSelftestRefusalNamesItsReason(t *testing.T) {
 		case "status":
 			return map[string]any{"ok": true, "result": map[string]any{}}, nil
 		case "ensure_window":
-			return map[string]any{"ok": false, "refused": true,
-				"reason": "the browser has too many windows open",
-				"fix":    "close a window and run this again"}, nil
+			return map[string]any{"ok": true, "result": map[string]any{
+				"refused": true,
+				"reason":  "the browser has too many windows open",
+				"fix":     "close a window and run this again",
+			}}, nil
 		}
 		return map[string]any{"ok": true, "result": map[string]any{}}, nil
 	}
@@ -589,8 +596,46 @@ func TestSelftestRefusalNamesItsReason(t *testing.T) {
 	if !strings.Contains(stop.Line, "too many windows") {
 		t.Fatalf("the refusal's own reason must reach the screen: %q", stop.Line)
 	}
+	if !strings.Contains(stop.Line, "close a window and run this again") {
+		t.Fatalf("the remedy must not be dropped: %q", stop.Line)
+	}
 	if strings.Contains(stop.Line, "without an error line") {
 		t.Fatalf("the generic line must not replace the reason: %q", stop.Line)
+	}
+}
+
+// The bridge refuses some scoped commands with a status and its own sentence
+// in the body - a 409 carries "session cleanup is already in progress". The
+// person must read that sentence, not "see its log for the cause", and the
+// status must stay visible beside it.
+func TestSelftestScopedRefusalShowsTheHTTPReason(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var sent map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&sent)
+		cmd, _ := sent["cmd"].(map[string]any)
+		if fmt.Sprint(cmd["type"]) == "status" {
+			w.Header().Set("content-type", "application/json")
+			_, _ = w.Write([]byte(`{"ok": true, "result": {}}`))
+			return
+		}
+		w.WriteHeader(409)
+		_, _ = w.Write([]byte(`{"ok": false, "error": "session cleanup is already in progress"}`))
+	}))
+	t.Cleanup(srv.Close)
+	cfg, root := selftestCfg(t, srv.URL)
+	writeFile(t, filepath.Join(root, ".bridge-token"), selftestToken+"\n")
+	code, stop := SelftestRun(cfg)
+	if code != 1 || stop == nil {
+		t.Fatalf("code=%d stop=%v", code, stop)
+	}
+	if !strings.Contains(stop.Line, "session cleanup is already in progress") {
+		t.Fatalf("the bridge's own reason must reach the screen: %q", stop.Line)
+	}
+	if !strings.Contains(stop.Line, "409") {
+		t.Fatalf("the status stays visible beside the reason: %q", stop.Line)
+	}
+	if strings.Contains(stop.Line, "see its log for the cause") {
+		t.Fatalf("the generic cause line must be gone: %q", stop.Line)
 	}
 }
 

@@ -120,7 +120,8 @@ func HTTPCall(c Config, cmd map[string]any, timeout time.Duration) (map[string]a
 		return nil, &CannotRun{Line: refusedTokenLine(c), Reason: "with a token the bridge refuses"}
 	}
 	if resp.StatusCode != 200 {
-		return nil, &CannotRun{Line: httpStatusLine(resp.StatusCode),
+		data, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		return nil, &CannotRun{Line: statusReasonLine(resp.StatusCode, data),
 			Reason: fmt.Sprintf("while the bridge answers HTTP %d", resp.StatusCode)}
 	}
 	data, err := io.ReadAll(resp.Body)
@@ -195,7 +196,7 @@ func (c Config) scopedCall(cmd map[string]any, timeout time.Duration) map[string
 	defer resp.Body.Close()
 	data, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode != 200 {
-		return map[string]any{"ok": false, "error": httpStatusLine(resp.StatusCode)}
+		return map[string]any{"ok": false, "error": statusReasonLine(resp.StatusCode, data)}
 	}
 	var m map[string]any
 	if json.Unmarshal(data, &m) != nil || m["scopedProtocol"] != lease.ScopedProtocol {
@@ -348,15 +349,61 @@ func skipLine(c Config, name, reason string) {
 }
 
 // scopedFailureLine is the one line a person reads when a claim or another
-// scoped command did not answer: the bridge's own words first, then its
-// reason, then its fix, and only then a generic line.
+// scoped command did not answer: the bridge's own explanation, then a generic
+// line only when the reply carries none.
 func scopedFailureLine(res map[string]any) string {
-	for _, key := range []string{"error", "reason", "fix"} {
-		if line := strings.TrimSpace(orEmptyStr(res[key])); line != "" {
-			return sysutil.TruncateRunes(line, 200)
-		}
+	if line := refusalWords(res); line != "" {
+		return line
 	}
 	return "the bridge answered a scoped command without an error line"
+}
+
+// refusalWords is the bridge's own explanation, wherever it put it. A plain
+// refusal carries error, reason or fix at the top of the reply, and a
+// successful send can wrap a refusal inside its result map: ensure_window
+// answers {receipt, ok:true, result:{refused:true, reason, fix}}, which the
+// bridge forwards unchanged and the MCP tools read from the result map. The
+// remedy is kept beside its reason, so a refused window says both why and
+// what to do.
+func refusalWords(res map[string]any) string {
+	var reason, fix string
+	for _, m := range []map[string]any{res, resultMap(res)} {
+		if reason == "" {
+			reason = fieldWords(m, "error")
+		}
+		if reason == "" {
+			reason = fieldWords(m, "reason")
+		}
+		if fix == "" {
+			fix = fieldWords(m, "fix")
+		}
+	}
+	switch {
+	case reason != "" && fix != "":
+		return sysutil.TruncateRunes(reason+"; "+fix, 200)
+	case reason != "":
+		return sysutil.TruncateRunes(reason, 200)
+	default:
+		return sysutil.TruncateRunes(fix, 200)
+	}
+}
+
+// statusReasonLine is what a person reads when the bridge answers with a
+// status other than 200: the code, and the sentence the bridge sent with it
+// when it sent one - a 409 carries "session cleanup is already in progress".
+// A status with no body still says where the cause is.
+func statusReasonLine(code int, body []byte) string {
+	var m map[string]any
+	if json.Unmarshal(body, &m) == nil {
+		if reason := refusalWords(m); reason != "" {
+			return fmt.Sprintf("the bridge answered HTTP %d: %s", code, reason)
+		}
+	}
+	return httpStatusLine(code)
+}
+
+func fieldWords(m map[string]any, key string) string {
+	return strings.TrimSpace(orEmptyStr(m[key]))
 }
 
 // frozenReply is the browser's own explanation that a background tab cannot
