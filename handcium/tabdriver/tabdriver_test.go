@@ -2,7 +2,10 @@ package tabdriver
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -373,6 +376,718 @@ func TestCountShapes(t *testing.T) {
 	}
 }
 
+type capturedCall struct {
+	Path    string
+	Env     map[string]any
+	Timeout time.Duration
+}
+
+func captureSend(t *testing.T, fn func(path string, env map[string]any, timeout time.Duration) (map[string]any, error)) *[]capturedCall {
+	t.Helper()
+	var sent []capturedCall
+	old := sendFunc
+	sendFunc = func(path string, body []byte, timeout time.Duration) (map[string]any, error) {
+		var env map[string]any
+		if err := json.Unmarshal(body, &env); err != nil {
+			t.Fatalf("unmarshal sent body: %v", err)
+		}
+		sent = append(sent, capturedCall{Path: path, Env: env, Timeout: timeout})
+		return fn(path, env, timeout)
+	}
+	oldHealth := healthFunc
+	healthFunc = func() any { return map[string]any{"pollers": 1} }
+	t.Cleanup(func() { sendFunc = old; healthFunc = oldHealth })
+	return &sent
+}
+
+func scopedOK(result map[string]any) map[string]any {
+	return map[string]any{
+		"ok":             true,
+		"scopedProtocol": lease.ScopedProtocol,
+		"result":         result,
+	}
+}
+
+func scopedErr(msg string) map[string]any {
+	return map[string]any{
+		"ok":             false,
+		"scopedProtocol": lease.ScopedProtocol,
+		"error":          msg,
+	}
+}
+
+func wireScopedCommand(t *testing.T, call capturedCall) map[string]any {
+	t.Helper()
+	if call.Path != lease.ScopedPath {
+		t.Fatalf("path = %q want %q", call.Path, lease.ScopedPath)
+	}
+	outer, ok := call.Env["cmd"].(map[string]any)
+	if !ok {
+		t.Fatalf("wire cmd = %T", call.Env["cmd"])
+	}
+	if outer["type"] != lease.ScopedProtocol {
+		t.Fatalf("wire envelope type = %v want %q", outer["type"], lease.ScopedProtocol)
+	}
+	inner, ok := outer["command"].(map[string]any)
+	if !ok {
+		t.Fatalf("wire inner command = %T", outer["command"])
+	}
+	return inner
+}
+
+func TestPostWrapsScopedCommandWithoutMutatingCallerMap(t *testing.T) {
+	sent := captureSend(t, func(path string, env map[string]any, timeout time.Duration) (map[string]any, error) {
+		return scopedOK(map[string]any{"value": 2}), nil
+	})
+
+	callerCmd := map[string]any{
+		"type":         "eval",
+		"tabId":        7,
+		"agent":        "owner-1",
+		"requireOwner": true,
+		"expression":   "1+1",
+	}
+	if _, err := Post(callerCmd, 5*time.Second); err != nil {
+		t.Fatalf("Post: %v", err)
+	}
+	if callerCmd["type"] != "eval" || callerCmd["agent"] != "owner-1" {
+		t.Fatalf("Post mutated caller map: %v", callerCmd)
+	}
+	if _, hasCommand := callerCmd["command"]; hasCommand {
+		t.Fatalf("Post mutated caller map with envelope key: %v", callerCmd)
+	}
+	if len(*sent) != 1 {
+		t.Fatalf("sent count = %d want 1", len(*sent))
+	}
+	inner := wireScopedCommand(t, (*sent)[0])
+	if inner["type"] != "eval" || inner["agent"] != "owner-1" || inner["expression"] != "1+1" {
+		t.Fatalf("wire inner cmd = %v", inner)
+	}
+
+	// Bare status remains on legacy /request.
+	captureSend(t, func(path string, env map[string]any, timeout time.Duration) (map[string]any, error) {
+		if path != "/request" {
+			t.Fatalf("status path = %q want /request", path)
+		}
+		return map[string]any{"ok": true, "result": map[string]any{}}, nil
+	})
+	if _, err := Post(map[string]any{"type": "status"}, 5*time.Second); err != nil {
+		t.Fatalf("Post status: %v", err)
+	}
+}
+
+func TestErrorTypeStrings(t *testing.T) {
+	bu := &BridgeUnavailable{Msg: "bridge down"}
+	if bu.Error() != "bridge down" {
+		t.Fatalf("BridgeUnavailable.Error() = %q", bu.Error())
+	}
+	tc := &TabClosed{Msg: "no such tab: 9"}
+	if tc.Error() != "no such tab: 9" {
+		t.Fatalf("TabClosed.Error() = %q", tc.Error())
+	}
+}
+
+func TestToken(t *testing.T) {
+	old := TokenPath
+	t.Cleanup(func() { TokenPath = old })
+
+	tokFile := filepath.Join(t.TempDir(), ".bridge-token")
+	if err := os.WriteFile(tokFile, []byte("  secret-token-123 \n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	TokenPath = tokFile
+	got, err := Token()
+	if err != nil {
+		t.Fatalf("Token(): %v", err)
+	}
+	if got != "secret-token-123" {
+		t.Fatalf("Token() = %q want %q", got, "secret-token-123")
+	}
+
+	TokenPath = filepath.Join(t.TempDir(), "does-not-exist")
+	if _, err := Token(); err == nil {
+		t.Fatal("Token() on missing file: want error, got nil")
+	}
+}
+
+func setupSendEnv(t *testing.T, serverURL, token string) {
+	t.Helper()
+	t.Setenv("DIA_BRIDGE", serverURL)
+	oldTokenPath := TokenPath
+	tokFile := filepath.Join(t.TempDir(), ".bridge-token")
+	if err := os.WriteFile(tokFile, []byte(token+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	TokenPath = tokFile
+	t.Cleanup(func() { TokenPath = oldTokenPath })
+}
+
+func TestSendFuncHTTPStatusHandling(t *testing.T) {
+	t.Run("200 OK sends headers and decodes JSON", func(t *testing.T) {
+		var gotMethod, gotPath, gotCT, gotTok string
+		var gotBody []byte
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotMethod = r.Method
+			gotPath = r.URL.Path
+			gotCT = r.Header.Get("content-type")
+			gotTok = r.Header.Get("x-bridge-token")
+			gotBody, _ = io.ReadAll(r.Body)
+			w.Header().Set("content-type", "application/json")
+			fmt.Fprint(w, `{"ok":true,"result":{"value":42}}`)
+		}))
+		defer srv.Close()
+		setupSendEnv(t, srv.URL, "tok-abc")
+
+		out, err := sendFunc("/request", []byte(`{"cmd":{"type":"ping"}}`), 2*time.Second)
+		if err != nil {
+			t.Fatalf("sendFunc 200: %v", err)
+		}
+		if gotMethod != http.MethodPost || gotPath != "/request" {
+			t.Fatalf("request = %s %s", gotMethod, gotPath)
+		}
+		if gotCT != "application/json" || gotTok != "tok-abc" {
+			t.Fatalf("headers ct=%q tok=%q", gotCT, gotTok)
+		}
+		if string(gotBody) != `{"cmd":{"type":"ping"}}` {
+			t.Fatalf("body = %q", string(gotBody))
+		}
+		if ok, _ := out["ok"].(bool); !ok {
+			t.Fatalf("out = %v want ok=true", out)
+		}
+	})
+
+	t.Run("403 structured bridge JSON preserves error and forces ok false", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusForbidden)
+			fmt.Fprint(w, `{"ok":false,"error":"forbidden: missing or bad x-bridge-token"}`)
+		}))
+		defer srv.Close()
+		setupSendEnv(t, srv.URL, "bad-tok")
+
+		out, err := sendFunc("/request", []byte(`{}`), 2*time.Second)
+		if err != nil {
+			t.Fatalf("sendFunc 403 JSON: unexpected err %v", err)
+		}
+		if ok, exists := out["ok"].(bool); !exists || ok {
+			t.Fatalf("403 out[ok] = %v (exists=%v) want false", ok, exists)
+		}
+		if msg, _ := out["error"].(string); !strings.Contains(msg, "forbidden") {
+			t.Fatalf("403 out[error] = %q want forbidden text", msg)
+		}
+	})
+
+	t.Run("409 structured bridge JSON forces ok false even if payload says ok true", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusConflict)
+			fmt.Fprint(w, `{"ok":true,"error":"reload refused: 1 command in flight"}`)
+		}))
+		defer srv.Close()
+		setupSendEnv(t, srv.URL, "tok")
+
+		out, err := sendFunc("/request", []byte(`{}`), 2*time.Second)
+		if err != nil {
+			t.Fatalf("sendFunc 409 JSON: unexpected err %v", err)
+		}
+		if ok, exists := out["ok"].(bool); !exists || ok {
+			t.Fatalf("409 out[ok] = %v (exists=%v) want false", ok, exists)
+		}
+		if msg, _ := out["error"].(string); !strings.Contains(msg, "reload refused") {
+			t.Fatalf("409 out[error] = %q want reload refused text", msg)
+		}
+	})
+
+	t.Run("empty 401 returns BridgeUnavailable with status code", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusUnauthorized)
+		}))
+		defer srv.Close()
+		setupSendEnv(t, srv.URL, "tok")
+
+		_, err := sendFunc("/request", []byte(`{}`), 2*time.Second)
+		var bu *BridgeUnavailable
+		if !errors.As(err, &bu) || !strings.Contains(bu.Msg, "401") {
+			t.Fatalf("401 empty err = %T (%v) want *BridgeUnavailable mentioning 401", err, err)
+		}
+	})
+
+	t.Run("empty 500 returns BridgeUnavailable with status code", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusInternalServerError)
+		}))
+		defer srv.Close()
+		setupSendEnv(t, srv.URL, "tok")
+
+		_, err := sendFunc("/request", []byte(`{}`), 2*time.Second)
+		var bu *BridgeUnavailable
+		if !errors.As(err, &bu) || !strings.Contains(bu.Msg, "500") {
+			t.Fatalf("500 empty err = %T (%v) want *BridgeUnavailable mentioning 500", err, err)
+		}
+	})
+
+	t.Run("HTML 500 returns BridgeUnavailable with status code", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusInternalServerError)
+			fmt.Fprint(w, `<html><body>500 Internal Server Error</body></html>`)
+		}))
+		defer srv.Close()
+		setupSendEnv(t, srv.URL, "tok")
+
+		_, err := sendFunc("/request", []byte(`{}`), 2*time.Second)
+		var bu *BridgeUnavailable
+		if !errors.As(err, &bu) || !strings.Contains(bu.Msg, "500") {
+			t.Fatalf("500 HTML err = %T (%v) want *BridgeUnavailable mentioning 500", err, err)
+		}
+	})
+
+	t.Run("non-2xx JSON without non-empty error string returns BridgeUnavailable", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusBadGateway)
+			fmt.Fprint(w, `{"ok":true}`)
+		}))
+		defer srv.Close()
+		setupSendEnv(t, srv.URL, "tok")
+
+		_, err := sendFunc("/request", []byte(`{}`), 2*time.Second)
+		var bu *BridgeUnavailable
+		if !errors.As(err, &bu) || !strings.Contains(bu.Msg, "502") {
+			t.Fatalf("502 JSON without error err = %T (%v) want *BridgeUnavailable mentioning 502", err, err)
+		}
+	})
+
+	t.Run("connection failure returns BridgeUnavailable", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+		url := srv.URL
+		srv.Close()
+		setupSendEnv(t, url, "tok")
+
+		_, err := sendFunc("/request", []byte(`{}`), 2*time.Second)
+		var bu *BridgeUnavailable
+		if !errors.As(err, &bu) {
+			t.Fatalf("connection failure err = %T (%v) want *BridgeUnavailable", err, err)
+		}
+	})
+}
+
+func TestTabClosePropagatesBridgeErrors(t *testing.T) {
+	tab := &Tab{ID: 42, Owner: "test-owner"}
+
+	t.Run("ok response returns nil and sends owner-scoped close_tab", func(t *testing.T) {
+		sent := captureSend(t, func(path string, env map[string]any, timeout time.Duration) (map[string]any, error) {
+			return scopedOK(map[string]any{"closed": 42}), nil
+		})
+		if err := tab.Close(); err != nil {
+			t.Fatalf("Close ok: %v", err)
+		}
+		cmd := wireScopedCommand(t, (*sent)[0])
+		if cmd["type"] != "close_tab" || cmd["tabId"] != float64(42) || cmd["agent"] != "test-owner" || cmd["requireOwner"] != true {
+			t.Fatalf("close_tab cmd = %v", cmd)
+		}
+	})
+
+	t.Run("unconfirmed close returns error", func(t *testing.T) {
+		captureSend(t, func(path string, env map[string]any, timeout time.Duration) (map[string]any, error) {
+			return scopedOK(map[string]any{"closed": 99}), nil
+		})
+		if err := tab.Close(); err == nil {
+			t.Fatal("Close with wrong closed tabId: want error")
+		}
+	})
+
+	t.Run("ownerless tab is refused", func(t *testing.T) {
+		if err := (&Tab{ID: 42}).Close(); err == nil {
+			t.Fatal("ownerless tab Close: want error")
+		}
+	})
+
+	t.Run("bridge error payload is returned", func(t *testing.T) {
+		captureSend(t, func(path string, env map[string]any, timeout time.Duration) (map[string]any, error) {
+			return scopedErr("tab not owned"), nil
+		})
+		err := tab.Close()
+		if err == nil || !strings.Contains(err.Error(), "tab not owned") {
+			t.Fatalf("Close bridge error = %v want tab not owned", err)
+		}
+	})
+
+	t.Run("no such tab maps to TabClosed", func(t *testing.T) {
+		captureSend(t, func(path string, env map[string]any, timeout time.Duration) (map[string]any, error) {
+			return scopedErr("no such tab: 42"), nil
+		})
+		err := tab.Close()
+		var tc *TabClosed
+		if !errors.As(err, &tc) {
+			t.Fatalf("Close no such tab err = %T (%v) want *TabClosed", err, err)
+		}
+	})
+
+	t.Run("timeout maps to BridgeUnavailable", func(t *testing.T) {
+		captureSend(t, func(path string, env map[string]any, timeout time.Duration) (map[string]any, error) {
+			return scopedErr(timeoutText), nil
+		})
+		err := tab.Close()
+		var bu *BridgeUnavailable
+		if !errors.As(err, &bu) {
+			t.Fatalf("Close timeout err = %T (%v) want *BridgeUnavailable", err, err)
+		}
+	})
+}
+
+func TestClaimValidationAndAgentStamp(t *testing.T) {
+	t.Run("valid integral float64 tabId and windowId", func(t *testing.T) {
+		sent := captureSend(t, func(path string, env map[string]any, timeout time.Duration) (map[string]any, error) {
+			outer := env["cmd"].(map[string]any)
+			inner := outer["command"].(map[string]any)
+			if inner["type"] == "ensure_window" {
+				return scopedOK(map[string]any{"windowId": float64(5)}), nil
+			}
+			return scopedOK(map[string]any{
+				"tabId":         float64(77),
+				"windowId":      float64(5),
+				"ours":          true,
+				"ownerVerified": true,
+			}), nil
+		})
+		tab, err := Claim("https://example.com", true)
+		if err != nil {
+			t.Fatalf("Claim: %v", err)
+		}
+		if tab.ID != 77 || tab.WindowID == nil || *tab.WindowID != 5 || !lease.ValidOwner(tab.Owner) {
+			t.Fatalf("Claim tab = %+v", tab)
+		}
+		if len(*sent) != 2 {
+			t.Fatalf("Claim sent %d calls want 2 (ensure_window + claim)", len(*sent))
+		}
+		cmd := wireScopedCommand(t, (*sent)[1])
+		if cmd["type"] != "claim" || cmd["url"] != "https://example.com" || cmd["active"] != true || cmd["agent"] != tab.Owner {
+			t.Fatalf("claim cmd = %v", cmd)
+		}
+	})
+
+	for _, bad := range []struct {
+		name  string
+		tabID any
+	}{
+		{"fractional float64", 12.5},
+		{"NaN", math.NaN()},
+		{"+Inf", math.Inf(1)},
+		{"-Inf", math.Inf(-1)},
+		{"string", "77"},
+		{"nil", nil},
+	} {
+		t.Run("rejects "+bad.name, func(t *testing.T) {
+			captureSend(t, func(path string, env map[string]any, timeout time.Duration) (map[string]any, error) {
+				return scopedOK(map[string]any{
+					"tabId":         bad.tabID,
+					"windowId":      5,
+					"ours":          true,
+					"ownerVerified": true,
+				}), nil
+			})
+			tab, err := ClaimFor("owner-1", "https://example.com", false, 5)
+			if err == nil || tab != nil {
+				t.Fatalf("ClaimFor(%s) = (%+v, %v) want error", bad.name, tab, err)
+			}
+		})
+	}
+
+	t.Run("rejects non-map result", func(t *testing.T) {
+		captureSend(t, func(path string, env map[string]any, timeout time.Duration) (map[string]any, error) {
+			return map[string]any{"ok": true, "scopedProtocol": lease.ScopedProtocol, "result": "not-a-map"}, nil
+		})
+		if _, err := ClaimFor("owner-1", "https://example.com", false, 5); err == nil {
+			t.Fatal("ClaimFor non-map result: want error")
+		}
+	})
+}
+
+func TestTabMethods(t *testing.T) {
+	t.Run("JS returns value and handles errors", func(t *testing.T) {
+		sent := captureSend(t, func(path string, env map[string]any, timeout time.Duration) (map[string]any, error) {
+			return scopedOK(map[string]any{"value": "hello"}), nil
+		})
+		tab := &Tab{ID: 11, Owner: "test-owner"}
+		v, err := tab.JS("document.title")
+		if err != nil || v != "hello" {
+			t.Fatalf("JS = (%v, %v) want (hello, nil)", v, err)
+		}
+		cmd := wireScopedCommand(t, (*sent)[0])
+		if cmd["type"] != "eval" || cmd["tabId"] != float64(11) || cmd["expression"] != "document.title" || cmd["agent"] != "test-owner" {
+			t.Fatalf("JS cmd = %v", cmd)
+		}
+
+		captureSend(t, func(path string, env map[string]any, timeout time.Duration) (map[string]any, error) {
+			return scopedErr("no such tab: 11"), nil
+		})
+		_, err = tab.JS("1")
+		var tc *TabClosed
+		if !errors.As(err, &tc) {
+			t.Fatalf("JS closed err = %T (%v) want *TabClosed", err, err)
+		}
+	})
+
+	t.Run("Reload sends tab_go with extended timeout and verifies tabId", func(t *testing.T) {
+		var gotTimeout time.Duration
+		sent := captureSend(t, func(path string, env map[string]any, timeout time.Duration) (map[string]any, error) {
+			gotTimeout = timeout
+			return scopedOK(map[string]any{"tabId": 12, "loaded": true}), nil
+		})
+		tab := &Tab{ID: 12, Owner: "test-owner"}
+		res, err := tab.Reload(15)
+		if err != nil {
+			t.Fatalf("Reload: %v", err)
+		}
+		if m, ok := res.(map[string]any); !ok || m["loaded"] != true {
+			t.Fatalf("Reload res = %v", res)
+		}
+		wantTimeout := TabWait + 15*time.Second + 10*time.Second
+		if gotTimeout != wantTimeout {
+			t.Fatalf("Reload timeout = %v want %v", gotTimeout, wantTimeout)
+		}
+		cmd := wireScopedCommand(t, (*sent)[0])
+		if cmd["type"] != "tab_go" || cmd["action"] != "reload" || cmd["wait"] != float64(15) || cmd["agent"] != "test-owner" {
+			t.Fatalf("Reload cmd = %v", cmd)
+		}
+
+		captureSend(t, func(path string, env map[string]any, timeout time.Duration) (map[string]any, error) {
+			return scopedOK(map[string]any{"tabId": 999}), nil
+		})
+		if _, err := tab.Reload(5); err == nil {
+			t.Fatal("Reload mismatched tabId: want error")
+		}
+	})
+
+	t.Run("CDP defaults nil params and extracts result", func(t *testing.T) {
+		sent := captureSend(t, func(path string, env map[string]any, timeout time.Duration) (map[string]any, error) {
+			return scopedOK(map[string]any{"result": map[string]any{"ok": true}}), nil
+		})
+		tab := &Tab{ID: 13, Owner: "test-owner"}
+		res, err := tab.CDP("Page.reload", nil)
+		if err != nil {
+			t.Fatalf("CDP: %v", err)
+		}
+		if m, ok := res.(map[string]any); !ok || m["ok"] != true {
+			t.Fatalf("CDP res = %v", res)
+		}
+		cmd := wireScopedCommand(t, (*sent)[0])
+		if cmd["type"] != "cdp" || cmd["method"] != "Page.reload" || cmd["agent"] != "test-owner" {
+			t.Fatalf("CDP cmd = %v", cmd)
+		}
+		if params, ok := cmd["params"].(map[string]any); !ok || len(params) != 0 {
+			t.Fatalf("CDP nil params = %#v want empty map", cmd["params"])
+		}
+
+		captureSend(t, func(path string, env map[string]any, timeout time.Duration) (map[string]any, error) {
+			return scopedOK(map[string]any{}), nil
+		})
+		if res, err := tab.CDP("Input.insertText", map[string]any{"text": "hi"}); err != nil || res != nil {
+			t.Fatalf("CDP nil result = (%v, %v) want (nil, nil)", res, err)
+		}
+	})
+
+	t.Run("Network is refused for scoped tabs", func(t *testing.T) {
+		tab := &Tab{ID: 14, Owner: "test-owner"}
+		if _, err := tab.Network("api.example.com", 10); err == nil {
+			t.Fatal("Network on scoped tab: want refusal error")
+		}
+	})
+
+	t.Run("Release sends owner-scoped release with and without windowId", func(t *testing.T) {
+		sent := captureSend(t, func(path string, env map[string]any, timeout time.Duration) (map[string]any, error) {
+			return scopedOK(map[string]any{}), nil
+		})
+		win := 99
+		(&Tab{ID: 15}).Release() // ownerless: ignored
+		(&Tab{ID: 15, Owner: "test-owner"}).Release()
+		(&Tab{ID: 16, Owner: "test-owner", WindowID: &win}).Release()
+
+		if len(*sent) != 2 {
+			t.Fatalf("Release sent = %d want 2", len(*sent))
+		}
+		cmd0 := wireScopedCommand(t, (*sent)[0])
+		if cmd0["type"] != "release" || cmd0["agent"] != "test-owner" {
+			t.Fatalf("Release without window cmd = %v", cmd0)
+		}
+		if _, hasWin := cmd0["windowId"]; hasWin {
+			t.Fatalf("Release without window unexpectedly set windowId: %v", cmd0)
+		}
+		cmd1 := wireScopedCommand(t, (*sent)[1])
+		if cmd1["type"] != "release" || cmd1["agent"] != "test-owner" || cmd1["windowId"] != float64(99) {
+			t.Fatalf("Release with window cmd = %v", cmd1)
+		}
+	})
+}
+func withTabdriverExecAndCwd(t *testing.T, exe, cwd string) {
+	t.Helper()
+	oldExe, oldCwd := osExecutable, osGetwd
+	osExecutable = func() (string, error) { return exe, nil }
+	osGetwd = func() (string, error) { return cwd, nil }
+	t.Cleanup(func() {
+		osExecutable = oldExe
+		osGetwd = oldCwd
+	})
+}
+
+func TestDefaultTokenPathPriorityAndModuleCheck(t *testing.T) {
+	t.Setenv("DIA_TOKEN_FILE", "")
+	t.Setenv("HANDCIUM_TOKEN_FILE", "")
+	t.Setenv("DIA_BRIDGE_TOKEN_PATH", "")
+
+	t.Run("executable path wins over cwd token", func(t *testing.T) {
+		exeRoot := t.TempDir()
+		exeTok := filepath.Join(exeRoot, ".bridge-token")
+		if err := os.WriteFile(exeTok, []byte("exe-tok\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		exePath := filepath.Join(exeRoot, "bin", "handcium")
+		if err := os.MkdirAll(filepath.Dir(exePath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(exePath, []byte("#!/bin/sh\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		cwdRoot := t.TempDir()
+		if err := os.WriteFile(filepath.Join(cwdRoot, "go.mod"), []byte("module github.com/jayptl-me/handcium\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(cwdRoot, ".bridge-token"), []byte("cwd-tok\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		withTabdriverExecAndCwd(t, exePath, cwdRoot)
+		if got := defaultTokenPath(); got != exeTok {
+			t.Fatalf("defaultTokenPath() = %q, want %q", got, exeTok)
+		}
+	})
+
+	t.Run("planted token in untrusted repo is ignored and falls back to exe dir", func(t *testing.T) {
+		exeDir := t.TempDir()
+		exePath := filepath.Join(exeDir, "handcium")
+		if err := os.WriteFile(exePath, []byte("#!/bin/sh\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		untrusted := t.TempDir()
+		if err := os.WriteFile(filepath.Join(untrusted, "go.mod"), []byte("module example.com/evil\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(untrusted, ".bridge-token"), []byte("evil-tok\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		withTabdriverExecAndCwd(t, exePath, untrusted)
+		want := filepath.Join(exeDir, ".bridge-token")
+		if got := defaultTokenPath(); got != want {
+			t.Fatalf("defaultTokenPath() = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("verified handcium checkout cwd fallback works during go run", func(t *testing.T) {
+		goRunDir := t.TempDir()
+		exePath := filepath.Join(goRunDir, "handcium")
+		if err := os.WriteFile(exePath, []byte("#!/bin/sh\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		checkout := t.TempDir()
+		if err := os.WriteFile(filepath.Join(checkout, "go.mod"), []byte("module github.com/jayptl-me/handcium\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		tok := filepath.Join(checkout, ".bridge-token")
+		if err := os.WriteFile(tok, []byte("dev-tok\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		sub := filepath.Join(checkout, "handcium", "tabdriver")
+		if err := os.MkdirAll(sub, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		withTabdriverExecAndCwd(t, exePath, sub)
+		if got := defaultTokenPath(); got != tok {
+			t.Fatalf("defaultTokenPath() = %q, want %q", got, tok)
+		}
+	})
+
+	t.Run("token above verified checkout root is not matched via cwd fallback", func(t *testing.T) {
+		goRunDir := t.TempDir()
+		exePath := filepath.Join(goRunDir, "handcium")
+		if err := os.WriteFile(exePath, []byte("#!/bin/sh\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		parent := t.TempDir()
+		if err := os.WriteFile(filepath.Join(parent, ".bridge-token"), []byte("outer-tok\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		checkout := filepath.Join(parent, "handcium")
+		if err := os.MkdirAll(checkout, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(checkout, "go.mod"), []byte("module github.com/jayptl-me/handcium\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		withTabdriverExecAndCwd(t, exePath, checkout)
+		want := filepath.Join(goRunDir, ".bridge-token")
+		if got := defaultTokenPath(); got != want {
+			t.Fatalf("defaultTokenPath() = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("symlinked executable locates token in target checkout", func(t *testing.T) {
+		checkout := t.TempDir()
+		tok := filepath.Join(checkout, ".bridge-token")
+		if err := os.WriteFile(tok, []byte("real-tok\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		realExe := filepath.Join(checkout, "handcium")
+		if err := os.WriteFile(realExe, []byte("#!/bin/sh\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		linkDir := t.TempDir()
+		linkExe := filepath.Join(linkDir, "handcium")
+		if err := os.Symlink(realExe, linkExe); err != nil {
+			t.Fatal(err)
+		}
+
+		untrusted := t.TempDir()
+		if err := os.WriteFile(filepath.Join(untrusted, ".bridge-token"), []byte("planted\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		withTabdriverExecAndCwd(t, linkExe, untrusted)
+		if got := defaultTokenPath(); got != tok {
+			t.Fatalf("defaultTokenPath() = %q, want %q", got, tok)
+		}
+	})
+}
+
+func TestInitTokenPathIsHardenedDefault(t *testing.T) {
+	t.Setenv("DIA_BRIDGE_TOKEN", "not-a-path")
+	t.Setenv("DIA_TOKEN_FILE", "")
+	t.Setenv("HANDCIUM_TOKEN_FILE", "")
+	t.Setenv("DIA_BRIDGE_TOKEN_PATH", "")
+	// The package init must wire the hardened resolver, never a cwd-first
+	// WalkUp lookup that would accept a planted token in an untrusted repo.
+	if got, want := TokenPath, defaultTokenPath(); got != want {
+		t.Fatalf("init TokenPath = %q, want defaultTokenPath() %q", got, want)
+	}
+}
+
+func TestTokenHonorsDIA_BRIDGE_TOKENValue(t *testing.T) {
+	t.Setenv("DIA_BRIDGE_TOKEN", "  direct-token  ")
+	old := TokenPath
+	t.Cleanup(func() { TokenPath = old })
+	TokenPath = filepath.Join(t.TempDir(), "missing-token-file")
+	got, err := Token()
+	if err != nil {
+		t.Fatalf("Token() error = %v, want nil", err)
+	}
+	if got != "direct-token" {
+		t.Fatalf("Token() = %q, want direct-token", got)
+	}
+}
+
 func TestTabdriverRefusesRedirectsAndNeverLeaksToken(t *testing.T) {
 	targetHit := false
 	var leakedToken string
@@ -438,5 +1153,21 @@ func TestHealthSendsTokenHeader(t *testing.T) {
 	}
 	if gotToken != "health-secret" {
 		t.Fatalf("x-bridge-token = %q, want health-secret", gotToken)
+	}
+}
+
+// The read-old / write-new contract: a machine that exports only the new name
+// must find its token, and the new name must win when both are set.
+func TestDefaultTokenPathHonoursTheNewName(t *testing.T) {
+	newPath := filepath.Join(t.TempDir(), "new-token")
+	t.Setenv("DIA_TOKEN_FILE", "")
+	t.Setenv("DIA_BRIDGE_TOKEN_PATH", "")
+	t.Setenv("HANDCIUM_TOKEN_FILE", newPath)
+	if got := defaultTokenPath(); got != newPath {
+		t.Fatalf("HANDCIUM_TOKEN_FILE: got %q want %q", got, newPath)
+	}
+	t.Setenv("DIA_TOKEN_FILE", filepath.Join(t.TempDir(), "legacy-token"))
+	if got := defaultTokenPath(); got != newPath {
+		t.Fatalf("HANDCIUM_TOKEN_FILE must win over DIA_TOKEN_FILE: got %q want %q", got, newPath)
 	}
 }

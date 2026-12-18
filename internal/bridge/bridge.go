@@ -42,7 +42,9 @@ import (
 	"time"
 
 	"github.com/jayptl-me/handcium/internal/bridgecommand"
+	"github.com/jayptl-me/handcium/internal/envcompat"
 	"github.com/jayptl-me/handcium/internal/lease"
+	"github.com/jayptl-me/handcium/internal/sysutil"
 )
 
 const (
@@ -60,7 +62,7 @@ const (
 // Config controls a Server. Zero durations take the constants above.
 type Config struct {
 	Token     string // else read from TokenPath (fails closed when empty)
-	TokenPath string // else $DIA_BRIDGE_TOKEN_PATH, else .bridge-token in the cwd
+	TokenPath string // else $HANDCIUM_BRIDGE_TOKEN_PATH (legacy $DIA_BRIDGE_TOKEN_PATH), else .bridge-token in the cwd
 	Addr      string // listen address, default 127.0.0.1:9777
 	BaseURL   string // client/already-serving base, default http://127.0.0.1:9777
 
@@ -123,38 +125,145 @@ type Server struct {
 	closeOnce sync.Once
 }
 
-// DefaultTokenPath is where the token lives without an override: the
-// checkout's .bridge-token, found by walking up from the cwd (then the
-// executable's directory), else .bridge-token in the cwd.
-func DefaultTokenPath() string {
-	if p := os.Getenv("DIA_BRIDGE_TOKEN_PATH"); p != "" {
-		return p
-	}
-	if cwd, err := os.Getwd(); err == nil {
-		if found, ok := bridgecommand.WalkUpFile(cwd, ".bridge-token"); ok {
-			return found
-		}
-	}
-	if exe, err := os.Executable(); err == nil {
-		if found, ok := bridgecommand.WalkUpFile(filepath.Dir(exe), ".bridge-token"); ok {
-			return found
-		}
-	}
-	abs, err := filepath.Abs(".bridge-token")
+const handciumModule = "github.com/jayptl-me/handcium"
+
+var (
+	osExecutable = os.Executable
+	osGetwd      = os.Getwd
+)
+
+func resolvedExecutable() (string, error) {
+	exe, err := osExecutable()
 	if err != nil {
-		return ".bridge-token"
+		return "", err
 	}
-	return abs
+	if resolved, err := filepath.EvalSymlinks(exe); err == nil {
+		exe = resolved
+	}
+	return exe, nil
+}
+
+func isHandciumGoMod(path string) bool {
+	if filepath.Base(path) != "go.mod" {
+		return false
+	}
+	root, err := os.OpenRoot(filepath.Dir(path))
+	if err != nil {
+		return false
+	}
+	defer root.Close()
+	data, err := root.ReadFile("go.mod")
+	if err != nil {
+		return false
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		if i := strings.Index(line, "//"); i >= 0 {
+			line = line[:i]
+		}
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		if fields[0] == "module" {
+			if len(fields) != 2 {
+				return false
+			}
+			return strings.Trim(fields[1], "\"`") == handciumModule
+		}
+	}
+	return false
+}
+
+func walkUpHandciumRoot(start string) (string, bool) {
+	dir := start
+	if abs, err := filepath.Abs(dir); err == nil {
+		dir = abs
+	}
+	for {
+		modPath := filepath.Join(dir, "go.mod")
+		if info, err := os.Stat(modPath); err == nil && !info.IsDir() {
+			if isHandciumGoMod(modPath) {
+				return dir, true
+			}
+			return "", false
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return "", false
+		}
+		dir = parent
+	}
+}
+
+// DefaultTokenPath is where the token lives without an override: the
+// checkout's .bridge-token, found by walking up from the executable's
+// directory (then the cwd when inside a verified Handcium checkout),
+// else .bridge-token next to the executable.
+func DefaultTokenPath() string {
+	// The same names in the same order as tabdriver.defaultTokenPath: a machine
+	// that exports only HANDCIUM_TOKEN_FILE must not have the bridge fall back to
+	// .bridge-token in the cwd while the tab driver finds the token.
+	for _, suffix := range []string{"TOKEN_FILE", "BRIDGE_TOKEN_PATH"} {
+		if p := envcompat.Get(suffix); p != "" {
+			return p
+		}
+	}
+	exe, exeErr := resolvedExecutable()
+	if exeErr == nil {
+		if found, ok := walkUpFor(filepath.Dir(exe), ".bridge-token"); ok {
+			return found
+		}
+	}
+	if cwd, err := osGetwd(); err == nil {
+		if root, ok := walkUpHandciumRoot(cwd); ok {
+			if found, ok := walkUpForWithin(cwd, root, ".bridge-token"); ok {
+				return found
+			}
+		}
+	}
+	if exeErr == nil {
+		return filepath.Join(filepath.Dir(exe), ".bridge-token")
+	}
+	return ".bridge-token"
+}
+
+// Config returns the resolved configuration.
+func (s *Server) Config() Config { return s.cfg }
+
+func walkUpFor(start, name string) (string, bool) {
+	return walkUpForWithin(start, "", name)
+}
+
+func walkUpForWithin(start, stopAt, name string) (string, bool) {
+	dir := start
+	if abs, err := filepath.Abs(dir); err == nil {
+		dir = abs
+	}
+	if stopAt != "" {
+		if abs, err := filepath.Abs(stopAt); err == nil {
+			stopAt = abs
+		}
+	}
+	for {
+		cand := filepath.Join(dir, name)
+		if info, err := os.Stat(cand); err == nil && !info.IsDir() {
+			return cand, true
+		}
+		if stopAt != "" && dir == stopAt {
+			return "", false
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return "", false
+		}
+		dir = parent
+	}
 }
 
 // LoadToken reads and trims the token at path, failing closed when empty.
 func LoadToken(path string) (string, error) {
-	data, err := os.ReadFile(path)
-	tok := ""
-	if err == nil {
-		tok = strings.TrimSpace(string(data))
-	}
-	if tok == "" {
+	tok, err := bridgecommand.ReadTokenFile(path)
+	if err != nil || tok == "" {
 		return "", fmt.Errorf("bridge token missing or empty: %s "+
 			"(create both copies with: python3 tools/rotate-token.py --apply)", path)
 	}
@@ -225,9 +334,6 @@ func New(cfg Config) (*Server, error) {
 		seenNonces:  map[string]time.Time{},
 	}, nil
 }
-
-// Config returns the resolved configuration.
-func (s *Server) Config() Config { return s.cfg }
 
 // ConnContext remembers each connection so a poll handler can tell a dead
 // poller from a parked one and close stalled pollers.
@@ -688,23 +794,6 @@ func asString(v any) string {
 	}
 }
 
-func asFloat(v any) (float64, bool) {
-	switch t := v.(type) {
-	case float64:
-		return t, true
-	case json.Number:
-		f, err := t.Float64()
-		return f, err == nil
-	case int64:
-		return float64(t), true
-	case int:
-		return float64(t), true
-	}
-	return 0, false
-}
-
-func round1(f float64) float64 { return math.Round(f*10) / 10 }
-
 func marshalJSON(v any) []byte {
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
@@ -844,10 +933,10 @@ func (s *Server) doGet(w http.ResponseWriter, r *http.Request) {
 		now := time.Now()
 		var age, rage, oldestAge, leasedAge any
 		if s.lastPollSet {
-			age = round1(now.Sub(s.lastPollAt).Seconds())
+			age = sysutil.Round1(now.Sub(s.lastPollAt).Seconds())
 		}
 		if s.refusedSet {
-			rage = round1(now.Sub(s.refusedAt).Seconds())
+			rage = sysutil.Round1(now.Sub(s.refusedAt).Seconds())
 		}
 		var oldest *time.Time
 		for _, e := range s.inflight {
@@ -857,7 +946,7 @@ func (s *Server) doGet(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if oldest != nil {
-			oldestAge = round1(now.Sub(*oldest).Seconds())
+			oldestAge = sysutil.Round1(now.Sub(*oldest).Seconds())
 		}
 		if len(s.leases) > 0 {
 			min := math.Inf(1)
@@ -866,7 +955,7 @@ func (s *Server) doGet(w http.ResponseWriter, r *http.Request) {
 					min = t
 				}
 			}
-			leasedAge = round1(float64(now.UnixNano())/1e9 - min)
+			leasedAge = sysutil.Round1(float64(now.UnixNano())/1e9 - min)
 		}
 		lastPollUnix := 0.0
 		if s.lastPollSet {
@@ -1091,7 +1180,7 @@ func (s *Server) doPost(w http.ResponseWriter, r *http.Request) {
 			s.writeAuthedJSON(w, r, http.StatusBadRequest, map[string]any{"ok": false, "error": "ack needs an id"})
 			return
 		}
-		leaseID, hasLease := asFloat(payload["lease"])
+		leaseID, hasLease := sysutil.AsFloat(payload["lease"])
 		s.mu.Lock()
 		entry, ok := s.unacked[cid]
 		if !ok || !hasLease || float64(entry.lease) != leaseID {
@@ -1158,14 +1247,18 @@ func (s *Server) doPost(w http.ResponseWriter, r *http.Request) {
 	if route == "/report" {
 		s.mu.Lock()
 		s.events = append(s.events, payload)
+		if len(s.events) > 50 {
+			copy(s.events, s.events[len(s.events)-50:])
+			for i := 50; i < len(s.events); i++ {
+				s.events[i] = nil
+			}
+			s.events = s.events[:50]
+		}
 		s.mu.Unlock()
 		if s.cfg.OnEvent != nil {
 			s.cfg.OnEvent(payload)
 		} else {
-			text := string(marshalJSON(payload))
-			if len(text) > 200 {
-				text = text[:200]
-			}
+			text := truncate(string(marshalJSON(payload)), 200)
 			fmt.Fprintf(s.cfg.Out, "[event] %s\n", text)
 		}
 		s.writeAuthedJSON(w, r, http.StatusOK, map[string]any{"ok": true})
@@ -1204,12 +1297,12 @@ func (s *Server) doPost(w http.ResponseWriter, r *http.Request) {
 		}
 		timeout := s.cfg.CallWait
 		if raw, present := payload["timeout"]; present {
-			f, ok := asFloat(raw)
+			f, ok := sysutil.AsFloat(raw)
 			if scoped && (!ok || f < 1e-9 || f > s.cfg.CallWait.Seconds()) {
 				writeJSON(w, http.StatusBadRequest, scopedFailure("scoped timeout outside the bridge deadline"))
 				return
 			}
-			if ok && f != 0 {
+			if ok && f > 0 {
 				timeout = time.Duration(f * float64(time.Second))
 			}
 		}

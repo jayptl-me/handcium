@@ -131,3 +131,93 @@ func TestRedactMainCheckCodes(t *testing.T) {
 		t.Fatalf("bad option = %d want 2", code)
 	}
 }
+
+func TestRedactURLUserinfoPathAndBase64Slashes(t *testing.T) {
+	cases := []struct {
+		name      string
+		in        string
+		forbidden string
+		marker    string
+		keep      string
+	}{
+		{
+			name:      "url userinfo user:pass",
+			in:        "connect postgres://alice:s3cr3tP4ssW0rd@db.example.com:5432/app",
+			forbidden: "s3cr3tP4ssW0rd",
+			marker:    "<redacted: url-credentials>",
+			keep:      "postgres://<redacted: url-credentials>@db.example.com:5432/app",
+		},
+		{
+			name:      "url userinfo token only",
+			in:        "clone https://mySecretToken987654321@github.com/org/repo.git",
+			forbidden: "mySecretToken987654321",
+			marker:    "<redacted: url-credentials>",
+			keep:      "@github.com/org/repo.git",
+		},
+		{
+			name:      "url userinfo password only",
+			in:        "cache redis://:r3d1sSecretPass@127.0.0.1:6379/0",
+			forbidden: "r3d1sSecretPass",
+			marker:    "<redacted: url-credentials>",
+			keep:      "redis://<redacted: url-credentials>@127.0.0.1:6379/0",
+		},
+		{
+			name:      "url high-entropy webhook path token",
+			in:        "post to https://hooks.example.com/services/T01234567/B01234567/xY9zA8bC7dE6fG5hI4jK3lM2 now",
+			forbidden: "xY9zA8bC7dE6fG5hI4jK3lM2",
+			marker:    "<redacted: long-token>",
+			keep:      "https://hooks.example.com/services/T01234567/B01234567/<redacted: long-token>",
+		},
+		{
+			name:      "url userinfo and benign path",
+			in:        "see https://user:pass1234@example.com/2026/12/03/long-article-slug-here",
+			forbidden: "pass1234",
+			marker:    "<redacted: url-credentials>",
+			keep:      "/2026/12/03/long-article-slug-here",
+		},
+		{
+			name:      "base64 token with slashes (AWS secret shape)",
+			in:        "secret wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY done",
+			forbidden: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+			marker:    "<redacted: long-token>",
+			keep:      "secret <redacted: long-token> done",
+		},
+		{
+			name:      "base64 token with slashes plus and padding",
+			in:        "token Ab12+Cd34/Ef56Gh78/Ij90Kl12Mn34Op56== end",
+			forbidden: "Ef56Gh78",
+			marker:    "<redacted: long-token>",
+			keep:      "token <redacted: long-token> end",
+		},
+		{
+			name:      "base64 token starting with slash",
+			in:        "sig /wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY end",
+			forbidden: "bPxRfiCYEXAMPLEKEY",
+			marker:    "<redacted: long-token>",
+			keep:      "sig <redacted: long-token> end",
+		},
+	}
+	for _, tc := range cases {
+		out := Redact(tc.in)
+		if strings.Contains(out, tc.forbidden) {
+			t.Fatalf("%s leaked %q in %q", tc.name, tc.forbidden, out)
+		}
+		if !strings.Contains(out, tc.marker) {
+			t.Fatalf("%s missing marker %q in %q", tc.name, tc.marker, out)
+		}
+		if !strings.Contains(out, tc.keep) {
+			t.Fatalf("%s broke structure, want %q in %q", tc.name, tc.keep, out)
+		}
+	}
+	// Benign URL with @ in path and benign relative file paths must survive.
+	benign := []string{
+		"https://medium.com/@alice/some-article-slug",
+		"src/components/UserProfile/index.tsx",
+		"./handcium/core/redact_test.go",
+	}
+	for _, s := range benign {
+		if got := Redact(s); got != s {
+			t.Fatalf("benign string changed:\n in: %q\nout: %q", s, got)
+		}
+	}
+}
