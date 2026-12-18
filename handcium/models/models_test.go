@@ -2,14 +2,14 @@ package models
 
 import (
 	"encoding/json"
+	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 )
 
-// Ported from dia-agent/tests/test_model_catalogs.py and the pure parts of
-// test_effort_levels.py (the picker option and patience; session wiring
-// belongs to the agent package, not ported here).
+// Ported from dia-agent/tests/test_model_catalogs.py.
 
 func TestChatGPTCatalogIsTodaysPage(t *testing.T) {
 	want := []string{
@@ -17,7 +17,7 @@ func TestChatGPTCatalogIsTodaysPage(t *testing.T) {
 		"gpt-6-luna", "gpt-6-1-sol", "gpt-6-astra", "gpt-6-sol", "gpt-6",
 		"gpt-5-6-sol", "gpt-5-6", "gpt-5-6-terra", "gpt-5-6-luna",
 	}
-	got := Values("chatgpt")
+	got := entryValues(Catalog("chatgpt"))
 	if strings.Join(got, ",") != strings.Join(want, ",") {
 		t.Fatalf("chatgpt values = %v", got)
 	}
@@ -73,14 +73,14 @@ func TestFreeTierNames20261211(t *testing.T) {
 	if ChatGPTCatalog[0].Value != "auto" || ChatGPTCatalog[0].Name != "Instant" {
 		t.Fatalf("chatgpt first row = %+v, want auto named Instant", ChatGPTCatalog[0])
 	}
-	if !Known("think", "chatgpt") {
-		t.Fatalf("chatgpt think row missing: %v", Values("chatgpt"))
+	if !slices.Contains(entryValues(Catalog("chatgpt")), "think") {
+		t.Fatalf("chatgpt think row missing: %v", entryValues(Catalog("chatgpt")))
 	}
 	// Auto stays the recorded-only row (Switch refuses it as before).
 	if DefaultModelFor("chatgpt") != "auto" {
 		t.Fatalf("chatgpt default = %q, want auto", DefaultModelFor("chatgpt"))
 	}
-	if Known("sonnet-4-6", "claude") {
+	if slices.Contains(entryValues(Catalog("claude")), "sonnet-4-6") {
 		t.Fatal("claude sonnet-4-6 row must be retired (removed upstream 8 Dec 2026)")
 	}
 	if got, ok := Match("Sonnet 4.6", "claude"); ok {
@@ -89,7 +89,8 @@ func TestFreeTierNames20261211(t *testing.T) {
 	if DefaultModelFor("claude") != "sonnet-5-5" {
 		t.Fatalf("claude default = %q, want sonnet-5-5", DefaultModelFor("claude"))
 	}
-	if !Known("opus-5-5", "claude") || !Known("fable-5-2", "claude") {
+	claudeVals := entryValues(Catalog("claude"))
+	if !slices.Contains(claudeVals, "opus-5-5") || !slices.Contains(claudeVals, "fable-5-2") {
 		t.Fatal("claude locked Opus/Fable rows must stay")
 	}
 	geminiDesc := map[string]string{}
@@ -102,8 +103,9 @@ func TestFreeTierNames20261211(t *testing.T) {
 	if !strings.Contains(geminiDesc["carbon"], "Ultra") {
 		t.Fatalf("gemini carbon description = %q, want Ultra tier named", geminiDesc["carbon"])
 	}
+	geminiVals := entryValues(Catalog("gemini"))
 	for _, v := range []string{"argon", "pro", "flash", "flash-lite"} {
-		if Known(v, "gemini") {
+		if slices.Contains(geminiVals, v) {
 			t.Fatalf("gemini %q must not be a catalog row", v)
 		}
 	}
@@ -134,44 +136,6 @@ func TestLockedRows(t *testing.T) {
 	}
 }
 
-func TestOptionPerSite(t *testing.T) {
-	for site, count := range map[string]int{
-		"chatgpt": 15, "claude": 12, "mistral": 5, "gemini": 4,
-	} {
-		opt := Option(DefaultModelFor(site), "", site)
-		if len(opt.Options) != count {
-			t.Fatalf("%s options = %d want %d", site, len(opt.Options), count)
-		}
-		if opt.CurrentValue != DefaultModelFor(site) {
-			t.Fatalf("%s current = %q want default %q", site, opt.CurrentValue, DefaultModelFor(site))
-		}
-		if opt.Category != "model" || opt.Type != "select" || opt.ConfigID != ModelID {
-			t.Fatalf("%s option shape: %+v", site, opt)
-		}
-	}
-	// Unknown value falls back to the site default.
-	if got := Option("gpt-6-2", "", "claude").CurrentValue; got != "sonnet-5-5" {
-		t.Fatalf("unknown claude value current = %q", got)
-	}
-	// recorded_only says the page still decides.
-	desc := Option("gpt-6-2", "recorded_only", "chatgpt").Description
-	if !strings.Contains(desc, "was not changed") || !strings.Contains(desc, "still decides") {
-		t.Fatalf("recorded_only description = %q", desc)
-	}
-}
-
-func TestSessionValueFallback(t *testing.T) {
-	if got := SessionValue(map[string]any{"model": "gpt-6-2"}, "claude"); got != "sonnet-5-5" {
-		t.Fatalf("cross-site value = %q want sonnet-5-5", got)
-	}
-	if got := SessionValue(map[string]any{"model": "haiku-5-5"}, "claude"); got != "haiku-5-5" {
-		t.Fatalf("valid value = %q", got)
-	}
-	if got := SessionValue(nil, "gemini"); got != "auto" {
-		t.Fatalf("nil session = %q", got)
-	}
-}
-
 // fakeTab answers only the read script; records clicks instead of making them.
 type fakeTab struct {
 	label  string
@@ -198,8 +162,90 @@ func jsonString(v any) string {
 	return string(b)
 }
 
+func stubSwitchSleep(t *testing.T) *[]time.Duration {
+	t.Helper()
+	orig := SwitchSleep
+	var sleeps []time.Duration
+	SwitchSleep = func(d time.Duration) {
+		sleeps = append(sleeps, d)
+	}
+	t.Cleanup(func() { SwitchSleep = orig })
+	return &sleeps
+}
+
+type jsReply struct {
+	val any
+	err error
+}
+
+type switchScriptTab struct {
+	pages      []jsReply
+	menus      []jsReply
+	submenus   []jsReply
+	clickErrAt map[int]error
+
+	pageCalls    int
+	menuCalls    int
+	submenuCalls int
+	submenuExprs []string
+	clicks       [][2]float64
+	escapes      int
+}
+
+func (f *switchScriptTab) JS(script string) (any, error) {
+	switch script {
+	case SubmenuExpand, ClaudeExpand:
+		f.submenuCalls++
+		f.submenuExprs = append(f.submenuExprs, script)
+		if f.submenuCalls <= len(f.submenus) {
+			r := f.submenus[f.submenuCalls-1]
+			return r.val, r.err
+		}
+		return `{"ok":false}`, nil
+	case Menu:
+		f.menuCalls++
+		if f.menuCalls <= len(f.menus) {
+			r := f.menus[f.menuCalls-1]
+			return r.val, r.err
+		}
+		return `{"ok":true,"items":[]}`, nil
+	default:
+		f.pageCalls++
+		if f.pageCalls <= len(f.pages) {
+			r := f.pages[f.pageCalls-1]
+			return r.val, r.err
+		}
+		return `{"ok":false,"label":"","x":0,"y":0}`, nil
+	}
+}
+
+func (f *switchScriptTab) CDP(method string, params map[string]any) (any, error) {
+	switch method {
+	case "Input.dispatchMouseEvent":
+		if params["type"] == "mousePressed" {
+			f.clicks = append(f.clicks, [2]float64{coord(params, "x"), coord(params, "y")})
+			if err := f.clickErrAt[len(f.clicks)]; err != nil {
+				return nil, err
+			}
+		}
+	case "Input.dispatchKeyEvent":
+		if params["type"] == "keyDown" && params["key"] == "Escape" {
+			f.escapes++
+		}
+	}
+	return nil, nil
+}
+
+func pageJSON(ok bool, label string, x, y int) jsReply {
+	return jsReply{val: jsonString(map[string]any{"ok": ok, "label": label, "x": x, "y": y})}
+}
+
+func menuJSON(items ...map[string]any) jsReply {
+	return jsReply{val: jsonString(map[string]any{"ok": len(items) > 0, "items": items})}
+}
+
 func TestSwitchStaysHonest(t *testing.T) {
-	SwitchSleep = func(time.Duration) {}
+	stubSwitchSleep(t)
 
 	got := Switch("gpt-6-2", nil, "chatgpt")
 	if got.Truth != "recorded_only" || !strings.Contains(got.Why, "no ChatGPT tab") {
@@ -232,61 +278,356 @@ func TestSwitchStaysHonest(t *testing.T) {
 	}
 }
 
-// ---- effort levels (pure parts of test_effort_levels.py) ----------------
+func TestSwitchTopLevelSuccess(t *testing.T) {
+	sleeps := stubSwitchSleep(t)
+	tab := &switchScriptTab{
+		pages: []jsReply{
+			pageJSON(true, "6.2 High", 100, 200),
+			pageJSON(true, "GPT-6.2 Astra", 100, 200),
+		},
+		menus: []jsReply{
+			menuJSON(
+				map[string]any{"text": "GPT-6.2 Astra", "x": 150, "y": 260},
+				map[string]any{"text": "GPT-6.2", "x": 150, "y": 300},
+			),
+		},
+	}
 
-func TestEffortOptionShape(t *testing.T) {
-	opt := EffortOption("standard")
-	if opt.Category != "thought_level" {
-		t.Fatalf("effort category = %q, want thought_level (not model)", opt.Category)
+	got := Switch("gpt-6-2-astra", tab, "chatgpt")
+	if !got.Applied || got.Truth != "page" || got.Page != "GPT-6.2 Astra" || got.Why != "the page took the choice" {
+		t.Fatalf("top-level switch = %+v", got)
 	}
-	if opt.Type != "select" || opt.ConfigID != "effort" {
-		t.Fatalf("effort shape: %+v", opt)
+	if len(tab.clicks) != 2 || tab.clicks[0] != [2]float64{100, 200} || tab.clicks[1] != [2]float64{150, 260} {
+		t.Fatalf("clicks = %v, want trigger then item", tab.clicks)
 	}
-	if opt.CurrentValue != "standard" {
-		t.Fatalf("effort current = %q want standard", opt.CurrentValue)
+	if tab.submenuCalls != 0 || tab.escapes != 0 {
+		t.Fatalf("submenuCalls=%d escapes=%d, want 0, 0", tab.submenuCalls, tab.escapes)
 	}
-	low := strings.ToLower(opt.Description)
-	if !strings.Contains(low, "does not change the model") || !strings.Contains(low, "wait") {
-		t.Fatalf("effort description = %q", opt.Description)
-	}
-	if got := EffortOption("turbo").CurrentValue; got != "standard" {
-		t.Fatalf("unknown effort current = %q want standard", got)
+	if len(*sleeps) != 2 || (*sleeps)[0] != 600*time.Millisecond || (*sleeps)[1] != 800*time.Millisecond {
+		t.Fatalf("sleeps = %v, want [600ms 800ms]", *sleeps)
 	}
 }
 
-func TestEffortLevelsOrdered(t *testing.T) {
-	names := []string{}
-	for _, e := range Efforts {
-		names = append(names, e.Value)
-	}
-	if strings.Join(names, ",") != "quick,standard,thorough" {
-		t.Fatalf("efforts = %v", names)
-	}
-	quick := PatienceFor("quick")["settle_hard_s"]
-	standard := PatienceFor("standard")
-	thorough := PatienceFor("thorough")["settle_hard_s"]
-	if len(standard) != 0 {
-		t.Fatalf("standard patience = %v, want empty (measured clock stands)", standard)
-	}
-	if MeasuredSettleHardS != 45.0 {
-		t.Fatalf("measured settle hard = %v want 45", MeasuredSettleHardS)
-	}
-	if !(quick < MeasuredSettleHardS) {
-		t.Fatalf("quick %v must be below measured %v", quick, MeasuredSettleHardS)
-	}
-	if !(thorough > MeasuredSettleHardS) {
-		t.Fatalf("thorough %v must exceed measured %v", thorough, MeasuredSettleHardS)
-	}
-	// A typo is never guessed into the standard clock silently by callers:
-	// patience is empty AND the value is refused by EffortKnown, so the
-	// agent layer can refuse instead of storing it.
-	if len(PatienceFor("turbo")) != 0 || EffortKnown("turbo") {
-		t.Fatal("turbo must be unknown with empty patience")
-	}
-	if got := EffortValue(map[string]any{"effort": "turbo"}); got != "standard" {
-		t.Fatalf("effort value turbo = %q want standard fallback", got)
-	}
-	if got := EffortValue(map[string]any{"effort": "thorough"}); got != "thorough" {
-		t.Fatalf("effort value thorough = %q", got)
-	}
+func TestSwitchSubmenuChatGPTAndClaude(t *testing.T) {
+	t.Run("chatgpt older models", func(t *testing.T) {
+		sleeps := stubSwitchSleep(t)
+		tab := &switchScriptTab{
+			pages: []jsReply{
+				pageJSON(true, "6.2 High", 40, 50),
+				pageJSON(true, "GPT-6.1 Sol", 40, 50),
+			},
+			menus: []jsReply{
+				menuJSON(
+					map[string]any{"text": "GPT-6.2", "x": 60, "y": 100},
+					map[string]any{"text": "Older models", "x": 60, "y": 140},
+				),
+				menuJSON(
+					map[string]any{"text": "GPT-6.1 Sol", "x": 220, "y": 180},
+				),
+			},
+			submenus: []jsReply{{val: `{"ok":true}`}},
+		}
+
+		got := Switch("gpt-6-1-sol", tab, "chatgpt")
+		if !got.Applied || got.Truth != "page" || got.Page != "GPT-6.1 Sol" || got.Why != "the page took the choice" {
+			t.Fatalf("chatgpt submenu switch = %+v", got)
+		}
+		if tab.submenuCalls != 1 || tab.submenuExprs[0] != SubmenuExpand {
+			t.Fatalf("submenu calls = %d, exprs match SubmenuExpand=%v", tab.submenuCalls, len(tab.submenuExprs) > 0 && tab.submenuExprs[0] == SubmenuExpand)
+		}
+		if len(tab.clicks) != 2 || tab.clicks[1] != [2]float64{220, 180} {
+			t.Fatalf("clicks = %v", tab.clicks)
+		}
+		if len(*sleeps) != 3 || (*sleeps)[1] != 700*time.Millisecond {
+			t.Fatalf("sleeps = %v, want 700ms submenu wait", *sleeps)
+		}
+	})
+
+	t.Run("claude more models", func(t *testing.T) {
+		sleeps := stubSwitchSleep(t)
+		tab := &switchScriptTab{
+			pages: []jsReply{
+				pageJSON(true, "Sonnet 5.5 Medium", 40, 50),
+				pageJSON(true, "Sonnet 5", 40, 50),
+			},
+			menus: []jsReply{
+				menuJSON(
+					map[string]any{"text": "Sonnet 5.5", "x": 60, "y": 100},
+					map[string]any{"text": "More models", "x": 60, "y": 140},
+				),
+				menuJSON(
+					map[string]any{"text": "Sonnet 5", "x": 210, "y": 170},
+				),
+			},
+			submenus: []jsReply{{val: `{"ok":true}`}},
+		}
+
+		got := Switch("sonnet-5", tab, "claude")
+		if !got.Applied || got.Truth != "page" || got.Page != "Sonnet 5" || got.Why != "the page took the choice" {
+			t.Fatalf("claude submenu switch = %+v", got)
+		}
+		if tab.submenuCalls != 1 || tab.submenuExprs[0] != SubmenuExpand {
+			t.Fatalf("claude submenu must use SubmenuExpand: calls=%d", tab.submenuCalls)
+		}
+		if len(*sleeps) != 3 || (*sleeps)[1] != 700*time.Millisecond {
+			t.Fatalf("sleeps = %v", *sleeps)
+		}
+	})
+
+	t.Run("submenu not present skips sleep and second read", func(t *testing.T) {
+		sleeps := stubSwitchSleep(t)
+		tab := &switchScriptTab{
+			pages: []jsReply{
+				pageJSON(true, "6.2 High", 40, 50),
+			},
+			menus: []jsReply{
+				menuJSON(map[string]any{"text": "GPT-6.2", "x": 60, "y": 100}),
+			},
+			submenus: []jsReply{{val: `{"ok":false}`}},
+		}
+
+		got := Switch("gpt-6-1-sol", tab, "chatgpt")
+		if got.Applied || got.Truth != "recorded_only" || got.Why != "the page does not offer GPT-6.1 Sol" {
+			t.Fatalf("submenu ok=false = %+v", got)
+		}
+		if tab.submenuCalls != 1 {
+			t.Fatalf("submenuCalls = %d, want 1", tab.submenuCalls)
+		}
+		if tab.menuCalls != 1 {
+			t.Fatalf("menuCalls = %d, want 1 (skip second read)", tab.menuCalls)
+		}
+		if len(*sleeps) != 1 || (*sleeps)[0] != 600*time.Millisecond {
+			t.Fatalf("sleeps = %v, want only [600ms]", *sleeps)
+		}
+		if tab.escapes != 1 {
+			t.Fatalf("escapes = %d, want 1", tab.escapes)
+		}
+	})
+
+	t.Run("non-submenu site skips SubmenuExpand", func(t *testing.T) {
+		stubSwitchSleep(t)
+		tab := &switchScriptTab{
+			pages: []jsReply{pageJSON(true, "Fast", 40, 50)},
+			menus: []jsReply{menuJSON(map[string]any{"text": "Fast", "x": 60, "y": 100})},
+		}
+
+		got := Switch("think", tab, "mistral")
+		if got.Applied || got.Why != "the page does not offer Think" {
+			t.Fatalf("mistral not offered = %+v", got)
+		}
+		if tab.submenuCalls != 0 || tab.escapes != 1 {
+			t.Fatalf("submenuCalls=%d escapes=%d, want 0, 1", tab.submenuCalls, tab.escapes)
+		}
+	})
+}
+
+func TestSwitchSubmenuErrors(t *testing.T) {
+	t.Run("submenu js error", func(t *testing.T) {
+		sleeps := stubSwitchSleep(t)
+		tab := &switchScriptTab{
+			pages:    []jsReply{pageJSON(true, "6.2 High", 40, 50)},
+			menus:    []jsReply{menuJSON(map[string]any{"text": "GPT-6.2", "x": 60, "y": 100})},
+			submenus: []jsReply{{err: errors.New("eval failed")}},
+		}
+
+		got := Switch("gpt-6-1-sol", tab, "chatgpt")
+		if got.Applied || got.Truth != "recorded_only" || !strings.Contains(got.Why, "the page could not be driven") {
+			t.Fatalf("submenu js error = %+v", got)
+		}
+		if tab.menuCalls != 1 || len(*sleeps) != 1 || tab.escapes != 1 {
+			t.Fatalf("menuCalls=%d sleeps=%v escapes=%d", tab.menuCalls, *sleeps, tab.escapes)
+		}
+	})
+
+	t.Run("submenu invalid json", func(t *testing.T) {
+		stubSwitchSleep(t)
+		tab := &switchScriptTab{
+			pages:    []jsReply{pageJSON(true, "Sonnet 5.5 Medium", 40, 50)},
+			menus:    []jsReply{menuJSON(map[string]any{"text": "Sonnet 5.5", "x": 60, "y": 100})},
+			submenus: []jsReply{{val: "{bad json"}},
+		}
+
+		got := Switch("sonnet-5", tab, "claude")
+		if got.Applied || !strings.Contains(got.Why, "the page could not be driven") || tab.escapes != 1 {
+			t.Fatalf("submenu invalid json = %+v escapes=%d", got, tab.escapes)
+		}
+	})
+
+	t.Run("submenu followup menu read error", func(t *testing.T) {
+		stubSwitchSleep(t)
+		tab := &switchScriptTab{
+			pages: []jsReply{pageJSON(true, "Sonnet 5.5 Medium", 40, 50)},
+			menus: []jsReply{
+				menuJSON(map[string]any{"text": "Sonnet 5.5", "x": 60, "y": 100}),
+				{err: errors.New("menu read failed")},
+			},
+			submenus: []jsReply{{val: `{"ok":true}`}},
+		}
+
+		got := Switch("sonnet-5", tab, "claude")
+		if got.Applied || got.Truth != "recorded_only" || !strings.Contains(got.Why, "the page could not be driven") {
+			t.Fatalf("followup menu error = %+v", got)
+		}
+		if tab.menuCalls != 2 || tab.escapes != 1 {
+			t.Fatalf("menuCalls=%d escapes=%d, want 2, 1", tab.menuCalls, tab.escapes)
+		}
+	})
+}
+
+func TestSwitchPostClickPageFailures(t *testing.T) {
+	t.Run("post-click js error clears stale page and reports why", func(t *testing.T) {
+		stubSwitchSleep(t)
+		tab := &switchScriptTab{
+			pages: []jsReply{
+				pageJSON(true, "6.2 High", 40, 50),
+				{err: errors.New("tab navigated")},
+			},
+			menus: []jsReply{
+				menuJSON(map[string]any{"text": "GPT-6.2 Astra", "x": 120, "y": 160}),
+			},
+		}
+
+		got := Switch("gpt-6-2-astra", tab, "chatgpt")
+		if got.Applied || got.Truth != "recorded_only" {
+			t.Fatalf("post-click error = %+v", got)
+		}
+		if got.Page != "" {
+			t.Fatalf("stale page label kept: %q, want empty", got.Page)
+		}
+		if !strings.Contains(got.Why, "the page could not be read") {
+			t.Fatalf("why = %q, want page read error", got.Why)
+		}
+		if tab.escapes != 0 {
+			t.Fatalf("escapes = %d, want 0 after click", tab.escapes)
+		}
+	})
+
+	t.Run("post-click ok false without why reports no model picker", func(t *testing.T) {
+		stubSwitchSleep(t)
+		tab := &switchScriptTab{
+			pages: []jsReply{
+				pageJSON(true, "6.2 High", 40, 50),
+				pageJSON(false, "Fallback Label", 0, 0),
+			},
+			menus: []jsReply{
+				menuJSON(map[string]any{"text": "GPT-6.2 Astra", "x": 120, "y": 160}),
+			},
+		}
+
+		got := Switch("gpt-6-2-astra", tab, "chatgpt")
+		if got.Applied || got.Truth != "recorded_only" {
+			t.Fatalf("post-click ok=false = %+v", got)
+		}
+		if got.Page != "Fallback Label" {
+			t.Fatalf("page = %q, want Fallback Label", got.Page)
+		}
+		if got.Why != "the page has no model picker" {
+			t.Fatalf("why = %q, want 'the page has no model picker'", got.Why)
+		}
+		if tab.escapes != 0 {
+			t.Fatalf("escapes = %d, want 0", tab.escapes)
+		}
+	})
+}
+
+func TestSwitchZeroCoordinatesLockedClickErrorsAndRefused(t *testing.T) {
+	t.Run("zero trigger coordinates", func(t *testing.T) {
+		stubSwitchSleep(t)
+		tab := &switchScriptTab{
+			pages: []jsReply{pageJSON(true, "6.2 High", 0, 50)},
+		}
+		got := Switch("gpt-6-2-astra", tab, "chatgpt")
+		if got.Applied || got.Why != "the page's model picker is not on screen" || len(tab.clicks) != 0 {
+			t.Fatalf("zero trigger coords = %+v clicks=%v", got, tab.clicks)
+		}
+	})
+
+	t.Run("zero menu item coordinates treated as not offered", func(t *testing.T) {
+		stubSwitchSleep(t)
+		tab := &switchScriptTab{
+			pages: []jsReply{pageJSON(true, "6.2 High", 40, 50)},
+			menus: []jsReply{
+				menuJSON(map[string]any{"text": "GPT-6.2 Astra", "x": 0, "y": 160}),
+			},
+			submenus: []jsReply{{val: `{"ok":false}`}},
+		}
+		got := Switch("gpt-6-2-astra", tab, "chatgpt")
+		if got.Applied || got.Why != "the page does not offer GPT-6.2 Astra" || len(tab.clicks) != 1 || tab.escapes != 1 {
+			t.Fatalf("zero item coords = %+v clicks=%v escapes=%d", got, tab.clicks, tab.escapes)
+		}
+	})
+
+	t.Run("locked row in menu dismisses without clicking item", func(t *testing.T) {
+		stubSwitchSleep(t)
+		tab := &switchScriptTab{
+			pages: []jsReply{pageJSON(true, "6.2 High", 40, 50)},
+			menus: []jsReply{
+				menuJSON(map[string]any{"text": "GPT-6.2 Astra Upgrade", "x": 120, "y": 160}),
+			},
+		}
+		got := Switch("gpt-6-2-astra", tab, "chatgpt")
+		if got.Applied || got.Why != "the page offers GPT-6.2 Astra only locked on this plan" {
+			t.Fatalf("locked menu row = %+v", got)
+		}
+		if len(tab.clicks) != 1 || tab.escapes != 1 {
+			t.Fatalf("clicks=%v escapes=%d, want 1 trigger click and 1 escape", tab.clicks, tab.escapes)
+		}
+	})
+
+	t.Run("trigger click error", func(t *testing.T) {
+		stubSwitchSleep(t)
+		tab := &switchScriptTab{
+			pages:      []jsReply{pageJSON(true, "6.2 High", 40, 50)},
+			clickErrAt: map[int]error{1: errors.New("cdp click failed")},
+		}
+		got := Switch("gpt-6-2-astra", tab, "chatgpt")
+		if got.Applied || !strings.Contains(got.Why, "the page could not be driven") || tab.escapes != 1 {
+			t.Fatalf("trigger click error = %+v escapes=%d", got, tab.escapes)
+		}
+	})
+
+	t.Run("first menu read error", func(t *testing.T) {
+		stubSwitchSleep(t)
+		tab := &switchScriptTab{
+			pages: []jsReply{pageJSON(true, "6.2 High", 40, 50)},
+			menus: []jsReply{{err: errors.New("menu eval failed")}},
+		}
+		got := Switch("gpt-6-2-astra", tab, "chatgpt")
+		if got.Applied || !strings.Contains(got.Why, "the page could not be driven") || tab.escapes != 1 {
+			t.Fatalf("first menu error = %+v escapes=%d", got, tab.escapes)
+		}
+	})
+
+	t.Run("item click error", func(t *testing.T) {
+		stubSwitchSleep(t)
+		tab := &switchScriptTab{
+			pages:      []jsReply{pageJSON(true, "6.2 High", 40, 50)},
+			menus:      []jsReply{menuJSON(map[string]any{"text": "GPT-6.2 Astra", "x": 120, "y": 160})},
+			clickErrAt: map[int]error{2: errors.New("item click failed")},
+		}
+		got := Switch("gpt-6-2-astra", tab, "chatgpt")
+		if got.Applied || !strings.Contains(got.Why, "the page could not be driven") || tab.escapes != 1 {
+			t.Fatalf("item click error = %+v escapes=%d", got, tab.escapes)
+		}
+	})
+
+	t.Run("refused switch keeps post-click label", func(t *testing.T) {
+		stubSwitchSleep(t)
+		tab := &switchScriptTab{
+			pages: []jsReply{
+				pageJSON(true, "6.2 High", 40, 50),
+				pageJSON(true, "GPT-6.2", 40, 50),
+			},
+			menus: []jsReply{
+				menuJSON(map[string]any{"text": "GPT-6.2 Astra", "x": 120, "y": 160}),
+			},
+		}
+		got := Switch("gpt-6-2-astra", tab, "chatgpt")
+		if got.Applied || got.Truth != "recorded_only" || got.Page != "GPT-6.2" || got.Why != "the page did not take the choice; it still shows GPT-6.2" {
+			t.Fatalf("refused switch = %+v", got)
+		}
+		if tab.escapes != 0 {
+			t.Fatalf("escapes = %d, want 0", tab.escapes)
+		}
+	})
 }

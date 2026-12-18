@@ -124,6 +124,20 @@ test("mock rules are scoped per tab and Fetch replies only match the source tab'
   });
 });
 
+test("buildInterceptCommand base64-encodes multi-byte UTF-8 mock bodies without unescape", () => {
+  const utf8Body = '{"greeting":"café — 日本語 🚀"}';
+  const rules = [{ urlPattern: "*/api/utf8", status: 200, body: utf8Body, contentType: "application/json" }];
+  const reply = buildInterceptCommand(rules, {
+    requestId: "fetch-utf8",
+    request: { url: "https://app.example/api/utf8" },
+  });
+  expect(reply.method).toBe("Fetch.fulfillRequest");
+  expect(Buffer.from(reply.params.body, "base64").toString("utf8")).toBe(utf8Body);
+
+  const tabStateSrc = readFileSync(join(HERE, "..", "extension", "tab-state.js"), "utf8");
+  expect(tabStateSrc).not.toContain("unescape(");
+});
+
 test("detaching or closing a tab deletes its per-tab state entry without affecting other tabs", () => {
   const tabStates = new Map();
   recordDebuggerEvent(tabStates, 101, "Runtime.consoleAPICalled", {
@@ -159,9 +173,11 @@ test("wiring: background.js replaces global CDP singletons with tabStates and cl
   // Attach clears only the target tab's capture state.
   expect(BACKGROUND).toContain("clearTabCapture(tabStates, tabId);");
 
-  // Cleanup on detachTab, onDetach, and onRemoved.
+  // Cleanup via shared clearAttachment (detachOwned, onDetach, onRemoved, release, close_tab) and onRemoved.
   const deleteCalls = BACKGROUND.match(/deleteTabState\(tabStates,/g) || [];
-  expect(deleteCalls.length).toBeGreaterThanOrEqual(3);
+  expect(deleteCalls.length).toBeGreaterThanOrEqual(2);
+  const detachCleanupCalls = BACKGROUND.match(/clearAttachment\(/g) || [];
+  expect(detachCleanupCalls.length).toBeGreaterThanOrEqual(3);
 
   // BUILD was bumped for this change.
   expect(BACKGROUND).not.toContain("const BUILD = '2026-12-11-fail-closed-agent-checks'");

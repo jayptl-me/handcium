@@ -12,7 +12,6 @@ package mcpserver
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -22,12 +21,14 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/jayptl-me/handcium/internal/bridgecommand"
+	"github.com/jayptl-me/handcium/internal/envcompat"
 	"github.com/jayptl-me/handcium/internal/lease"
 	"github.com/jayptl-me/handcium/internal/sysutil"
 )
@@ -35,8 +36,8 @@ import (
 const serverName = "handcium"
 const serverVersion = "0.1.0"
 
-const instructions = "Controls only pages claimed by this session in Dia. Start with dia_claim or new_page, " +
-	"then list_pages and take_snapshot. End with dia_close_session and check failedToClose and failedToDetach. " +
+const instructions = "Controls only pages claimed by this session in Dia. Start with claim or new_page, " +
+	"then list_pages and take_snapshot. End with close_session and check failedToClose and failedToDetach. " +
 	"Global diagnostics, debugger-free DOM commands and CDP methods outside the scoped allowlist are unavailable."
 
 // Server holds all mutable server state. mu serializes tool execution: Python
@@ -51,7 +52,8 @@ type Server struct {
 	releaseOnExit bool
 
 	bridgeURL   string
-	callTimeout float64 // seconds, DIA_CALL_TIMEOUT
+	callTimeout float64 // seconds, HANDCIUM_CALL_TIMEOUT (legacy DIA_)
+	fileRoot    string  // directory confining MCP file writes/uploads, HANDCIUM_FILE_ROOT (legacy DIA_)
 
 	attachedTab *int64
 	current     *int64
@@ -72,17 +74,22 @@ type Server struct {
 }
 
 func New() *Server {
-	bridgeURL := bridgecommand.BridgeURL("DIA_BRIDGE_URL")
+	bridgeURL := bridgecommand.BridgeURL(envcompat.Names("BRIDGE_URL")...)
 	callTimeout := 60.0
-	if v := os.Getenv("DIA_CALL_TIMEOUT"); v != "" {
+	if v := envcompat.Get("CALL_TIMEOUT"); v != "" {
 		if f, err := strconv.ParseFloat(v, 64); err == nil {
 			callTimeout = f
 		}
+	}
+	fileRoot := strings.TrimSpace(envcompat.Get("FILE_ROOT"))
+	if fileRoot == "" {
+		fileRoot = defaultFileRoot()
 	}
 	s := &Server{
 		owner:       lease.NewAgentID(),
 		bridgeURL:   bridgeURL,
 		callTimeout: callTimeout,
+		fileRoot:    fileRoot,
 		nextPage:    1,
 		pages:       map[int64]int64{},
 		tabToPage:   map[int64]int64{},
@@ -129,7 +136,7 @@ func (s *Server) bridgeAlive() bool {
 	if _, err := lease.ScopedURL(s.bridgeURL); err != nil {
 		return false
 	}
-	res := bridgecommand.ProbeHealth(context.Background(), localClient(3*time.Second), strings.TrimRight(s.bridgeURL, "/")+"/health")
+	res := bridgecommand.ProbeHealth(context.Background(), localClient(3*time.Second), strings.TrimRight(s.bridgeURL, "/")+"/health", bridgeToken())
 	return res.Status == bridgecommand.HealthOK
 }
 
@@ -147,21 +154,135 @@ func (s *Server) ensureBridge() {
 	}
 }
 
+const handciumModule = "github.com/jayptl-me/handcium"
+
+var (
+	osExecutable = os.Executable
+	osGetwd      = os.Getwd
+)
+
+func resolvedExecutable() (string, error) {
+	exe, err := osExecutable()
+	if err != nil {
+		return "", err
+	}
+	if resolved, err := filepath.EvalSymlinks(exe); err == nil {
+		exe = resolved
+	}
+	return exe, nil
+}
+
+func isHandciumGoMod(path string) bool {
+	if filepath.Base(path) != "go.mod" {
+		return false
+	}
+	root, err := os.OpenRoot(filepath.Dir(path))
+	if err != nil {
+		return false
+	}
+	defer root.Close()
+	data, err := root.ReadFile("go.mod")
+	if err != nil {
+		return false
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		if i := strings.Index(line, "//"); i >= 0 {
+			line = line[:i]
+		}
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		if fields[0] == "module" {
+			if len(fields) != 2 {
+				return false
+			}
+			return strings.Trim(fields[1], "\"`") == handciumModule
+		}
+	}
+	return false
+}
+
+func walkUpHandciumRoot(start string) (string, bool) {
+	dir := start
+	if abs, err := filepath.Abs(dir); err == nil {
+		dir = abs
+	}
+	for {
+		modPath := filepath.Join(dir, "go.mod")
+		if info, err := os.Stat(modPath); err == nil && !info.IsDir() {
+			if isHandciumGoMod(modPath) {
+				return dir, true
+			}
+			return "", false
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return "", false
+		}
+		dir = parent
+	}
+}
+
 // bridgeToken reads the token per call so a rotation takes effect without a
 // restart; the value is never logged.
 func bridgeToken() string {
-	if v := os.Getenv("DIA_BRIDGE_TOKEN"); v != "" {
+	if v := strings.TrimSpace(envcompat.Get("BRIDGE_TOKEN")); v != "" {
 		return v
 	}
-	path := bridgecommand.TokenPath(bridgecommand.TokenPathOptions{
-		EnvVars: []string{"DIA_BRIDGE_TOKEN_FILE"},
-		WalkUp:  true,
-	})
-	tok, err := bridgecommand.ReadTokenFile(path)
-	if err != nil {
-		return ""
+	candidates := []string{}
+	if v := strings.TrimSpace(envcompat.Get("BRIDGE_TOKEN_PATH")); v != "" {
+		candidates = append(candidates, v)
 	}
-	return tok
+	if v := strings.TrimSpace(envcompat.Get("BRIDGE_TOKEN_FILE")); v != "" {
+		candidates = append(candidates, v)
+	}
+	if exe, err := resolvedExecutable(); err == nil {
+		dir := filepath.Dir(exe)
+		candidates = append(candidates,
+			filepath.Join(dir, ".bridge-token"),
+			filepath.Join(dir, "..", ".bridge-token"),
+			filepath.Join(dir, "..", "..", ".bridge-token"),
+		)
+	}
+	if cwd, err := osGetwd(); err == nil {
+		if root, ok := walkUpHandciumRoot(cwd); ok {
+			dir := cwd
+			if abs, err := filepath.Abs(dir); err == nil {
+				dir = abs
+			}
+			for {
+				candidates = append(candidates, filepath.Join(dir, ".bridge-token"))
+				if dir == root {
+					break
+				}
+				parent := filepath.Dir(dir)
+				if parent == dir {
+					break
+				}
+				dir = parent
+			}
+		}
+	}
+	for _, p := range candidates {
+		if tok, ok := readTokenFile(p); ok {
+			return tok
+		}
+	}
+	return ""
+}
+
+func readTokenFile(p string) (string, bool) {
+	root, err := os.OpenRoot(filepath.Dir(p))
+	if err != nil {
+		return "", false
+	}
+	defer func() { _ = root.Close() }()
+	b, err := root.ReadFile(filepath.Base(p))
+	if err != nil {
+		return "", false
+	}
+	return strings.TrimSpace(string(b)), true
 }
 
 // closeOnExit is per client, not the process-global lease exit hook. Do
@@ -184,7 +305,7 @@ func (s *Server) bridge(cmd map[string]any, timeout float64) (map[string]any, er
 	if err != nil {
 		return nil, err
 	}
-	if os.Getenv("DIA_WAKE") == "1" {
+	if envcompat.Get("WAKE") == "1" {
 		if age := s.pollerAge(); age == nil || *age > 10 {
 			wakeDia()
 		}
@@ -205,10 +326,13 @@ func (s *Server) bridge(cmd map[string]any, timeout float64) (map[string]any, er
 		return nil, err
 	}
 	switch cmd["type"] {
-	case "claim", "ensure_window":
-		s.releaseOnExit = true
 	case "release":
 		s.releaseOnExit = false
+	default:
+		// Any owner-stamped command means this session touched the browser,
+		// so spec 2.7 owes it exactly one release on exit. 27ebb16 narrowed
+		// this to claim/ensure_window, silently dropping read-only sessions.
+		s.releaseOnExit = true
 	}
 	resp, err := localClient(time.Duration(timeout+10) * time.Second).Do(req)
 	if err != nil {
@@ -261,7 +385,7 @@ func (s *Server) health() map[string]any {
 	if _, err := lease.ScopedURL(s.bridgeURL); err != nil {
 		return nil
 	}
-	res := bridgecommand.ProbeHealth(context.Background(), localClient(3*time.Second), strings.TrimRight(s.bridgeURL, "/")+"/health")
+	res := bridgecommand.ProbeHealth(context.Background(), localClient(3*time.Second), strings.TrimRight(s.bridgeURL, "/")+"/health", bridgeToken())
 	if res.Status != bridgecommand.HealthOK {
 		return nil
 	}
@@ -273,16 +397,16 @@ func (s *Server) pollerAge() *float64 {
 	if health == nil {
 		return nil
 	}
-	if age, ok := numVal(health["last_poll_seconds_ago"]); ok {
+	if age, ok := sysutil.AsFloat(health["last_poll_seconds_ago"]); ok {
 		return &age
 	}
 	return nil
 }
 
 // wakeDia brings Dia forward so Chrome revives the parked service worker.
-// Off unless DIA_WAKE=1, because it takes the owner's screen.
+// Off unless HANDCIUM_WAKE=1 (legacy DIA_WAKE), because it takes the owner's screen.
 func wakeDia() bool {
-	if os.Getenv("DIA_WAKE") != "1" {
+	if envcompat.Get("WAKE") != "1" {
 		return false
 	}
 	if _, err := os.Stat("/Applications/Dia.app"); err != nil {
@@ -364,7 +488,7 @@ func (s *Server) scopedCommand(cmd map[string]any) (map[string]any, error) {
 }
 
 func validBrowserID(v any) bool {
-	n, ok := numVal(v)
+	n, ok := sysutil.AsFloat(v)
 	return ok && n > 0 && n <= math.MaxInt32 && n == math.Trunc(n)
 }
 
@@ -413,6 +537,9 @@ func (s *Server) call(cmd map[string]any, timeout float64) (any, error) {
 }
 
 func (s *Server) cdp(method string, params map[string]any, timeout float64) (map[string]any, error) {
+	if err := cdpMethodRefusal(method); err != nil {
+		return nil, err
+	}
 	if params == nil {
 		params = map[string]any{}
 	}
@@ -506,7 +633,7 @@ func (s *Server) usePage(pageID *int64) (int64, error) {
 	if pageID != nil {
 		if _, has := pages[*pageID]; !has {
 			return 0, fmt.Errorf("unknown pageId %d: that page is closed or was never opened. "+
-				"Call list_pages for the current ids.", *pageID)
+				"Call list_pages for the current ids", *pageID)
 		}
 	}
 	var pid int64
@@ -629,7 +756,7 @@ func (s *Server) useUIDPage(requested *int64, uid string) (int64, int64, error) 
 func (s *Server) uidNode(uid string) (int64, error) {
 	backend, has := s.uids[uid]
 	if !has {
-		return 0, fmt.Errorf("unknown uid %q. Call take_snapshot first and use a uid from it.", uid)
+		return 0, fmt.Errorf("unknown uid %q. Call take_snapshot first and use a uid from it", uid)
 	}
 	return backend, nil
 }
@@ -707,7 +834,7 @@ func (s *Server) elemBox(backendNodeID int64) (box, error) {
 	}
 	quad := make([]float64, 8)
 	for i := 0; i < 8; i++ {
-		quad[i], _ = numVal(quadAny[i])
+		quad[i], _ = sysutil.AsFloat(quadAny[i])
 	}
 	xs := []float64{quad[0], quad[2], quad[4], quad[6]}
 	ys := []float64{quad[1], quad[3], quad[5], quad[7]}
@@ -754,12 +881,24 @@ var keyCodes = map[string]struct {
 var modifiers = map[string]int{"Alt": 1, "Control": 2, "Meta": 4, "Shift": 8}
 
 func (s *Server) pressKey(key string) error {
-	parts := strings.Split(key, "+")
 	mods := 0
-	for _, p := range parts[:len(parts)-1] {
-		mods |= modifiers[p]
+	var base string
+	if key == "+" {
+		base = "+"
+	} else if strings.HasSuffix(key, "++") {
+		base = "+"
+		if prefix := key[:len(key)-2]; prefix != "" {
+			for _, p := range strings.Split(prefix, "+") {
+				mods |= modifiers[p]
+			}
+		}
+	} else {
+		parts := strings.Split(key, "+")
+		for _, p := range parts[:len(parts)-1] {
+			mods |= modifiers[p]
+		}
+		base = parts[len(parts)-1]
 	}
-	base := parts[len(parts)-1]
 	kc, has := keyCodes[base]
 	code, text := 0, ""
 	if has {
@@ -767,13 +906,16 @@ func (s *Server) pressKey(key string) error {
 	} else if len([]rune(base)) == 1 {
 		r := []rune(base)[0]
 		code, text = int(r), base
+		if r >= 'a' && r <= 'z' {
+			code = int(r - 'a' + 'A')
+		}
 	}
 	common := map[string]any{
 		"key": base, "code": base,
 		"windowsVirtualKeyCode": code, "nativeVirtualKeyCode": code,
 		"modifiers": mods,
 	}
-	if text != "" && mods == 0 {
+	if text != "" && mods&^modifiers["Shift"] == 0 {
 		common["text"] = text
 	}
 	down := cloneMap(common)
@@ -806,7 +948,7 @@ func (s *Server) snapshotText(pageID int64) (string, error) {
 	lines := []string{"## Latest page snapshot"}
 	for _, elAny := range elements {
 		el, _ := elAny.(map[string]any)
-		backend, has := numVal(el["backendNodeId"])
+		backend, has := sysutil.AsFloat(el["backendNodeId"])
 		if !has {
 			// The extension's snapshot rows carry ref ("e<backendNodeId>")
 			// and no backendNodeId field; the ref IS the backend id.
@@ -837,23 +979,16 @@ func (s *Server) snapshotText(pageID int64) (string, error) {
 }
 
 func unsupported(what, why, alternative string) error {
-	return fmt.Errorf("%s is not available when driving Dia. %s Use %s instead.", what, why, alternative)
+	return fmt.Errorf("%s is not available when driving Dia. %s Use %s instead", what, why, alternative)
 }
 
 // num clamps a caller number like run-limits.js; non-numbers take the default.
 func num(v any, def, lo, hi float64) float64 {
-	f, ok := numVal(v)
+	f, ok := sysutil.AsFloat(v)
 	if !ok || math.IsNaN(f) {
 		return def
 	}
 	return minF([]float64{hi, maxF([]float64{lo, f})})
-}
-
-func strPtr(v *int64) any {
-	if v == nil {
-		return nil
-	}
-	return *v
 }
 
 func cloneMap(m map[string]any) map[string]any {
@@ -890,33 +1025,12 @@ func strAny(v any) string {
 	}
 }
 
-func numVal(v any) (float64, bool) {
-	switch t := v.(type) {
-	case float64:
-		return t, true
-	case int:
-		return float64(t), true
-	case int64:
-		return float64(t), true
-	case json.Number:
-		f, err := t.Float64()
-		return f, err == nil
-	default:
-		return 0, false
-	}
-}
-
 func intVal(v any) int64 {
-	f, ok := numVal(v)
+	f, ok := sysutil.AsFloat(v)
 	if !ok {
 		return 0
 	}
 	return int64(f)
-}
-
-func truthy(v any) bool {
-	b, _ := v.(bool)
-	return b
 }
 
 func minF(xs []float64) float64 {
@@ -938,6 +1052,3 @@ func maxF(xs []float64) float64 {
 	}
 	return m
 }
-
-var _ = base64.StdEncoding
-var _ = context.Background

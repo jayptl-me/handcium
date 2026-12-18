@@ -340,5 +340,21 @@
       items: out.map(({ id, meta, text: body }) => ({ id, meta, text: body })) };
   }
 
-  globalThis.__diaDom = { NOSEND, label, isSend, messageBox, keyName, keySends, mergeRows, act, scroll, collect };
+  function clickElement(el) {
+    const r = el.getBoundingClientRect();
+    const o = {
+      bubbles: true,
+      cancelable: true,
+      view: window,
+      clientX: Math.round(r.left + r.width / 2),
+      clientY: Math.round(r.top + r.height / 2),
+    };
+    for (const t of ['pointerover', 'pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) {
+      const Ev = t.startsWith('pointer') ? PointerEvent : MouseEvent;
+      el.dispatchEvent(new Ev(t, o));
+    }
+    return r;
+  }
+
+  globalThis.__diaDom = { NOSEND, label, isSend, messageBox, keyName, keySends, mergeRows, clickElement, act, scroll, collect };
 })();

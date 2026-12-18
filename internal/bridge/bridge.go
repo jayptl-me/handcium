@@ -1,7 +1,7 @@
 // Package bridge is the local half of the Dia bridge: an HTTP server on
 // 127.0.0.1:9777 between the extension's long-poll and local callers.
 //
-//	GET  /health          no token needed; names pollers, inflight and leases
+//	GET  /health          token required; names pollers, inflight and leases
 //	GET  /cmd?ack=1       extension long-poll (token required)
 //	POST /ack             extension confirms it started a handed-out command
 //	POST /result          extension answers a command
@@ -32,31 +32,37 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
+	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/jayptl-me/handcium/internal/bridgecommand"
+	"github.com/jayptl-me/handcium/internal/envcompat"
 	"github.com/jayptl-me/handcium/internal/lease"
+	"github.com/jayptl-me/handcium/internal/sysutil"
 )
 
 const (
-	Host       = "127.0.0.1"
-	Port       = 9777
-	Base       = "http://127.0.0.1:9777"
-	QueueWait  = 25 * time.Second
-	AckWait    = 3 * time.Second
-	CallWait   = 90 * time.Second
-	ResultTTL  = 120 * time.Second
-	SweepEvery = 30 * time.Second
+	Host              = "127.0.0.1"
+	Port              = 9777
+	Base              = "http://127.0.0.1:9777"
+	QueueWait         = 25 * time.Second
+	AckWait           = 3 * time.Second
+	CallWait          = 90 * time.Second
+	ResultTTL         = 120 * time.Second
+	SweepEvery        = 30 * time.Second
+	ReadHeaderTimeout = 5 * time.Second
 )
 
 // Config controls a Server. Zero durations take the constants above.
 type Config struct {
 	Token     string // else read from TokenPath (fails closed when empty)
-	TokenPath string // else $DIA_BRIDGE_TOKEN_PATH, else .bridge-token in the cwd
+	TokenPath string // else $HANDCIUM_BRIDGE_TOKEN_PATH (legacy $DIA_BRIDGE_TOKEN_PATH), else .bridge-token in the cwd
 	Addr      string // listen address, default 127.0.0.1:9777
 	BaseURL   string // client/already-serving base, default http://127.0.0.1:9777
 
@@ -111,6 +117,7 @@ type Server struct {
 	refusedAt    time.Time
 	refusedSet   bool
 	leaseSeq     int64
+	seenNonces   map[string]time.Time
 
 	tickOnce  sync.Once
 	tickStop  chan struct{}
@@ -118,14 +125,139 @@ type Server struct {
 	closeOnce sync.Once
 }
 
+const handciumModule = "github.com/jayptl-me/handcium"
+
+var (
+	osExecutable = os.Executable
+	osGetwd      = os.Getwd
+)
+
+func resolvedExecutable() (string, error) {
+	exe, err := osExecutable()
+	if err != nil {
+		return "", err
+	}
+	if resolved, err := filepath.EvalSymlinks(exe); err == nil {
+		exe = resolved
+	}
+	return exe, nil
+}
+
+func isHandciumGoMod(path string) bool {
+	if filepath.Base(path) != "go.mod" {
+		return false
+	}
+	root, err := os.OpenRoot(filepath.Dir(path))
+	if err != nil {
+		return false
+	}
+	defer root.Close()
+	data, err := root.ReadFile("go.mod")
+	if err != nil {
+		return false
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		if i := strings.Index(line, "//"); i >= 0 {
+			line = line[:i]
+		}
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		if fields[0] == "module" {
+			if len(fields) != 2 {
+				return false
+			}
+			return strings.Trim(fields[1], "\"`") == handciumModule
+		}
+	}
+	return false
+}
+
+func walkUpHandciumRoot(start string) (string, bool) {
+	dir := start
+	if abs, err := filepath.Abs(dir); err == nil {
+		dir = abs
+	}
+	for {
+		modPath := filepath.Join(dir, "go.mod")
+		if info, err := os.Stat(modPath); err == nil && !info.IsDir() {
+			if isHandciumGoMod(modPath) {
+				return dir, true
+			}
+			return "", false
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return "", false
+		}
+		dir = parent
+	}
+}
+
 // DefaultTokenPath is where the token lives without an override: the
-// checkout's .bridge-token, found by walking up from the cwd (then the
-// executable's directory), else .bridge-token in the cwd.
+// checkout's .bridge-token, found by walking up from the executable's
+// directory (then the cwd when inside a verified Handcium checkout),
+// else .bridge-token next to the executable.
 func DefaultTokenPath() string {
-	return bridgecommand.TokenPath(bridgecommand.TokenPathOptions{
-		EnvVars: []string{"DIA_BRIDGE_TOKEN_PATH"},
-		WalkUp:  true,
-	})
+	// The same names in the same order as tabdriver.defaultTokenPath: a machine
+	// that exports only HANDCIUM_TOKEN_FILE must not have the bridge fall back to
+	// .bridge-token in the cwd while the tab driver finds the token.
+	for _, suffix := range []string{"TOKEN_FILE", "BRIDGE_TOKEN_PATH"} {
+		if p := envcompat.Get(suffix); p != "" {
+			return p
+		}
+	}
+	exe, exeErr := resolvedExecutable()
+	if exeErr == nil {
+		if found, ok := walkUpFor(filepath.Dir(exe), ".bridge-token"); ok {
+			return found
+		}
+	}
+	if cwd, err := osGetwd(); err == nil {
+		if root, ok := walkUpHandciumRoot(cwd); ok {
+			if found, ok := walkUpForWithin(cwd, root, ".bridge-token"); ok {
+				return found
+			}
+		}
+	}
+	if exeErr == nil {
+		return filepath.Join(filepath.Dir(exe), ".bridge-token")
+	}
+	return ".bridge-token"
+}
+
+// Config returns the resolved configuration.
+func (s *Server) Config() Config { return s.cfg }
+
+func walkUpFor(start, name string) (string, bool) {
+	return walkUpForWithin(start, "", name)
+}
+
+func walkUpForWithin(start, stopAt, name string) (string, bool) {
+	dir := start
+	if abs, err := filepath.Abs(dir); err == nil {
+		dir = abs
+	}
+	if stopAt != "" {
+		if abs, err := filepath.Abs(stopAt); err == nil {
+			stopAt = abs
+		}
+	}
+	for {
+		cand := filepath.Join(dir, name)
+		if info, err := os.Stat(cand); err == nil && !info.IsDir() {
+			return cand, true
+		}
+		if stopAt != "" && dir == stopAt {
+			return "", false
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return "", false
+		}
+		dir = parent
+	}
 }
 
 // LoadToken reads and trims the token at path, failing closed when empty.
@@ -199,11 +331,9 @@ func New(cfg Config) (*Server, error) {
 		active:      map[string]int{},
 		expiring:    map[string]string{},
 		pollerConns: map[net.Conn]struct{}{},
+		seenNonces:  map[string]time.Time{},
 	}, nil
 }
-
-// Config returns the resolved configuration.
-func (s *Server) Config() Config { return s.cfg }
 
 // ConnContext remembers each connection so a poll handler can tell a dead
 // poller from a parked one and close stalled pollers.
@@ -222,9 +352,14 @@ func (s *Server) Handler() http.Handler {
 	return http.HandlerFunc(s.serveHTTP)
 }
 
-// HTTPServer is a ready http.Server with connection tracking wired in.
+// HTTPServer is a ready http.Server with connection tracking and header timeout wired in.
 func (s *Server) HTTPServer() *http.Server {
-	return &http.Server{Addr: s.cfg.Addr, Handler: s.Handler(), ConnContext: s.ConnContext}
+	return &http.Server{
+		Addr:              s.cfg.Addr,
+		Handler:           s.Handler(),
+		ConnContext:       s.ConnContext,
+		ReadHeaderTimeout: ReadHeaderTimeout,
+	}
 }
 
 // Close stops the ticker goroutine.
@@ -659,23 +794,6 @@ func asString(v any) string {
 	}
 }
 
-func asFloat(v any) (float64, bool) {
-	switch t := v.(type) {
-	case float64:
-		return t, true
-	case json.Number:
-		f, err := t.Float64()
-		return f, err == nil
-	case int64:
-		return float64(t), true
-	case int:
-		return float64(t), true
-	}
-	return 0, false
-}
-
-func round1(f float64) float64 { return math.Round(f*10) / 10 }
-
 func marshalJSON(v any) []byte {
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
@@ -708,8 +826,10 @@ func writeJSON(w http.ResponseWriter, code int, payload any) {
 }
 
 func (s *Server) authed(r *http.Request) bool {
-	got := r.Header.Get("x-bridge-token")
-	return subtle.ConstantTimeCompare([]byte(got), []byte(s.cfg.Token)) == 1
+	if got := r.Header.Get("x-bridge-token"); got != "" {
+		return subtle.ConstantTimeCompare([]byte(got), []byte(s.cfg.Token)) == 1
+	}
+	return s.verifyHMACRequest(r)
 }
 
 func (s *Server) forbidden(w http.ResponseWriter) {
@@ -719,10 +839,79 @@ func (s *Server) forbidden(w http.ResponseWriter) {
 	})
 }
 
+func isValidPort(port string) bool {
+	if port == "" {
+		return false
+	}
+	n, err := strconv.Atoi(port)
+	return err == nil && n >= 1 && n <= 65535
+}
+
+// isLoopbackHostHeader reports whether an HTTP Host header names only a
+// loopback host (127.0.0.1, [::1], or localhost) with an optional valid port.
+func isLoopbackHostHeader(raw string) bool {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return false
+	}
+	var host string
+	if strings.HasPrefix(raw, "[") {
+		if strings.HasSuffix(raw, "]") {
+			host = raw[1 : len(raw)-1]
+		} else {
+			h, port, err := net.SplitHostPort(raw)
+			if err != nil || !isValidPort(port) {
+				return false
+			}
+			host = h
+		}
+	} else if strings.Contains(raw, ":") {
+		h, port, err := net.SplitHostPort(raw)
+		if err != nil || !isValidPort(port) {
+			return false
+		}
+		host = h
+	} else {
+		host = raw
+	}
+	return bridgecommand.LoopbackHosts[strings.ToLower(host)]
+}
+
+// isAllowedOrigin allows requests with no Origin header (local CLI/Go clients)
+// or a chrome-extension://<id> origin (the browser extension).
+func isAllowedOrigin(origin string) bool {
+	if origin == "" {
+		return true
+	}
+	u, err := url.Parse(origin)
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(u.Scheme, "chrome-extension") &&
+		u.Host != "" &&
+		(u.Path == "" || u.Path == "/") &&
+		u.RawQuery == "" &&
+		u.Fragment == ""
+}
+
 // serveHTTP mirrors the Python handler: GET health/events/cmd, POST
 // ack/result/report/request, everything else 404, other methods 501 (which
 // is also what refuses cross-origin preflights).
 func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
+	if !isLoopbackHostHeader(r.Host) {
+		writeJSON(w, http.StatusForbidden, map[string]any{
+			"ok":    false,
+			"error": "forbidden: invalid Host header",
+		})
+		return
+	}
+	if !isAllowedOrigin(r.Header.Get("Origin")) {
+		writeJSON(w, http.StatusForbidden, map[string]any{
+			"ok":    false,
+			"error": "forbidden: untrusted Origin header",
+		})
+		return
+	}
 	switch r.Method {
 	case http.MethodGet:
 		s.doGet(w, r)
@@ -736,14 +925,18 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 func (s *Server) doGet(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.Path
 	if strings.HasPrefix(path, "/health") {
+		if !s.authed(r) {
+			s.forbidden(w)
+			return
+		}
 		s.mu.Lock()
 		now := time.Now()
 		var age, rage, oldestAge, leasedAge any
 		if s.lastPollSet {
-			age = round1(now.Sub(s.lastPollAt).Seconds())
+			age = sysutil.Round1(now.Sub(s.lastPollAt).Seconds())
 		}
 		if s.refusedSet {
-			rage = round1(now.Sub(s.refusedAt).Seconds())
+			rage = sysutil.Round1(now.Sub(s.refusedAt).Seconds())
 		}
 		var oldest *time.Time
 		for _, e := range s.inflight {
@@ -753,7 +946,7 @@ func (s *Server) doGet(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if oldest != nil {
-			oldestAge = round1(now.Sub(*oldest).Seconds())
+			oldestAge = sysutil.Round1(now.Sub(*oldest).Seconds())
 		}
 		if len(s.leases) > 0 {
 			min := math.Inf(1)
@@ -762,7 +955,7 @@ func (s *Server) doGet(w http.ResponseWriter, r *http.Request) {
 					min = t
 				}
 			}
-			leasedAge = round1(float64(now.UnixNano())/1e9 - min)
+			leasedAge = sysutil.Round1(float64(now.UnixNano())/1e9 - min)
 		}
 		lastPollUnix := 0.0
 		if s.lastPollSet {
@@ -787,7 +980,7 @@ func (s *Server) doGet(w http.ResponseWriter, r *http.Request) {
 			"refused_since_poll":       s.refusedSet && refusedUnix > lastPollUnix,
 		}
 		s.mu.Unlock()
-		writeJSON(w, http.StatusOK, payload)
+		s.writeAuthedJSON(w, r, http.StatusOK, payload)
 		return
 	}
 	if strings.HasPrefix(path, "/events") {
@@ -803,7 +996,7 @@ func (s *Server) doGet(w http.ResponseWriter, r *http.Request) {
 		out := make([]map[string]any, len(ev))
 		copy(out, ev)
 		s.mu.Unlock()
-		writeJSON(w, http.StatusOK, map[string]any{"events": out})
+		s.writeAuthedJSON(w, r, http.StatusOK, map[string]any{"events": out})
 		return
 	}
 	if strings.HasPrefix(path, "/cmd") {
@@ -818,10 +1011,10 @@ func (s *Server) doGet(w http.ResponseWriter, r *http.Request) {
 // confirming poller (ack=1) must POST /ack before running what it took.
 func (s *Server) doCmd(w http.ResponseWriter, r *http.Request) {
 	if !s.authed(r) {
-		// Only a request that carried a header counts as the extension being
+		// Only a request that carried an auth credential counts as the extension being
 		// refused: a bare GET is not the extension, and nothing local may
 		// fake the stale-token state /health reports.
-		if r.Header.Get("x-bridge-token") != "" {
+		if r.Header.Get("x-bridge-token") != "" || r.Header.Get(HeaderBridgeSig) != "" {
 			s.mu.Lock()
 			s.refusedCount++
 			s.refusedAt = time.Now()
@@ -896,12 +1089,13 @@ func (s *Server) doCmd(w http.ResponseWriter, r *http.Request) {
 			}
 			s.inflight[cid] = flight
 			s.mu.Unlock()
-			writeJSON(w, http.StatusOK, out)
+			s.writeAuthedJSON(w, r, http.StatusOK, out)
 			return
 		}
 		left := time.Until(deadline)
 		s.mu.Unlock()
 		if left <= 0 {
+			s.signResponseIfHMAC(w, r, nil)
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
@@ -958,35 +1152,47 @@ func needsScopedWire(cmd map[string]any) bool {
 	return cmd["requireOwner"] == true
 }
 
+func matchPostRoute(path string) string {
+	for _, p := range []string{"/ack", "/result", "/report", lease.ScopedPath, "/request"} {
+		if strings.HasPrefix(path, p) {
+			return p
+		}
+	}
+	return ""
+}
+
 func (s *Server) doPost(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.Path
-	for _, p := range []string{"/result", "/report", "/request", "/ack", lease.ScopedPath} {
-		if strings.HasPrefix(path, p) && !s.authed(r) {
-			s.forbidden(w)
-			return
-		}
+	route := matchPostRoute(path)
+	if route == "" {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "not found"})
+		return
+	}
+	if !s.authed(r) {
+		s.forbidden(w)
+		return
 	}
 	payload := readJSONObject(r)
 
-	if strings.HasPrefix(path, "/ack") {
+	if route == "/ack" {
 		cid := asString(payload["id"])
 		if cid == "" {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "ack needs an id"})
+			s.writeAuthedJSON(w, r, http.StatusBadRequest, map[string]any{"ok": false, "error": "ack needs an id"})
 			return
 		}
-		leaseID, hasLease := asFloat(payload["lease"])
+		leaseID, hasLease := sysutil.AsFloat(payload["lease"])
 		s.mu.Lock()
 		entry, ok := s.unacked[cid]
 		if !ok || !hasLease || float64(entry.lease) != leaseID {
 			s.mu.Unlock()
-			writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "error": "lease is no longer live"})
+			s.writeAuthedJSON(w, r, http.StatusConflict, map[string]any{"ok": false, "error": "lease is no longer live"})
 			return
 		}
 		reply := map[string]any{"ok": true}
 		if seq := s.inflight[cid].scopedLease; seq != 0 {
 			if path != "/ack" || !scopedMatch(payload, cid, seq) {
 				s.mu.Unlock()
-				writeJSON(w, http.StatusConflict, scopedFailure("worker did not acknowledge scoped commands"))
+				s.writeAuthedJSON(w, r, http.StatusConflict, scopedFailure("worker did not acknowledge scoped commands"))
 				return
 			}
 			reply["id"], reply["lease"], reply["scopedProtocol"] = cid, entry.lease, lease.ScopedProtocol
@@ -994,10 +1200,10 @@ func (s *Server) doPost(w http.ResponseWriter, r *http.Request) {
 		delete(s.unacked, cid)
 		s.acked[cid] = true
 		s.mu.Unlock()
-		writeJSON(w, http.StatusOK, reply)
+		s.writeAuthedJSON(w, r, http.StatusOK, reply)
 		return
 	}
-	if strings.HasPrefix(path, "/result") {
+	if route == "/result" {
 		cid := asString(payload["id"])
 		s.mu.Lock()
 		// Ignore stale replies, including replies from a canceled or
@@ -1011,7 +1217,7 @@ func (s *Server) doPost(w http.ResponseWriter, r *http.Request) {
 		if !live || (flight.scopedLease != 0 && (path != "/result" || !s.acked[cid] ||
 			!validReceipt || !scopedMatch(payload, cid, flight.scopedLease))) {
 			s.mu.Unlock()
-			writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "error": "no matching acknowledged command"})
+			s.writeAuthedJSON(w, r, http.StatusConflict, map[string]any{"ok": false, "error": "no matching acknowledged command"})
 			return
 		}
 		for agent, pending := range s.expiring {
@@ -1035,27 +1241,31 @@ func (s *Server) doPost(w http.ResponseWriter, r *http.Request) {
 		s.resultAt[cid] = now
 		s.broadcastLocked()
 		s.mu.Unlock()
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		s.writeAuthedJSON(w, r, http.StatusOK, map[string]any{"ok": true})
 		return
 	}
-	if strings.HasPrefix(path, "/report") {
+	if route == "/report" {
 		s.mu.Lock()
 		s.events = append(s.events, payload)
+		if len(s.events) > 50 {
+			copy(s.events, s.events[len(s.events)-50:])
+			for i := 50; i < len(s.events); i++ {
+				s.events[i] = nil
+			}
+			s.events = s.events[:50]
+		}
 		s.mu.Unlock()
 		if s.cfg.OnEvent != nil {
 			s.cfg.OnEvent(payload)
 		} else {
-			text := string(marshalJSON(payload))
-			if len(text) > 200 {
-				text = text[:200]
-			}
+			text := truncate(string(marshalJSON(payload)), 200)
 			fmt.Fprintf(s.cfg.Out, "[event] %s\n", text)
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		s.writeAuthedJSON(w, r, http.StatusOK, map[string]any{"ok": true})
 		return
 	}
 	scoped := path == lease.ScopedPath
-	if scoped || strings.HasPrefix(path, "/request") {
+	if scoped || route == "/request" {
 		cmd, _ := payload["cmd"].(map[string]any)
 		op := cmd
 		if scoped {
@@ -1082,17 +1292,17 @@ func (s *Server) doPost(w http.ResponseWriter, r *http.Request) {
 		s.mu.Unlock()
 		force, _ := op["force"].(bool)
 		if refusal := bridgecommand.ReloadRefusal(op, inflightN, force); refusal != "" {
-			writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "error": refusal})
+			s.writeAuthedJSON(w, r, http.StatusConflict, map[string]any{"ok": false, "error": refusal})
 			return
 		}
 		timeout := s.cfg.CallWait
 		if raw, present := payload["timeout"]; present {
-			f, ok := asFloat(raw)
+			f, ok := sysutil.AsFloat(raw)
 			if scoped && (!ok || f < 1e-9 || f > s.cfg.CallWait.Seconds()) {
 				writeJSON(w, http.StatusBadRequest, scopedFailure("scoped timeout outside the bridge deadline"))
 				return
 			}
-			if ok && f != 0 {
+			if ok && f > 0 {
 				timeout = time.Duration(f * float64(time.Second))
 			}
 		}
@@ -1133,7 +1343,7 @@ func (s *Server) doPost(w http.ResponseWriter, r *http.Request) {
 		if _, ok := res["id"]; !ok {
 			res["id"] = cid
 		}
-		writeJSON(w, http.StatusOK, res)
+		s.writeAuthedJSON(w, r, http.StatusOK, res)
 		return
 	}
 	writeJSON(w, http.StatusNotFound, map[string]any{"error": "not found"})
@@ -1142,7 +1352,7 @@ func (s *Server) doPost(w http.ResponseWriter, r *http.Request) {
 func (s *Server) alreadyServing() bool {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	res := bridgecommand.ProbeHealth(ctx, s.httpClient(), strings.TrimRight(s.cfg.BaseURL, "/")+"/health")
+	res := bridgecommand.ProbeHealth(ctx, s.httpClient(), strings.TrimRight(s.cfg.BaseURL, "/")+"/health", s.cfg.Token)
 	if res.Status != bridgecommand.HealthOK {
 		return false
 	}
