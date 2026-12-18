@@ -2,8 +2,6 @@ package hands
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -14,6 +12,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -42,14 +41,6 @@ type LanesIface interface {
 
 // LanesImpl is nil until core wires its lanes.
 var LanesImpl LanesIface
-
-func randHex(n int) string {
-	b := make([]byte, n)
-	if _, err := rand.Read(b); err != nil {
-		return fmt.Sprintf("%d", time.Now().UnixNano())
-	}
-	return hex.EncodeToString(b)
-}
 
 func argStr(args map[string]any, key string) string {
 	if s, ok := args[key].(string); ok {
@@ -256,15 +247,16 @@ func RunOnce(ctx context.Context, argvOrShell string, timeoutS float64, shell bo
 	cmd.Env = ChildEnv()
 	cmd.Stdin = nil
 	sysutil.DetachProcess(cmd)
-	outPath := filepath.Join(os.TempDir(), fmt.Sprintf("dia-hands-%s.log", randHex(4)))
-	out, err := os.Create(outPath)
+	out, err := os.CreateTemp("", "dia-hands-*.log")
 	if err != nil {
 		return map[string]any{"ok": false, "error": err.Error()}
 	}
+	outPath := out.Name()
 	cmd.Stdout = out
 	cmd.Stderr = out
 	if err := cmd.Start(); err != nil {
 		out.Close()
+		_ = os.Remove(outPath)
 		return map[string]any{"ok": false, "error": err.Error()}
 	}
 	doneCh := make(chan struct{})
@@ -285,7 +277,7 @@ func RunOnce(ctx context.Context, argvOrShell string, timeoutS float64, shell bo
 			code := cmd.ProcessState.ExitCode()
 			return map[string]any{"ok": code == 0, "exit_code": code, "output": Clip(string(data))}
 		case <-deadline.C:
-			jobID := "job_" + randHex(5)
+			jobID := sysutil.RandID("job_", 5)
 			j := &job{cmd: cmd, path: outPath, started: time.Now(), doneCh: doneCh}
 			jobs.Lock()
 			jobs.m[jobID] = j
@@ -315,7 +307,7 @@ func RunOnce(ctx context.Context, argvOrShell string, timeoutS float64, shell bo
 		case <-ctx.Done():
 			// The caller gave up; the job keeps running detached, as in
 			// Python where the process owns it. Report it as a job.
-			jobID := "job_" + randHex(5)
+			jobID := sysutil.RandID("job_", 5)
 			j := &job{cmd: cmd, path: outPath, started: time.Now(), doneCh: doneCh}
 			jobs.Lock()
 			jobs.m[jobID] = j
@@ -465,18 +457,25 @@ func AskT3(ctx context.Context, what, detail string) (map[string]any, error) {
 }
 
 func GitStatus(ctx context.Context) map[string]any {
-	return RunOnce(ctx, "git status --short --branch", 20, true, nil)
+	return RunOnce(ctx, "git", 20, false, []string{"status", "--short", "--branch"})
 }
 
 func GitDiff(ctx context.Context, path string, staged bool) map[string]any {
-	cmd := "git diff"
+	args := []string{"diff"}
 	if staged {
-		cmd += " --cached"
+		args = append(args, "--cached")
 	}
 	if path != "" {
-		cmd += " -- " + path
+		if strings.ContainsAny(path, ";|&$`<>\n\r") {
+			return map[string]any{"ok": false, "error": fmt.Sprintf("invalid path for git diff: %q", path)}
+		}
+		full, err := Resolve(ctx, path)
+		if err != nil {
+			return map[string]any{"ok": false, "error": err.Error()}
+		}
+		args = append(args, "--", full)
 	}
-	return RunOnce(ctx, cmd, 30, true, nil)
+	return RunOnce(ctx, "git", 30, false, args)
 }
 
 func GitLog(ctx context.Context, limit int) map[string]any {
@@ -486,7 +485,7 @@ func GitLog(ctx context.Context, limit int) map[string]any {
 	if limit > 100 {
 		limit = 100
 	}
-	return RunOnce(ctx, fmt.Sprintf("git log --oneline -n %d", limit), 20, true, nil)
+	return RunOnce(ctx, "git", 20, false, []string{"log", "--oneline", "-n", strconv.Itoa(limit)})
 }
 
 // ---- skills -----------------------------------------------------------------
@@ -545,7 +544,7 @@ func ReadSkill(name string, maxChars int) (map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if full != root && !strings.HasPrefix(full, root+string(filepath.Separator)) {
+	if !isWithin(root, full) {
 		return nil, fmt.Errorf("that path is outside the skills folder")
 	}
 	path := filepath.Join(full, "SKILL.md")
@@ -723,7 +722,7 @@ func StepForYou(ctx context.Context, command, folder, expect, why string) (map[s
 	if err != nil {
 		return nil, err
 	}
-	ident := time.Now().Format("20060102-150405") + "-" + randHex(3)
+	ident := time.Now().Format("20060102-150405") + "-" + sysutil.RandHex(3)
 	record := map[string]any{
 		"id": ident, "at": time.Now().Format("2006-01-02T15:04:05"), "cwd": wd,
 		"command": command, "folder": folder, "expect": expect,
@@ -772,7 +771,7 @@ func StepDone(stepID, result string, failed bool) map[string]any {
 		return map[string]any{"ok": false, "error": fmt.Sprintf("step %q is a symlink and cannot be marked", stepID)}
 	}
 	path, err := realPath(candidate)
-	if err != nil || path == baseDir || !strings.HasPrefix(path, baseDir+string(filepath.Separator)) {
+	if err != nil || path == baseDir || !isWithin(baseDir, path) {
 		return map[string]any{"ok": false, "error": fmt.Sprintf("step %q resolves outside the steps folder", stepID)}
 	}
 	data, err := os.ReadFile(path)
@@ -834,12 +833,17 @@ func WaitingSteps() map[string]any {
 
 // TunnelAsks names the tools that need a human grant from the tunnel side.
 var TunnelAsks = map[string]string{
-	"write_file":         "write",
-	"edit_file":          "write",
-	"run_command":        "run",
-	"box":                "run",
-	"add_related_folder": "write",
-	"step_done":          "write",
+	"write_file":          "write",
+	"edit_file":           "write",
+	"run_command":         "run",
+	"box":                 "run",
+	"ask_t3":              "write",
+	"notify_phone":        "run",
+	"add_related_folder":  "write",
+	"drop_related_folder": "write",
+	"step_for_you":        "write",
+	"step_done":           "write",
+	"spawn_lane":          "run",
 }
 
 // ToolNames is every tool this server and the in-process hands offer.

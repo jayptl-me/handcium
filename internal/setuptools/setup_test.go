@@ -553,3 +553,386 @@ func TestTomlSpanEdgeCases(t *testing.T) {
 		}
 	})
 }
+
+func TestBinaryStepRejectsDirectory(t *testing.T) {
+	cfg, root, _ := setupCfg(t)
+	dirBin := filepath.Join(root, "handcium-dir")
+	if err := os.MkdirAll(dirBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Binary = dirBin
+	if binaryStep(cfg, false) {
+		t.Fatalf("binaryStep accepted directory %s as a binary:\n%s", dirBin, outText(cfg))
+	}
+}
+
+func TestRepointInSpanHandciumAndSingleQuotedLiterals(t *testing.T) {
+	t.Run("repoints moved handcium binary in JSON", func(t *testing.T) {
+		cfg, _, _ := setupCfg(t)
+		span := `{"type":"stdio","command":"/old/clone/handcium","args":["serve"]}`
+		entry := map[string]any{"type": "stdio", "command": "/old/clone/handcium", "args": []any{"serve"}}
+		got, changed := repointInSpan(cfg, span, entry)
+		if !changed {
+			t.Fatalf("repointInSpan did not repoint moved handcium binary: %s", got)
+		}
+		if !strings.Contains(got, marshalNoEscape(cfg.Binary)) || strings.Contains(got, "/old/clone/handcium") {
+			t.Fatalf("unexpected repointed span: %s", got)
+		}
+	})
+
+	t.Run("repoints moved handcium.exe in single-quoted TOML literal", func(t *testing.T) {
+		cfg, _, _ := setupCfg(t)
+		cfg.Binary = `C:\new\clone\handcium.exe`
+		span := "[mcp_servers.dia]\ncommand = 'C:\\old\\clone\\handcium.exe'\nargs = ['serve']\n"
+		entry := map[string]any{"command": `C:\old\clone\handcium.exe`, "args": []any{"serve"}}
+		got, changed := repointInSpan(cfg, span, entry)
+		if !changed {
+			t.Fatalf("repointInSpan did not repoint single-quoted handcium.exe: %s", got)
+		}
+		doc, err := parseTOML(got)
+		if err != nil {
+			t.Fatalf("repointed TOML failed to parse: %v\n%s", err, got)
+		}
+		dia := doc["mcp_servers"].(map[string]any)["dia"].(map[string]any)
+		if dia["command"] != cfg.Binary {
+			t.Fatalf("command = %q, want %q\n%s", dia["command"], cfg.Binary, got)
+		}
+	})
+
+	t.Run("repoints single-quoted literal when replacement contains single quote", func(t *testing.T) {
+		cfg, _, _ := setupCfg(t)
+		cfg.Binary = `/Users/o'reilly/handcium`
+		span := "[mcp_servers.dia]\ncommand = '/old/clone/handcium'\nargs = ['serve']\n"
+		entry := map[string]any{"command": "/old/clone/handcium", "args": []any{"serve"}}
+		got, changed := repointInSpan(cfg, span, entry)
+		if !changed {
+			t.Fatalf("repointInSpan did not repoint single-quoted handcium: %s", got)
+		}
+		doc, err := parseTOML(got)
+		if err != nil {
+			t.Fatalf("repointed TOML with single quote in replacement failed to parse: %v\n%s", err, got)
+		}
+		dia := doc["mcp_servers"].(map[string]any)["dia"].(map[string]any)
+		if dia["command"] != cfg.Binary {
+			t.Fatalf("command = %q, want %q\n%s", dia["command"], cfg.Binary, got)
+		}
+	})
+}
+
+func TestJSONSpanNestedArraysAndMalformed(t *testing.T) {
+	t.Run("valid object with nested arrays and escaped braces", func(t *testing.T) {
+		text := `{"mcpServers":{"dia":{"command":"/old/py","args":["serve",["nested","}]"]],"env":{"NOTE":"a}b"}},"other":{"x":1}}}`
+		start, end, ok := jsonSpan(text)
+		if !ok {
+			t.Fatal("jsonSpan must locate dia object with nested arrays")
+		}
+		got := text[start:end]
+		want := `{"command":"/old/py","args":["serve",["nested","}]"]],"env":{"NOTE":"a}b"}}`
+		if got != want {
+			t.Fatalf("jsonSpan = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("malformed unbalanced array returns false", func(t *testing.T) {
+		text := `{"dia":{"command":"/old/py","args":["serve","unclosed"}`
+		if start, end, ok := jsonSpan(text); ok {
+			t.Fatalf("expected unbalanced array to fail, got (%d, %d, %q)", start, end, text[start:end])
+		}
+	})
+}
+
+func TestVibeTomlArrayEntryAtAndUnmergeableWhy(t *testing.T) {
+	dir := t.TempDir()
+	vibePath := filepath.Join(dir, "config.toml")
+
+	// Valid [[mcp_servers]] without dia must be mergeable and entryAt must be nil.
+	writeFile(t, vibePath, "[[mcp_servers]]\nname = \"other\"\ncommand = \"/bin/other\"\nargs = [\"serve\"]\n")
+	if why := unmergeableWhy(vibePath, "toml-array", []string{"mcp_servers"}); why != "" {
+		t.Fatalf("unmergeableWhy rejected valid [[mcp_servers]] array: %s", why)
+	}
+	if entry := entryAt(vibePath, "toml-array", []string{"mcp_servers"}); entry != nil {
+		t.Fatalf("entryAt found unexpected dia entry: %#v", entry)
+	}
+
+	// Valid [[mcp_servers]] with dia must be mergeable and entryAt must return the dia map.
+	writeFile(t, vibePath, "[[mcp_servers]]\nname = \"other\"\ncommand = \"/bin/other\"\n\n[[mcp_servers]]\nname = \"dia\"\ncommand = \"/bin/handcium\"\nargs = [\"serve\"]\n")
+	if why := unmergeableWhy(vibePath, "toml-array", []string{"mcp_servers"}); why != "" {
+		t.Fatalf("unmergeableWhy rejected valid [[mcp_servers]] with dia: %s", why)
+	}
+	entry := entryAt(vibePath, "toml-array", []string{"mcp_servers"})
+	if entry == nil || entry["command"] != "/bin/handcium" {
+		t.Fatalf("entryAt = %#v, want dia entry with /bin/handcium", entry)
+	}
+
+	// Non-array or non-table elements must be rejected by unmergeableWhy.
+	writeFile(t, vibePath, "mcp_servers = \"nope\"\n")
+	if why := unmergeableWhy(vibePath, "toml-array", []string{"mcp_servers"}); why == "" {
+		t.Fatal("unmergeableWhy must reject string mcp_servers for toml-array")
+	}
+	writeFile(t, vibePath, "mcp_servers = [1, 2]\n")
+	if why := unmergeableWhy(vibePath, "toml-array", []string{"mcp_servers"}); why == "" {
+		t.Fatal("unmergeableWhy must reject scalar array mcp_servers for toml-array")
+	}
+	writeFile(t, vibePath, "mcp_servers = []\n")
+	if why := unmergeableWhy(vibePath, "toml-array", []string{"mcp_servers"}); why == "" {
+		t.Fatal("unmergeableWhy must reject empty inline array mcp_servers for toml-array")
+	}
+}
+
+func TestFindDiaAndEntryAtAcceptTypeAndSlices(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "config.json")
+	writeFile(t, p, `{"mcpServers":{"dia":{"type":"stdio"}}}`)
+
+	got := entryAt(p, "json", []string{"mcpServers"})
+	if got == nil || got["type"] != "stdio" {
+		t.Fatalf("entryAt must accept type-only dia entry, got %#v", got)
+	}
+	if got := diaEntryAnywhere(p, "json"); got == nil || got["type"] != "stdio" {
+		t.Fatalf("diaEntryAnywhere must accept type-only dia entry, got %#v", got)
+	}
+
+	sliceDoc := map[string]any{
+		"servers": []any{
+			map[string]any{"name": "other", "command": "/bin/other"},
+			map[string]any{"name": "dia", "command": "/bin/dia"},
+		},
+	}
+	if found := findDia(sliceDoc); found == nil || found["command"] != "/bin/dia" {
+		t.Fatalf("findDia must recurse into slices for name=dia, got %#v", found)
+	}
+}
+
+func TestSetupPlanVsPlanRegisterBehavior(t *testing.T) {
+	cfg, _, home := setupCfg(t)
+	h, _ := harnessByKey(cfg, "opencode")
+
+	// Missing-file wording differs: setupPlan uses "for <key>", planRegister includes abs path.
+	if _, _, _, err := setupPlan(cfg, h); err == nil || !strings.Contains(err.Error(), "no config file for opencode.") {
+		t.Fatalf("setupPlan missing err = %v", err)
+	}
+	wantPath := filepath.Join(home, ".config", "opencode", "opencode.jsonc")
+	if _, _, _, err := planRegister(cfg, h); err == nil || !strings.Contains(err.Error(), "no config file at "+wantPath) {
+		t.Fatalf("planRegister missing err = %v", err)
+	}
+
+	// Partial parent chain: setupPlan splices inner chain, planRegister refuses strictly.
+	writeFile(t, wantPath, `{ "mcp": { } }`)
+	if _, _, newText, err := setupPlan(cfg, h); err != nil || !strings.Contains(newText, `"servers"`) {
+		t.Fatalf("setupPlan partial parent: err=%v out=%s", err, newText)
+	}
+	if _, _, _, err := planRegister(cfg, h); err == nil || !strings.Contains(err.Error(), "servers") {
+		t.Fatalf("planRegister must refuse partial parent, got err=%v", err)
+	}
+
+	// Unmergeable parent: setupPlan reports unmergeableWhy error.
+	writeFile(t, wantPath, `{ "mcp": "not-an-object" }`)
+	if _, _, _, err := setupPlan(cfg, h); err == nil || !strings.Contains(err.Error(), `holds a str, not an object`) {
+		t.Fatalf("setupPlan unmergeable err = %v", err)
+	}
+}
+
+// setup writes only the name this version writes, and must read it back as
+// readily as the legacy one: a config it just wrote is not a stranger to it.
+const handciumArrayToml = "[[mcp_servers]]\nname = \"other\"\ncommand = \"/bin/other\"\n\n" +
+	"[[mcp_servers]]\nname = \"handcium\"\ncommand = \"/bin/handcium\"\nargs = [\"serve\"]\n"
+
+func TestEntryAtReadsEitherName(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "config.toml")
+
+	cases := []struct {
+		label, text, wantCmd string
+	}{
+		{"handcium element", handciumArrayToml, "/bin/handcium"},
+		{"legacy dia element", "[[mcp_servers]]\nname = \"dia\"\ncommand = \"/bin/dia\"\n", "/bin/dia"},
+		{"handcium wins when both are there",
+			"[[mcp_servers]]\nname = \"dia\"\ncommand = \"/bin/dia\"\n\n" +
+				"[[mcp_servers]]\nname = \"handcium\"\ncommand = \"/bin/handcium\"\n", "/bin/handcium"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.label, func(t *testing.T) {
+			writeFile(t, p, tc.text)
+			entry := entryAt(p, "toml-array", []string{"mcp_servers"})
+			if entry == nil || entry["command"] != tc.wantCmd {
+				t.Fatalf("entryAt = %#v, want the element with command %q", entry, tc.wantCmd)
+			}
+		})
+	}
+}
+
+func TestJSONSpanReadsEitherName(t *testing.T) {
+	t.Run("handcium object", func(t *testing.T) {
+		text := `{"mcpServers":{"handcium":{"type":"stdio","command":"/old/py","args":["serve"]},"other":{"x":1}}}`
+		start, end, ok := jsonSpan(text)
+		if !ok {
+			t.Fatal("jsonSpan must locate a \"handcium\" object")
+		}
+		got, want := text[start:end], `{"type":"stdio","command":"/old/py","args":["serve"]}`
+		if got != want {
+			t.Fatalf("jsonSpan = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("legacy dia object", func(t *testing.T) {
+		text := `{"mcpServers":{"dia":{"command":"/old/py"}}}`
+		start, end, ok := jsonSpan(text)
+		if !ok {
+			t.Fatal("jsonSpan must still locate a \"dia\" object")
+		}
+		if got, want := text[start:end], `{"command":"/old/py"}`; got != want {
+			t.Fatalf("jsonSpan = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("handcium wins when both are there", func(t *testing.T) {
+		text := `{"mcpServers":{"dia":{"command":"/old/dia"},"handcium":{"command":"/old/handcium"}}}`
+		start, end, ok := jsonSpan(text)
+		if !ok {
+			t.Fatal("jsonSpan must locate the handcium object")
+		}
+		if got, want := text[start:end], `{"command":"/old/handcium"}`; got != want {
+			t.Fatalf("jsonSpan = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("a commented-out or quoted name is not an object key", func(t *testing.T) {
+		for _, text := range []string{
+			`{"note": "# \"dia\"", "mcpServers": {"other": {"command": "/x"}}}`,
+			`{"note": "# \"handcium\"", "mcpServers": {"other": {"command": "/x"}}}`,
+			`{"servers": {"other": {"name": "dia", "command": "/x"}}}`,
+		} {
+			if start, end, ok := jsonSpan(text); ok {
+				t.Fatalf("jsonSpan found an entry in %s: %q", text, text[start:end])
+			}
+		}
+	})
+}
+
+func TestTOMLSpanReadsEitherName(t *testing.T) {
+	t.Run("table named handcium", func(t *testing.T) {
+		text := "[mcp_servers.handcium] # added by hand\ncommand = \"/old/python\"\n[other]\nx = 1\n"
+		start, end, ok := tomlSpan(text)
+		if !ok {
+			t.Fatal("tomlSpan must locate [mcp_servers.handcium]")
+		}
+		got := text[start:end]
+		if !strings.Contains(got, `command = "/old/python"`) || strings.Contains(got, "[other]") {
+			t.Fatalf("unexpected span:\n%q", got)
+		}
+	})
+
+	t.Run("array element named handcium", func(t *testing.T) {
+		text := handciumArrayToml + "\n[[mcp_servers]]\nname = \"third\"\ncommand = \"/bin/third\"\n"
+		start, end, ok := tomlSpan(text)
+		if !ok {
+			t.Fatal("tomlSpan must match [[mcp_servers]] entry with name = \"handcium\"")
+		}
+		got := text[start:end]
+		if !strings.Contains(got, `name = "handcium"`) || strings.Contains(got, `name = "other"`) ||
+			strings.Contains(got, `name = "third"`) {
+			t.Fatalf("unexpected span:\n%q", got)
+		}
+	})
+
+	t.Run("legacy table named dia", func(t *testing.T) {
+		text := "[mcp_servers.dia]\ncommand = \"/old/python\"\n[next]\na = 1\n"
+		if _, _, ok := tomlSpan(text); !ok {
+			t.Fatal("tomlSpan must still locate [mcp_servers.dia]")
+		}
+	})
+
+	t.Run("commented-out headers are not entries", func(t *testing.T) {
+		for _, text := range []string{
+			"# [mcp_servers.dia]\n# command = \"/old/python\"\n[mcp_servers.other]\ncommand = \"/bin/other\"\n",
+			"# [mcp_servers.handcium]\n# command = \"/old/python\"\n[mcp_servers.other]\ncommand = \"/bin/other\"\n",
+		} {
+			if start, end, ok := tomlSpan(text); ok {
+				t.Fatalf("tomlSpan found an entry in a comment: %q", text[start:end])
+			}
+		}
+	})
+}
+
+func TestSetupReplaceReadsEitherName(t *testing.T) {
+	t.Run("json entry named handcium", func(t *testing.T) {
+		cfg, _, home := setupCfg(t)
+		path := filepath.Join(home, antigravityRel)
+		writeFile(t, path, `{"mcpServers": {"handcium": {"type": "stdio", "command": `+
+			`"/old/clone/.venv/bin/python", "args": ["/old/clone/mcp_server.py"], "env": {"KEEP": "me"}}}}`)
+		if rc := SetupMain([]string{"--replace"}, cfg); rc != 0 {
+			t.Fatalf("--replace on a handcium entry: exit %d, want 0\n%s", rc, outText(cfg))
+		}
+		var data map[string]any
+		if err := json.Unmarshal([]byte(mustRead(t, path)), &data); err != nil {
+			t.Fatal(err)
+		}
+		servers, _ := data["mcpServers"].(map[string]any)
+		entry, _ := servers["handcium"].(map[string]any)
+		if entry == nil || !pointsHereDot(cfg, entry) {
+			t.Fatalf("the handcium entry must be repointed in place: %v", servers)
+		}
+		if env, _ := entry["env"].(map[string]any); env["KEEP"] != "me" {
+			t.Fatalf("the rest of the entry survives: %v", entry)
+		}
+	})
+
+	t.Run("toml table named handcium", func(t *testing.T) {
+		cfg, _, home := setupCfg(t)
+		path := filepath.Join(home, ".codex", "config.toml")
+		writeFile(t, path, "[mcp_servers.handcium] # managed\ncommand = \"/old/python\"\n"+
+			"args = [\"/old/mcp_server.py\"]\n[other]\nkey = \"keep\"\n")
+		if rc := SetupMain([]string{"--replace"}, cfg); rc != 0 {
+			t.Fatalf("--replace on a handcium table: exit %d, want 0\n%s", rc, outText(cfg))
+		}
+		doc, err := parseTOML(mustRead(t, path))
+		if err != nil {
+			t.Fatal(err)
+		}
+		servers, _ := doc["mcp_servers"].(map[string]any)
+		entry, _ := servers["handcium"].(map[string]any)
+		if entry == nil || !pointsHereDot(cfg, entry) {
+			t.Fatalf("the handcium table must be repointed in place: %v", doc["mcp_servers"])
+		}
+		if doc["other"] == nil {
+			t.Fatalf("the next table must survive:\n%s", mustRead(t, path))
+		}
+	})
+
+	t.Run("toml array element named handcium", func(t *testing.T) {
+		cfg, _, home := setupCfg(t)
+		path := filepath.Join(home, ".vibe", "config.toml")
+		writeFile(t, path, "[[mcp_servers]]\nname = \"other\"\ncommand = \"/old/python\"\n\n"+
+			"[[mcp_servers]]\nname = \"handcium\"\ncommand = \"/old/python\"\nargs = [\"/old/mcp_server.py\"]\n")
+		h, _ := harnessByKey(cfg, "vibe")
+		_, _, newText, err := setupReplace(cfg, h)
+		if err != nil {
+			t.Fatalf("setupReplace must find the handcium array element: %v", err)
+		}
+		if !strings.Contains(newText, "name = \"other\"\ncommand = \"/old/python\"") {
+			t.Fatalf("the other entry must remain untouched:\n%s", newText)
+		}
+		if !strings.Contains(newText, "name = \"handcium\"\ncommand = "+marshalNoEscape(cfg.Binary)) {
+			t.Fatalf("the handcium entry was not repointed:\n%s", newText)
+		}
+	})
+
+	t.Run("legacy dia entry still repoints", func(t *testing.T) {
+		cfg, _, home := setupCfg(t)
+		path := filepath.Join(home, antigravityRel)
+		writeFile(t, path, `{"mcpServers": {"dia": {"type": "stdio", "command": `+
+			`"/old/clone/.venv/bin/python", "args": ["/old/clone/mcp_server.py"], "env": {"KEEP": "me"}}}}`)
+		if rc := SetupMain([]string{"--replace"}, cfg); rc != 0 {
+			t.Fatalf("--replace on a legacy dia entry: exit %d, want 0\n%s", rc, outText(cfg))
+		}
+		var data map[string]any
+		if err := json.Unmarshal([]byte(mustRead(t, path)), &data); err != nil {
+			t.Fatal(err)
+		}
+		servers, _ := data["mcpServers"].(map[string]any)
+		entry, _ := servers["dia"].(map[string]any)
+		if entry == nil || !pointsHereDot(cfg, entry) {
+			t.Fatalf("the legacy dia entry must still be repointed: %v", servers)
+		}
+	})
+}
