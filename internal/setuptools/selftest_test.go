@@ -570,7 +570,7 @@ func TestSelftestHiddenTabWithAFailingRowStillFails(t *testing.T) {
 // A refusal must reach the screen in the shape the bridge really sends it.
 // The only reason+fix refusal in the product is ensure_window, and a refused
 // window is a SUCCESSFUL send whose refusal sits one level down in the result
-// map (extension/background.js:892, forwarded whole by internal/bridge, read
+// map (extension/background.js:893, forwarded whole by internal/bridge, read
 // from the result map by internal/mcpserver/tools2.go:290-304). A reader that
 // only looks at the top level prints the generic line and hides both.
 func TestSelftestRefusalNamesItsReason(t *testing.T) {
