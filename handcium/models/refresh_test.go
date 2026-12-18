@@ -168,7 +168,7 @@ func TestCatalogServesCacheAndFallsBack(t *testing.T) {
 	t.Setenv("HANDCIUM_MODELS_CACHE", path)
 	ReloadCache()
 
-	if got := Values("chatgpt"); strings.Join(got, ",") != strings.Join(StaticValues("chatgpt"), ",") {
+	if got := entryValues(Catalog("chatgpt")); strings.Join(got, ",") != strings.Join(StaticValues("chatgpt"), ",") {
 		t.Fatalf("no cache must serve built-ins, got %v", got)
 	}
 
@@ -178,7 +178,7 @@ func TestCatalogServesCacheAndFallsBack(t *testing.T) {
 		t.Fatal(err)
 	}
 	ReloadCache()
-	got := Values("chatgpt")
+	got := entryValues(Catalog("chatgpt"))
 	// The page's new row leads; every built-in it did not show still
 	// follows, so a complete read never shortens the list.
 	if got[0] != "gpt-7-nova" {
@@ -200,7 +200,7 @@ func TestCatalogServesCacheAndFallsBack(t *testing.T) {
 		t.Fatal(err)
 	}
 	ReloadCache()
-	if got := Values("gemini"); strings.Join(got, ",") != strings.Join(StaticValues("gemini"), ",") {
+	if got := entryValues(Catalog("gemini")); strings.Join(got, ",") != strings.Join(StaticValues("gemini"), ",") {
 		t.Fatalf("bad cache must fall back, got %v", got)
 	}
 }

@@ -1,0 +1,39 @@
+name: Bug report
+description: Something does not work as the README says
+labels: ["kind: bug", "needs-triage"]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What went wrong
+      description: One or two sentences, then what you expected.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Exact commands or tool calls, in order.
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options: [bridge, mcp, extension, agent, models, setup, other]
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Handcium version or commit
+  - type: input
+    id: env
+    attributes:
+      label: OS and Dia version
+  - type: textarea
+    id: selftest
+    attributes:
+      label: Output of `handcium selftest`
+      description: Redact the bridge token and any page content you do not want public.
+      render: text
