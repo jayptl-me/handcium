@@ -21,6 +21,7 @@ import (
 	"github.com/jayptl-me/handcium/handcium/tabdriver"
 	"github.com/jayptl-me/handcium/handcium/turn"
 	"github.com/jayptl-me/handcium/internal/lease"
+	"github.com/jayptl-me/handcium/internal/sysutil"
 )
 
 type bridgeRequest struct {
@@ -546,7 +547,7 @@ func TestPacerAndStuckAdapters(t *testing.T) {
 	}
 }
 
-func TestStatePathOfAndDetachProcess(t *testing.T) {
+func TestStatePathOf(t *testing.T) {
 	t.Setenv("HANDCIUM_STATE_PATH", "/tmp/custom-state.json")
 	if got := statePathOf(); got != "/tmp/custom-state.json" {
 		t.Fatalf("statePathOf() with env = %q, want /tmp/custom-state.json", got)
@@ -558,7 +559,7 @@ func TestStatePathOfAndDetachProcess(t *testing.T) {
 	}
 
 	cmd := exec.Command("true")
-	detachProcess(cmd)
+	sysutil.DetachProcess(cmd)
 	if runtime.GOOS != "windows" {
 		if cmd.SysProcAttr == nil || !cmd.SysProcAttr.Setsid {
 			t.Fatalf("detachProcess did not set SysProcAttr.Setsid = true")

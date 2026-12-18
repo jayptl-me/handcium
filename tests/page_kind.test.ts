@@ -127,21 +127,22 @@ test("the sweep is wired to the predicate, not to a copy of the old regex", () =
   const src = readFileSync(new URL("../extension/background.js", import.meta.url), "utf8");
   expect(src).toContain("from './page-kind.js'");
   // The orphan close re-reads the live window and asks the pure decision, not a stale list.
-  expect(src).toContain("tidyDecision({ focused: !!again.focused, tabCount: now.length, url: o.url }, OUR_ORIGIN, browser)");
+  expect(src).toContain("tidyDecision({ focused: !!again.focused, tabCount: now.length, url: o.url }, OUR_ORIGIN)");
   // A tab opened, a focus change or a URL change during the sweep skips the window.
   expect(src).toContain("if ((now[0] && (now[0].url || '')) !== o.url) continue;");
   // A stored tab id that no longer exists is dropped before it is trusted - through
   // `forgetTab`, so the owner map learns it too (pagehands P2, 4 Dec 2026).
   expect(src).toContain("const live = new Set((await chrome.tabs.query({})).map((t) => t.id));");
   expect(src).toContain("if (!live.has(id)) forgetTab(ownedTabs, owners, id);");
-  // The decision is fed the browser it detected. That field is diagnostics only now: the
-  // start-page half is read from the URL (page-kind.js), never gated on it.
-  expect(src).toContain("isClosableOrphan(u, OUR_ORIGIN, browser)");
+  // The start-page half is read from the URL (page-kind.js); `browser` remains in status diagnostics.
+  expect(src).toContain("isClosableOrphan(u, OUR_ORIGIN)");
   expect(src).toContain("navigator.userAgent || '') ? 'dia' : 'chromium'");
   // Windows are born with our shell page, not about:blank, so a crash leaves evidence.
   expect(src).toContain("const SHELL_URL = chrome.runtime.getURL('shell.html');");
-  // 5 sites: claim, unscoped + scoped ensure_window, unscoped + scoped new_window.
-  expect(src.match(/url: cmd\.url \|\| SHELL_URL,/g)?.length).toBe(5);
+  // 3 validated targetUrl sites (covering claim, unscoped + scoped ensure_window, unscoped + scoped new_window)
+  // plus create_tab => 6 `url: targetUrl,` sites total.
+  expect(src.match(/cmd\.url \? validateWebUrl\(cmd\.url, '[^']+'\) : SHELL_URL/g)?.length).toBe(3);
+  expect(src.match(/url: targetUrl,/g)?.length).toBe(6);
   expect(src).toContain("url: SHELL_URL, focused: false,");
   // The one inline web regex that used to define "empty" is gone from the tidy path.
   expect(src).not.toMatch(/const empty = tabs\.every\(\(t\) => \{\s*const u = t\.url/);

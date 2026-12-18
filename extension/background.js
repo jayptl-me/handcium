@@ -31,7 +31,7 @@ const scopedSnapshots = new Map(); // tabId -> latest live, caller-visible node 
 // straight into Monaco/CodeMirror), `type` (one instant Input.insertText instead
 // of per-key events) and `press` (a shortcut instead of hunting a button).
 
-import { batchRefusal, isWhatsAppUrl, needsWhatsAppPage } from './whatsapp-guard.js';
+import { batchRefusal, isWhatsAppUrl, needsWhatsAppPage, whatsAppTabRefusal, whatsAppTypeRefusal } from './whatsapp-guard.js';
 import { domActRefusal, domActBatchRefusal, isActablePage, SEND_LABEL, SEND_ICON } from './dom-act-guard.js';
 import { collectBudgetMs, commandLimitMs, frozenTabRefusal, runWithLimit, scrollSteps, scrollWaitMs } from './run-limits.js';
 import { isEmptyShell, isWebPage, pageKind, isClosableOrphan, sweepableEmpty, tidyDecision } from './page-kind.js';
@@ -39,6 +39,13 @@ import { loadClaimedWindows, planAgentWindow, planWindowReuse, releaseWindow } f
 import { adoptUnattributed, forgetTab, ownsLiveTab, recordOwner, RECOVERED_OWNER, requireCleanupAgent, tabsForRelease, unattributedFor } from './owners.js';
 import { resolveCommandTab } from './command-tab.js';
 import { attachRefusal, domReadRefusal, SENSITIVE_AUTOCOMPLETE_TOKENS } from './tab-ownership-guard.js';
+import { isAttachableTabUrl, isListableTabUrl, validateWebUrl } from './url-guard.js';
+import {
+  cdpMethodRefusal,
+  cookieDomainRefusal,
+  cookieTabRefusal,
+  cookieValuesForExport,
+} from './cdp-guard.js';
 import {
   buildInterceptCommand,
   clearTabCapture,
@@ -46,6 +53,7 @@ import {
   getTabState,
   recordDebuggerEvent,
 } from './tab-state.js';
+import { signedFetch } from './bridge-auth.js';
 
 const BRIDGE = 'http://127.0.0.1:9777';
 // Our own pages, so a window holding one of them can be told from a person's window.
@@ -166,9 +174,9 @@ let screencast = null;       // {frames: [{ts, data}], format, quality, maxWidth
 let videoActive = false;     // frames go to the offscreen muxer instead of the caller
 
 async function post(path, payload) {
-  return fetch(BRIDGE + path, {
+  return signedFetch(fetch, BRIDGE, await bridgeToken(), path, {
     method: 'POST',
-    headers: { 'content-type': 'application/json', 'x-bridge-token': await bridgeToken() },
+    headers: { 'content-type': 'application/json' },
     body: JSON.stringify(payload),
   }).catch(() => null);
 }
@@ -183,16 +191,20 @@ async function send(method, params = {}) {
   return sendTo(attachedTabId, method, params);
 }
 
-async function attach(tabId, requiredOwner = null, { force = false } = {}) {
+async function attach(tabId, requiredOwner = null, opts = {}) {
+  const force = opts.force === true;
+  // Ownership first (PR24, strengthened): a foreign tab attached once with
+  // force:true must not be re-driven by later unforced calls via the
+  // already-attached fast path below.
+  const ours = ownedTabs.has(tabId);
+  if (attachRefusal(tabId, { ours, force })) {
+    const t = await chrome.tabs.get(tabId).catch(() => null);
+    throw new Error(attachRefusal(tabId, { ours, force, label: t && (t.title || t.url) }));
+  }
   // An explicitly scoped command must not redirect another command's legacy selection.
   if (attached.has(tabId)) {
     if (requiredOwner == null) lastTabId = attachedTabId = tabId;
     return { tabId, already: true };
-  }
-  const ours = ownedTabs.has(tabId);
-  if (attachRefusal(tabId, { ours, force: force === true })) {
-    const t = await chrome.tabs.get(tabId).catch(() => null);
-    throw new Error(attachRefusal(tabId, { ours, force: force === true, label: t && (t.title || t.url) }));
   }
   // A tab created a moment ago has no URL yet: chrome.tabs.create resolves
   // before the navigation commits, so asking too early reads url '' and looks
@@ -205,7 +217,7 @@ async function attach(tabId, requiredOwner = null, { force = false } = {}) {
     tab = await chrome.tabs.get(tabId).catch(() => null);
     if (!tab) throw new Error('no such tab: ' + tabId);
   }
-  if (!/^(https?|file|about):/i.test(tab.url || '')) throw new Error('cannot attach to ' + (tab.url || 'unknown').slice(0, 40));
+  if (!isAttachableTabUrl(tab.url, OUR_ORIGIN, opts)) throw new Error('cannot attach to ' + (tab.url || 'unknown').slice(0, 40));
   // A navigation wait above may outlive the lease. Check again before the debugger call.
   if (requiredOwner != null && !owns(requiredOwner, tabId)) throw new Error('tab ownership changed before attach');
   try {
@@ -371,11 +383,7 @@ function toOffscreen(msg, ms = 5000) {
 chrome.debugger.onDetach.addListener((source, reason) => {
   scopedSnapshots.delete(source.tabId);
   if (!attached.has(source.tabId)) return;
-  attached.delete(source.tabId);
-  deleteTabState(tabStates, source.tabId);
-  forgetLastTab(source.tabId);
-  if (lastTabId === source.tabId) lastTabId = attached.keys().next().value ?? null;
-  if (attachedTabId === source.tabId) attachedTabId = lastTabId;
+  clearAttachment(source.tabId);
   post('/report', { stage: 'detached', reason });
 });
 
@@ -662,15 +670,14 @@ const TAB_AGNOSTIC = new Set([
   'dom_send', 'tab_go',
 ]);
 
-// The page check every WhatsApp-only tool runs first (28 Nov 2026): the send selector
-// matches any page with a Send button, so an unasked tab would get a real message.
-async function requireWhatsApp(type, tabId) {
+// The ownership and page check every WhatsApp-only tool runs first: the send selector
+// matches any page with a Send button, so an unowned or wrong tab must never be driven.
+async function requireWhatsApp(type, tabId, agent) {
   if (tabId == null) throw new Error(`${type} needs tabId`);
+  const ours = agent ? owners.get(tabId) === agent : ownedTabs.has(tabId);
   const tab = await chrome.tabs.get(tabId);
-  if (!isWhatsAppUrl(tab && tab.url)) {
-    throw new Error(`${type} is for web.whatsapp.com only; tab ${tabId} is on ` +
-      `${(tab && tab.url) || 'an unknown page'}. Nothing was typed or sent.`);
-  }
+  const refusal = whatsAppTabRefusal(type, tab && tab.url, { ours });
+  if (refusal) throw new Error(refusal);
 }
 
 // A number from a caller, clamped; a missing or non-numeric value is the default.
@@ -696,6 +703,18 @@ async function requireWebPage(type, tabId) {
   if (!isActablePage(tab && tab.url)) {
     throw new Error(`${type} reads web pages only; tab ${tabId} is on ${(tab && tab.url) || 'an unknown page'}.`);
   }
+}
+
+async function removeEmptyShellSiblings(windowId, keepTabId, { requireOwner = false, agent = null } = {}) {
+  const sibs = await chrome.tabs.query({ windowId }).catch(() => []);
+  for (const s of sibs) {
+    if (s.id !== keepTabId && ownedTabs.has(s.id) && isEmptyShell(s.url, OUR_ORIGIN)) {
+      if (requireOwner && (!owns(agent, s.id) || s.url !== SHELL_URL)) continue;
+      try { await chrome.tabs.remove(s.id); } catch (e) { continue; }
+      if (!requireOwner || owns(agent, s.id)) forgetTab(ownedTabs, owners, s.id);
+    }
+  }
+  saveOwned();
 }
 
 async function run(cmd) {
@@ -725,7 +744,7 @@ async function run(cmd) {
   // "No tab with given id 489952354". A caller that names a tabId is now attached
   // to that tab here, on whichever instance answered, and the command just works.
   if (cmd.tabId != null && !TAB_AGNOSTIC.has(cmd.type) && !attached.has(cmd.tabId)) {
-    await attach(cmd.tabId, verifyOwner ? cmd.agent : null);
+    await attach(cmd.tabId, verifyOwner ? cmd.agent : null, { allowFile: cmd.allowFile === true });
     if (verifyOwner && (!owns(cmd.agent, cmd.tabId) || !attached.has(cmd.tabId))) {
       throw new Error('tab ownership changed during automatic attach');
     }
@@ -738,7 +757,6 @@ async function run(cmd) {
     tabAgnostic: TAB_AGNOSTIC.has(cmd.type),
     lastForAgent: lastTabFor,
     isAttached: (id) => attached.has(id),
-    legacyLast: lastTabId,
   });
   if (!cleanup && !(verifyOwner && cmd.type === 'attach')) {
     if (pick.record) lastTabFor.set(pick.record, pick.tabId);
@@ -781,15 +799,19 @@ async function run(cmd) {
 
     case 'list_tabs': {
       const tabs = await chrome.tabs.query({});
+      const allowFile = cmd.allowFile === true;
       return tabs
         .filter((t) => !cmd.requireOwner || owns(cmd.agent, t.id))
-        .filter((t) => /^(https?|file):/i.test(t.url || '') || (cmd.requireOwner && t.url === 'about:blank'))
+        .filter((t) => isListableTabUrl(t.url, { allowFile }) || (cmd.requireOwner && t.url === 'about:blank'))
         .map((t) => ({ tabId: t.id, title: t.title, url: t.url, active: t.active, windowId: t.windowId,
           ours: ownedTabs.has(t.id), ...(cmd.requireOwner ? { ownerVerified: true } : {}) }));
     }
 
     // Open a tab of our own and attach to it in one step.
     case 'claim': {
+      const targetUrl = (cmd.requireOwner && cmd.url === 'about:blank')
+        ? 'about:blank'
+        : (cmd.url ? validateWebUrl(cmd.url, 'claim') : SHELL_URL);
       if (cmd.requireOwner) {
         requireCleanupAgent(cmd.agent);
         if (!Number.isSafeInteger(cmd.windowId) || cmd.windowId <= 0) throw new Error('claim requires a managed window id');
@@ -816,7 +838,7 @@ async function run(cmd) {
       }
       // Background by default: an agent never takes the owner's screen unless asked.
       const tab = await chrome.tabs.create({
-        url: cmd.url || SHELL_URL,
+        url: targetUrl,
         active: cmd.active === true,
         ...(cmd.windowId != null ? { windowId: cmd.windowId } : {}),
       });
@@ -830,15 +852,7 @@ async function run(cmd) {
       // That placeholder would keep the window alive after the real chat's tab closes, which
       // is the same empty-window problem one layer down. Drop it now that a real tab is here.
       if (cmd.windowId != null) {
-        const sibs = await chrome.tabs.query({ windowId: cmd.windowId }).catch(() => []);
-        for (const s of sibs) {
-          if (s.id !== tab.id && ownedTabs.has(s.id) && isEmptyShell(s.url, OUR_ORIGIN)) {
-            if (cmd.requireOwner && (!owns(cmd.agent, s.id) || s.url !== SHELL_URL)) continue;
-            try { await chrome.tabs.remove(s.id); } catch (e) { continue; }
-            if (!cmd.requireOwner || owns(cmd.agent, s.id)) forgetTab(ownedTabs, owners, s.id);
-          }
-        }
-        saveOwned();
+        await removeEmptyShellSiblings(cmd.windowId, tab.id, { requireOwner: !!cmd.requireOwner, agent: cmd.agent });
       }
       if (cmd.requireOwner && !owns(cmd.agent, tab.id)) throw new Error('claim ownership changed');
       const r = await attach(tab.id, cmd.requireOwner ? cmd.agent : null);
@@ -864,6 +878,7 @@ async function run(cmd) {
     // measurement that made a window look necessary only needs the tab to be front *once*
     // (`probe_parallel_tabs.py`: a tab shown once keeps running in the background).
     case 'ensure_window': {
+      const targetUrl = cmd.url ? validateWebUrl(cmd.url, 'ensure_window') : SHELL_URL;
       if (cmd.requireOwner) {
         // Scoped path (15 Dec 2026, P2): one leased window per agent, cap 2,
         // allocated under the lock so prune, decide and create cannot
@@ -879,7 +894,7 @@ async function run(cmd) {
           }
           if (decision.reuse != null) return { windowId: decision.reuse, reused: true };
           const win = await chrome.windows.create({
-            url: cmd.url || SHELL_URL,
+            url: targetUrl,
             focused: false,
             width: 1100,
             height: 800,
@@ -896,7 +911,7 @@ async function run(cmd) {
       const plan = await pruneStaleWindows();
       if (plan.reuse != null) return { windowId: plan.reuse, reused: true };
       const win = await chrome.windows.create({
-        url: cmd.url || SHELL_URL,
+        url: targetUrl,
         focused: false,
         width: 1100,
         height: 800,
@@ -919,6 +934,7 @@ async function run(cmd) {
     // the tool refusing does. force:true is for `probe_window_cap.py`'s control and for a
     // measurement Jay has asked for — never for a normal session.
     case 'new_window': {
+      const targetUrl = cmd.url ? validateWebUrl(cmd.url, 'new_window') : SHELL_URL;
       if (cmd.requireOwner) {
         // Scoped path (15 Dec 2026, P2): the same cap-2 per-agent rule as
         // ensure_window, always unfocused. The >= 1 refusal below stays for
@@ -930,9 +946,9 @@ async function run(cmd) {
           if (decision.refused) {
             return { refused: true, reason: decision.reason, fix: decision.fix, windows: plan.kept };
           }
-          if (decision.reuse != null) return { windowId: decision.reuse, tabId: null, url: cmd.url || SHELL_URL };
+          if (decision.reuse != null) return { windowId: decision.reuse, tabId: null, url: targetUrl };
           const win = await chrome.windows.create({
-            url: cmd.url || SHELL_URL,
+            url: targetUrl,
             focused: false,
             width: cmd.width || 1100,
             height: cmd.height || 800,
@@ -945,7 +961,7 @@ async function run(cmd) {
             recordOwner(owners, tab.id, cmd.agent);
           }
           saveOwned();
-          return { windowId: win.id, tabId: tab ? tab.id : null, url: (tab && tab.url) || cmd.url };
+          return { windowId: win.id, tabId: tab ? tab.id : null, url: (tab && tab.url) || targetUrl };
         });
       }
       const plan = await pruneStaleWindows();
@@ -959,7 +975,7 @@ async function run(cmd) {
         };
       }
       const win = await chrome.windows.create({
-        url: cmd.url || SHELL_URL,
+        url: targetUrl,
         focused: cmd.focus === true,
         width: cmd.width || 900,
         height: cmd.height || 600,
@@ -971,7 +987,7 @@ async function run(cmd) {
         recordOwner(owners, tab.id, cmd.agent);
       }
       saveOwned();
-      return { windowId: win.id, tabId: tab ? tab.id : null, url: (tab && tab.url) || cmd.url };
+      return { windowId: win.id, tabId: tab ? tab.id : null, url: (tab && tab.url) || targetUrl };
     }
 
     // Close the windows we made that hold nothing but an empty page. Called when a session
@@ -1011,9 +1027,8 @@ async function run(cmd) {
       // serves (`shell.html`), or a `chrome://start-page/<guid>` shell, which is a Chromium
       // fork's own URL and one plain Chrome cannot display. about:blank and a New Tab are
       // reported and left alone: in any browser those can be a window a person just opened.
-      // The URL is the evidence; `browser` below is reported for diagnostics only, because Dia
-      // reports a stock Chrome UA (page-kind.js; measured 3 Dec 2026).
-      const browser = /\bDia\//i.test(navigator.userAgent || '') ? 'dia' : 'chromium';
+      // The URL is the evidence, because Dia reports a stock Chrome UA (page-kind.js;
+      // measured 3 Dec 2026).
       const orphans = [];
       for (const w of await chrome.windows.getAll({ populate: true })) {
         if (ownedWindows.has(w.id)) continue;
@@ -1022,7 +1037,7 @@ async function run(cmd) {
         const u = tabs[0].url || '';
         if (isWebPage(u)) continue;
         orphans.push({ windowId: w.id, tabId: tabs[0].id, url: u, focused: !!w.focused,
-                       kind: pageKind(u, OUR_ORIGIN), closable: isClosableOrphan(u, OUR_ORIGIN, browser) });
+                       kind: pageKind(u, OUR_ORIGIN), closable: isClosableOrphan(u, OUR_ORIGIN) });
       }
       if (cmd.orphans === true) {
         for (const o of orphans) {
@@ -1033,7 +1048,7 @@ async function run(cmd) {
             const again = await chrome.windows.get(o.windowId, { populate: true });
             const now = again.tabs || [];
             if ((now[0] && (now[0].url || '')) !== o.url) continue;
-            if (!tidyDecision({ focused: !!again.focused, tabCount: now.length, url: o.url }, OUR_ORIGIN, browser)) continue;
+            if (!tidyDecision({ focused: !!again.focused, tabCount: now.length, url: o.url }, OUR_ORIGIN)) continue;
             forgetTab(ownedTabs, owners, o.tabId);
             saveOwned();
             await chrome.windows.remove(o.windowId);
@@ -1132,27 +1147,29 @@ async function run(cmd) {
     }
 
     case 'attach': {
+      const allowFile = cmd.allowFile === true;
       let tabId = cmd.tabId;
       if (!verifyOwner && !tabId) {
         const tabs = (await chrome.tabs.query({}))
-          .filter((t) => /^(https?|file):/i.test(t.url || '') && ownedTabs.has(t.id));
+          .filter((t) => isListableTabUrl(t.url, { allowFile }) && ownedTabs.has(t.id));
         if (!tabs.length) throw new Error('no tab of our own is open — use claim, or attach with a tabId and force:true');
         tabId = tabs[tabs.length - 1].id;
       }
-      const attachedNow = await attach(tabId, verifyOwner ? cmd.agent : null, { force: !verifyOwner && cmd.force === true });
-      if (verifyOwner && (!owns(cmd.agent, tabId) || !attached.has(tabId))) {
-        throw new Error('tab ownership changed during attach');
-      }
+      const attachedNow = await attach(tabId, verifyOwner ? cmd.agent : null, { force: !verifyOwner && cmd.force === true, allowFile });
       // These diagnostics are per-tab (tab-state.js). A scoped attach must not clear
       // this tab's capture on every re-attach; only a legacy attach starts it fresh.
       if (!verifyOwner) {
         clearTabCapture(tabStates, tabId);
+      }
+      if (verifyOwner && (!owns(cmd.agent, tabId) || !attached.has(tabId))) {
+        throw new Error('tab ownership changed during attach');
       }
       if (cmd.agent) lastTabFor.set(cmd.agent, tabId);
       return verifyOwner ? { ...attachedNow, ownerVerified: true } : attachedNow;
     }
 
     case 'create_tab': {
+      const targetUrl = validateWebUrl(cmd.url, 'create_tab');
       await ownedReady;
       // A private tab belongs in our window, not Jay's: `chrome.tabs.create` with no windowId
       // lands in whatever window he is looking at, and `active:true` moves his selection even
@@ -1190,7 +1207,7 @@ async function run(cmd) {
         saveOwned();
       }
       const tab = await chrome.tabs.create({
-        url: cmd.url, active: cmd.active === true, windowId,
+        url: targetUrl, active: cmd.active === true, windowId,
       });
       ownedTabs.add(tab.id); saveOwned();
       // The tab is the caller's own (6 Dec 2026): owned, so its release can close it, and its
@@ -1200,15 +1217,8 @@ async function run(cmd) {
       recordOwner(owners, tab.id, cmd.agent);
       if (cmd.agent) lastTabFor.set(cmd.agent, tab.id);
       // Drop the about:blank a fresh window is born with, so it cannot keep the window alive.
-      const sibs = await chrome.tabs.query({ windowId }).catch(() => []);
-      for (const s of sibs) {
-        if (s.id !== tab.id && ownedTabs.has(s.id) && isEmptyShell(s.url, OUR_ORIGIN)) {
-          forgetTab(ownedTabs, owners, s.id);
-          try { await chrome.tabs.remove(s.id); } catch (e) {}
-        }
-      }
-      saveOwned();
-      return { tabId: tab.id, url: tab.url || cmd.url, title: tab.title || '', ours: true,
+      await removeEmptyShellSiblings(windowId, tab.id);
+      return { tabId: tab.id, url: tab.url || targetUrl, title: tab.title || '', ours: true,
                windowId };
     }
 
@@ -1235,10 +1245,8 @@ async function run(cmd) {
       const before = await chrome.tabs.get(tabId);
       if (verifyOwner && !owns(cmd.agent, tabId)) throw new Error('tab ownership changed before navigation');
       if (cmd.url) {
-        let u;
-        try { u = new URL(cmd.url); } catch (e) { throw new Error('tab_go url is not a valid URL'); }
-        if (u.protocol !== 'https:' && u.protocol !== 'http:') throw new Error('tab_go opens only http and https pages');
-        await chrome.tabs.update(tabId, { url: u.href });
+        const targetUrl = validateWebUrl(cmd.url, 'tab_go');
+        await chrome.tabs.update(tabId, { url: targetUrl });
       }
       else if (cmd.action === 'reload') await chrome.tabs.reload(tabId, { bypassCache: !!cmd.hard });
       else if (cmd.action === 'back') await chrome.tabs.goBack(tabId);
@@ -1302,11 +1310,26 @@ async function run(cmd) {
       // {} and looks like an empty result rather than a result not yet arrived.
       return { value: await evaluate(cmd.expression, cmd.awaitPromise !== false, sendTo) };
 
-    case 'cdp':
+    case 'cdp': {
+      const refusal = cdpMethodRefusal(cmd.method);
+      if (refusal) throw new Error(refusal);
       return { result: await sendTo(cmd.method, cmd.params || {}) };
+    }
+
+    case 'upload_file': {
+      if (!Array.isArray(cmd.files) || !cmd.files.length) throw new Error('upload_file needs files');
+      if (cmd.backendNodeId == null || !Number.isFinite(Number(cmd.backendNodeId))) {
+        throw new Error('upload_file needs backendNodeId');
+      }
+      const backendNodeId = Number(cmd.backendNodeId);
+      const files = cmd.files.map((f) => String(f));
+      await sendTo('DOM.setFileInputFiles', { files, backendNodeId });
+      return { uploaded: true, files: files.length, backendNodeId };
+    }
 
     case 'navigate': {
-      const r = await sendTo('Page.navigate', { url: cmd.url });
+      const targetUrl = validateWebUrl(cmd.url, 'navigate');
+      const r = await sendTo('Page.navigate', { url: targetUrl });
       return { frameId: r.frameId, errorText: r.errorText || null };
     }
 
@@ -1600,9 +1623,14 @@ async function run(cmd) {
 
     // ---------- session and network control ----------
     case 'cookies': {
+      if (attachedTabId == null) throw new Error('not attached to a tab');
+      const tab = await chrome.tabs.get(attachedTabId);
+      const tabRefusal = cookieTabRefusal(tab && tab.url);
+      if (tabRefusal) throw new Error(tabRefusal);
+
       const action = cmd.action || 'get';
       if (action === 'get') {
-        const r = await send('Storage.getCookies', {});
+        const r = await send('Network.getCookies', { urls: [tab.url] });
         const list = (r.cookies || []).filter((c) =>
           (cmd.domain ? (c.domain || '').includes(cmd.domain) : true) &&
           (cmd.name ? c.name === cmd.name : true));
@@ -1612,11 +1640,13 @@ async function run(cmd) {
             name: c.name, domain: c.domain, path: c.path, httpOnly: c.httpOnly,
             secure: c.secure, expires: c.expires, size: (c.value || '').length,
           })),
-          ...(cmd.values ? { values: list.map((c) => ({ name: c.name, value: c.value })) } : {}),
+          ...(cmd.values ? { values: cookieValuesForExport(list) } : {}),
         };
       }
       if (action === 'set') {
         if (!cmd.name || !cmd.domain) throw new Error('cookies set needs name and domain');
+        const domainRefusal = cookieDomainRefusal(tab.url, cmd.domain);
+        if (domainRefusal) throw new Error(domainRefusal);
         const r = await send('Network.setCookie', {
           name: cmd.name, value: cmd.value == null ? '' : String(cmd.value), domain: cmd.domain,
           path: cmd.path || '/', secure: !!cmd.secure, httpOnly: !!cmd.httpOnly,
@@ -1625,8 +1655,16 @@ async function run(cmd) {
         return { saved: r.success !== false, name: cmd.name, domain: cmd.domain };
       }
       if (action === 'clear') {
-        await send('Network.clearBrowserCookies');
-        return { cleared: true };
+        const r = await send('Network.getCookies', { urls: [tab.url] });
+        const list = r.cookies || [];
+        for (const c of list) {
+          await send('Network.deleteCookies', {
+            name: c.name,
+            ...(c.domain ? { domain: c.domain } : { url: tab.url }),
+            ...(c.path ? { path: c.path } : {}),
+          });
+        }
+        return { cleared: true, count: list.length };
       }
       throw new Error('cookies action must be get, set or clear');
     }
@@ -1931,11 +1969,12 @@ async function run(cmd) {
     case 'dom_search': {
       const tabId = cmd.tabId != null ? cmd.tabId : attachedTabId;
       if (tabId == null || !cmd.text) throw new Error('dom_search needs tabId and text');
-      await requireWhatsApp('dom_search', tabId);
+      await requireWhatsApp('dom_search', tabId, cmd.agent);
       const [res] = await chrome.scripting.executeScript({
         target: { tabId },
         args: [String(cmd.text)],
         func: (text) => {
+          if (location.origin !== 'https://web.whatsapp.com') return { searched: false, why: `page is now ${location.origin}; nothing was searched` };
           const inp = document.querySelector('input[aria-label="Search or start a new chat"]');
           if (!inp) return { searched: false, why: 'no search box' };
           inp.focus();
@@ -1952,11 +1991,15 @@ async function run(cmd) {
     case 'dom_type': {
       const tabId = cmd.tabId != null ? cmd.tabId : attachedTabId;
       if (tabId == null) throw new Error('dom_type needs tabId');
-      await requireWhatsApp('dom_type', tabId);
+      await requireWhatsApp('dom_type', tabId, cmd.agent);
+      const text = cmd.text == null ? '' : String(cmd.text);
+      const newlineRefusal = whatsAppTypeRefusal(text, { confirm: cmd.confirm === true });
+      if (newlineRefusal) return { tabId, typed: false, sent: false, why: newlineRefusal };
       const [res] = await chrome.scripting.executeScript({
         target: { tabId },
-        args: [cmd.text == null ? '' : String(cmd.text)],
+        args: [text],
         func: (text) => {
+          if (location.origin !== 'https://web.whatsapp.com') return { typed: false, why: `page is now ${location.origin}; nothing was typed` };
           const box = document.querySelector('#main footer div[contenteditable="true"]')
             || document.querySelector('div[contenteditable="true"][data-tab]');
           if (!box) return { typed: false, why: 'no composer on screen' };
@@ -1977,22 +2020,18 @@ async function run(cmd) {
     case 'dom_send': {
       const tabId = cmd.tabId != null ? cmd.tabId : attachedTabId;
       if (tabId == null) throw new Error('dom_send needs tabId');
-      await requireWhatsApp('dom_send', tabId);
+      await requireWhatsApp('dom_send', tabId, cmd.agent);
       if (cmd.confirm !== true) return { tabId, sent: false, why: 'needs confirm:true — composing is not sending' };
+      await chrome.scripting.executeScript({ target: { tabId }, files: ['dom-page.js'] });
       const [res] = await chrome.scripting.executeScript({
         target: { tabId },
         func: () => {
+          if (location.origin !== 'https://web.whatsapp.com') return { sent: false, why: `page is now ${location.origin}; nothing was sent` };
           const btn = document.querySelector('#main footer button[aria-label="Send"]')
             || document.querySelector('#main footer span[data-icon="send"]')?.closest('button')
             || document.querySelector('button[aria-label*="Send"]');
           if (!btn) return { sent: false, why: 'no send button on screen' };
-          const r = btn.getBoundingClientRect();
-          const o = { bubbles: true, cancelable: true, view: window,
-                      clientX: Math.round(r.left + r.width / 2), clientY: Math.round(r.top + r.height / 2) };
-          for (const t of ['pointerover', 'pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) {
-            const Ev = t.startsWith('pointer') ? PointerEvent : MouseEvent;
-            btn.dispatchEvent(new Ev(t, o));
-          }
+          globalThis.__diaDom.clickElement(btn);
           return { sent: true };
         },
       });
@@ -2004,12 +2043,13 @@ async function run(cmd) {
     case 'dom_open_chat': {
       const tabId = cmd.tabId != null ? cmd.tabId : attachedTabId;
       if (tabId == null || !cmd.title) throw new Error('dom_open_chat needs tabId and title');
-      const tab = await chrome.tabs.get(tabId);
-      if (!/^https:\/\/web\.whatsapp\.com\//.test(tab.url || '')) throw new Error('dom_open_chat is for web.whatsapp.com only');
+      await requireWhatsApp('dom_open_chat', tabId, cmd.agent);
+      await chrome.scripting.executeScript({ target: { tabId }, files: ['dom-page.js'] });
       const [res] = await chrome.scripting.executeScript({
         target: { tabId },
         args: [cmd.title],
         func: (title) => {
+          if (location.origin !== 'https://web.whatsapp.com') return { opened: false, why: `page is now ${location.origin}; nothing was opened` };
           const pane = document.querySelector('#pane-side');
           if (!pane) return { opened: false, why: 'chat list not loaded' };
           const span = [...pane.querySelectorAll('span[title]')].find((e) => e.getAttribute('title') === title);
@@ -2023,13 +2063,7 @@ async function run(cmd) {
             const r = el.getBoundingClientRect();
             if (r.height >= 30 && r.height <= 140 && r.width >= 200) { row = el; break; }
           }
-          const box = row.getBoundingClientRect();
-          const opts = { bubbles: true, cancelable: true, view: window,
-                         clientX: Math.round(box.left + box.width / 2), clientY: Math.round(box.top + box.height / 2) };
-          for (const t of ['pointerover', 'pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) {
-            const Ev = t.startsWith('pointer') ? PointerEvent : MouseEvent;
-            row.dispatchEvent(new Ev(t, opts));
-          }
+          const box = globalThis.__diaDom.clickElement(row);
           return { opened: true, tag: row.tagName, h: Math.round(box.height), w: Math.round(box.width) };
         },
       });
@@ -2039,8 +2073,8 @@ async function run(cmd) {
     // Act without the debugger, on any web page (1 Dec 2026; every site since 4 Dec 2026).
     // A foreign extension frame vetoes chrome.debugger for a whole tab, but not
     // chrome.scripting, so dom-act-guard.js is what stands between these and a wrong tab
-    // (ours, or named by the owner with force:true), and dom-page.js refuses a send without
-    // confirm:true. Target: a CSS selector, or the visible text / aria-label of a control.
+    // (a tab we did not open), and dom-page.js
+    // refuses a send without confirm:true. Target: a CSS selector, or the visible text / aria-label of a control.
     case 'dom_click':
     case 'dom_fill':
     case 'dom_key': {
@@ -2049,7 +2083,10 @@ async function run(cmd) {
       const tab = await chrome.tabs.get(tabId);
       // Ours means this agent's own tab; fail closed without a matching agent.
       const ours = typeof cmd.agent === 'string' && cmd.agent !== '' && owners.get(tabId) === cmd.agent;
-      const refusal = domActRefusal(cmd.type, tab && tab.url, { ours, force: cmd.force === true });
+      const refusal = domActRefusal(cmd.type, tab && tab.url, {
+        ours,
+        force: cmd.force === true,
+      });
       if (refusal) throw new Error(refusal);
       if (cmd.type === 'dom_key' && !cmd.key) throw new Error('dom_key needs key');
       if (cmd.type !== 'dom_key' && !cmd.selector && cmd.text == null) throw new Error(`${cmd.type} needs selector or text`);
@@ -2569,15 +2606,15 @@ async function pollLoop() {
         const giveUp = setTimeout(() => ctrl.abort(), 40000);
         let res;
         try {
-          res = await fetch(BRIDGE + '/cmd?ack=1&scoped=1', {
+          res = await signedFetch(fetch, BRIDGE, await bridgeToken(), '/cmd?ack=1&scoped=1', {
+            method: 'GET',
             cache: 'no-store',
-            headers: { 'x-bridge-token': await bridgeToken() },
             signal: ctrl.signal,
           });
         } finally {
           clearTimeout(giveUp);
         }
-        if (res.status === 200) cmd = await res.json();
+        if (res && res.status === 200) cmd = res.json();
         else await new Promise((r) => setTimeout(r, 500));
       } catch (e) {
         await new Promise((r) => setTimeout(r, 1000));

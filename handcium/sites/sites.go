@@ -8,10 +8,11 @@ package sites
 
 import (
 	"fmt"
-	"os"
 	"regexp"
 	"sort"
 	"strings"
+
+	"github.com/jayptl-me/handcium/internal/envcompat"
 )
 
 // Site is one web chat product, as data. Normalise is the only behaviour a
@@ -130,11 +131,11 @@ var Sites = map[string]*Site{
 }
 
 // Get returns the named site, chatgpt when nothing is named (argument first,
-// then DIA_SITE), and a clear error when unknown.
+// then HANDCIUM_SITE, legacy DIA_SITE), and a clear error when unknown.
 func Get(siteID string) (*Site, error) {
 	name := strings.ToLower(strings.TrimSpace(siteID))
 	if name == "" {
-		name = strings.ToLower(strings.TrimSpace(os.Getenv("DIA_SITE")))
+		name = strings.ToLower(strings.TrimSpace(envcompat.Get("SITE")))
 	}
 	if name == "" {
 		name = "chatgpt"
@@ -152,10 +153,10 @@ func Get(siteID string) (*Site, error) {
 }
 
 // Enabled is the sites this install may drive: chatgpt always, plus any
-// known names in DIA_SITES. The picker's own source.
+// known names in HANDCIUM_SITES (legacy DIA_SITES). The picker's own source.
 func Enabled() []*Site {
 	names := []string{"chatgpt"}
-	for _, n := range strings.Split(os.Getenv("DIA_SITES"), ",") {
+	for _, n := range strings.Split(envcompat.Get("SITES"), ",") {
 		n = strings.ToLower(strings.TrimSpace(n))
 		if n != "" && n != "chatgpt" {
 			if _, ok := Sites[n]; ok {

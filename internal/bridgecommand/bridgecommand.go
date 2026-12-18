@@ -10,6 +10,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -97,10 +98,19 @@ func URLRefusal(rawURL string) string {
 // BridgeURLRefusal mirrors the Python name bridge_url_refusal.
 func BridgeURLRefusal(rawURL string) string { return URLRefusal(rawURL) }
 
-// Client returns an HTTP client with no proxy at all, so http_proxy and
-// friends can never be handed a request carrying the bridge token.
+// RefuseRedirect refuses all HTTP redirects so the bridge token is never
+// forwarded to a redirect target.
+func RefuseRedirect(req *http.Request, via []*http.Request) error {
+	return errors.New("bridge client refused HTTP redirect")
+}
+
+// Client returns an HTTP client with no proxy and no redirects, so http_proxy
+// and HTTP 3xx responses can never be handed a request carrying the bridge token.
 func Client() *http.Client {
-	return &http.Client{Transport: &http.Transport{Proxy: nil}}
+	return &http.Client{
+		Transport:     &http.Transport{Proxy: nil},
+		CheckRedirect: RefuseRedirect,
+	}
 }
 
 // ClientWithTimeout returns a no-proxy HTTP client with an explicit timeout.
@@ -109,9 +119,6 @@ func ClientWithTimeout(timeout time.Duration) *http.Client {
 	c.Timeout = timeout
 	return c
 }
-
-// BridgeOpener mirrors the Python name bridge_opener.
-func BridgeOpener() *http.Client { return Client() }
 
 // NeverStarted reports whether response is the bridge's proof that a timed-out
 // command never started (started: false, withdrawn: true, not ok), so re-sending
@@ -136,7 +143,7 @@ func WalkUp(start, name string) (dir, filePath string, ok bool) {
 	}
 	for {
 		cand := filepath.Join(dir, name)
-		if _, err := os.Stat(cand); err == nil {
+		if info, err := os.Stat(cand); err == nil && !info.IsDir() {
 			return dir, cand, true
 		}
 		parent := filepath.Dir(dir)
@@ -179,8 +186,9 @@ type HealthProbe struct {
 }
 
 // ProbeHealth fetches healthURL with client (defaulting to Client() when nil),
-// decodes a JSON object with json.UseNumber(), and reports a typed outcome.
-func ProbeHealth(ctx context.Context, client *http.Client, healthURL string) HealthProbe {
+// optionally attaching an x-bridge-token header, decodes a JSON object with
+// json.UseNumber(), and reports a typed outcome.
+func ProbeHealth(ctx context.Context, client *http.Client, healthURL string, token ...string) HealthProbe {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -190,6 +198,9 @@ func ProbeHealth(ctx context.Context, client *http.Client, healthURL string) Hea
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, healthURL, nil)
 	if err != nil {
 		return HealthProbe{Status: HealthUnreachable, Err: err}
+	}
+	if len(token) > 0 && token[0] != "" {
+		SetTokenHeader(req, token[0])
 	}
 	resp, err := client.Do(req)
 	if err != nil {
@@ -225,6 +236,85 @@ func ProbeHealth(ctx context.Context, client *http.Client, healthURL string) Hea
 		}
 	}
 	return HealthProbe{Status: HealthOK, Data: m, StatusCode: resp.StatusCode}
+}
+
+// DefaultBridgeURL is the loopback URL the local bridge listens on by default.
+const DefaultBridgeURL = "http://127.0.0.1:9777"
+
+// BridgeURL returns the first non-empty value among envVars, or DefaultBridgeURL.
+func BridgeURL(envVars ...string) string {
+	for _, env := range envVars {
+		if v := os.Getenv(env); v != "" {
+			return v
+		}
+	}
+	return DefaultBridgeURL
+}
+
+// DefaultTokenFile is the filename used to store the local bridge token.
+const DefaultTokenFile = ".bridge-token"
+
+// TokenPathOptions controls how TokenPath locates the bridge token file.
+type TokenPathOptions struct {
+	// EnvVars are checked in order; the first non-empty value wins.
+	EnvVars []string
+	// WalkUp enables walking upward from the working directory and then the
+	// executable's directory via WalkUpFile to locate DefaultTokenFile.
+	WalkUp bool
+	// Fallback is returned when no env var is set and WalkUp does not find a
+	// file. When empty, TokenPath falls back to filepath.Abs(DefaultTokenFile)
+	// (or DefaultTokenFile if Abs fails).
+	Fallback string
+}
+
+// TokenPath locates the bridge token file according to opts.
+func TokenPath(opts TokenPathOptions) string {
+	for _, env := range opts.EnvVars {
+		if v := os.Getenv(env); v != "" {
+			return v
+		}
+	}
+	if opts.WalkUp {
+		if cwd, err := os.Getwd(); err == nil {
+			if found, ok := WalkUpFile(cwd, DefaultTokenFile); ok {
+				return found
+			}
+		}
+		if exe, err := os.Executable(); err == nil {
+			if found, ok := WalkUpFile(filepath.Dir(exe), DefaultTokenFile); ok {
+				return found
+			}
+		}
+	}
+	if opts.Fallback != "" {
+		return opts.Fallback
+	}
+	if abs, err := filepath.Abs(DefaultTokenFile); err == nil {
+		return abs
+	}
+	return DefaultTokenFile
+}
+
+// ReadTokenFile reads and trims the bridge token stored at path using
+// os.OpenRoot on the parent directory and root.ReadFile on the base filename.
+func ReadTokenFile(path string) (string, error) {
+	if path == "" {
+		return "", os.ErrNotExist
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	root, err := os.OpenRoot(filepath.Dir(abs))
+	if err != nil {
+		return "", err
+	}
+	defer root.Close()
+	data, err := root.ReadFile(filepath.Base(abs))
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(string(data)), nil
 }
 
 // TokenHeader is the header every bridge command carries.
