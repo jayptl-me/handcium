@@ -1,0 +1,13 @@
+{
+  "_source": "https://chatgpt.com/backend-api/models, read through the Handcium bridge on 2026-12-18 (account: free)",
+  "title": "ChatGPT",
+  "secondary_title": "",
+  "models": [
+    {"slug": "gpt-5-6", "title": "GPT-5.6 Luna", "description": "Our latest and most advanced model"},
+    {"slug": "gpt-5-6-mini", "title": "GPT-5.6 Luna", "description": "Our latest and most advanced model"},
+    {"slug": "gpt-6", "title": "GPT-6", "description": "Our latest and most advanced model"},
+    {"slug": "gpt-6-mini", "title": "GPT-6", "description": "Our latest and most advanced model"},
+    {"slug": "auto", "title": "Auto", "description": "Use the right model for my request"}
+  ],
+  "default_model_slug": "auto"
+}

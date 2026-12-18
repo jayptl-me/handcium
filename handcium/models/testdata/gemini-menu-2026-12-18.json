@@ -1,0 +1,13 @@
+{
+  "_source": "button[aria-label^=Open mode picker] menu on https://gemini.google.com/app, read through the Handcium bridge on 2026-12-18 14:35Z and again 14:38Z (identical both times). The same popup holds the attach rows and the Thinking level control. An earlier read the same day (13:58Z) showed Everyday help over '4 Hydrogen'; the page now names that mode Helium.",
+  "ok": true,
+  "items": [
+    {"text": "Upload files", "role": "menuitem", "lines": ["Upload files"], "x": 384, "y": 383},
+    {"text": "Add from Drive", "role": "menuitem", "lines": ["Add from Drive"], "x": 384, "y": 419},
+    {"text": "Auto Adapts to your needs", "role": "menuitemradio", "lines": ["Auto", "Adapts to your needs"], "x": 849, "y": 423},
+    {"text": "Everyday help Helium", "role": "menuitemradio", "lines": ["Everyday help", "Helium"], "x": 849, "y": 474},
+    {"text": "Deeper analysis Neon", "role": "menuitemradio", "lines": ["Deeper analysis", "Neon"], "x": 849, "y": 526},
+    {"text": "Code and complex work Carbon", "role": "menuitemradio", "lines": ["Code and complex work", "Carbon"], "x": 849, "y": 577},
+    {"text": "Thinking level", "role": "menuitem", "lines": ["Thinking level"], "x": 849, "y": 638}
+  ]
+}

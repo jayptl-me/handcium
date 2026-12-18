@@ -156,8 +156,19 @@ func StaticValues(site string) []string {
 // shows. complete is true only when a submenu was actually opened and the
 // read covered every model this build already knows; the caller stores it
 // as metadata, and the picker always unions the built-in list. The picker
-// is dismissed before returning.
+// is dismissed before returning. ChatGPT is the one exception: its page has
+// no picker today, and its own model list is read instead.
 func RefreshSite(tab Tab, site string) (entries []Entry, complete bool, err error) {
+	// Today's ChatGPT page has no model control at all: the composer shows
+	// Add files, Think, Dictate and Start Voice, and the page's own model
+	// list is the only live source of rows (18 Dec 2026). Its list is
+	// complete by construction, unlike a menu that may hide rows, so the
+	// catalog coverage check below does not apply to it.
+	if site == "chatgpt" {
+		if list, read := readModelList(tab); read {
+			return list, true, nil
+		}
+	}
 	page, err := awaitPicker(tab, site)
 	if err != nil {
 		return nil, false, err
@@ -169,10 +180,34 @@ func RefreshSite(tab Tab, site string) (entries []Entry, complete bool, err erro
 	if err := click(tab, x, y); err != nil {
 		return nil, false, err
 	}
-	rows, dropped, err := awaitMenu(tab, site)
+	rows, dropped, err := awaitMenuWithin(tab, site, quickMenuWait)
 	if err != nil {
 		dismiss(tab)
 		return nil, false, err
+	}
+	if len(rows) == 0 {
+		// A background tab's mouse press is ignored; press the same control
+		// from the page, then press it with the mouse again, before the
+		// menu is called silent.
+		if _, err := jsString(tab, pressAt(x, y)); err == nil {
+			SwitchSleep(300 * time.Millisecond)
+			rows, dropped, err = awaitMenuWithin(tab, site, quickMenuWait)
+			if err != nil {
+				dismiss(tab)
+				return nil, false, err
+			}
+		}
+	}
+	if len(rows) == 0 {
+		if err := click(tab, x, y); err != nil {
+			dismiss(tab)
+			return nil, false, err
+		}
+		rows, dropped, err = awaitMenu(tab, site)
+		if err != nil {
+			dismiss(tab)
+			return nil, false, err
+		}
 	}
 	complete = true
 	if hasSubmenuRow(rows) || hasSubmenuRow(dropped) {
@@ -242,20 +277,84 @@ func coversCatalog(site string, entries []Entry) bool {
 // MenuWait is how long a clicked picker may take to render its rows.
 var MenuWait = 12 * time.Second
 
-// awaitMenu polls the open popup until it shows rows. The page animates its
-// menu open, so a fixed sleep either races it or wastes time.
+// quickMenuWait is the first look after a press, before the retries: a
+// menu that opened shows rows inside this window, and a tab whose press
+// was ignored must not cost the full menu wait.
+var quickMenuWait = 1500 * time.Millisecond
+
+// awaitMenu polls the open popup until it shows rows, and keeps polling
+// until two reads agree: the page paints its rows in one at a time, and a
+// read taken mid-animation loses the last row (Gemini read three of its
+// four model rows live on 18 Dec 2026).
 func awaitMenu(tab Tab, site string) (rows, dropped []string, err error) {
-	deadline := time.Now().Add(MenuWait)
+	return awaitMenuWithin(tab, site, MenuWait)
+}
+
+func awaitMenuWithin(tab Tab, site string, wait time.Duration) (rows, dropped []string, err error) {
+	deadline := time.Now().Add(wait)
+	prev := -1
 	for {
 		rows, dropped, err = menuRows(tab, site)
 		if err != nil {
 			return nil, nil, err
 		}
-		if len(rows) > 0 || time.Now().After(deadline) {
+		if len(rows) > 0 && len(rows) == prev {
 			return rows, dropped, nil
 		}
+		if time.Now().After(deadline) {
+			return rows, dropped, nil
+		}
+		prev = len(rows)
 		SwitchSleep(400 * time.Millisecond)
 	}
+}
+
+// readModelList reads the page's own model list (ChatGPT's
+// /backend-api/models, the list its picker is built from) and turns it into
+// catalog entries. read is false when the page has no list to give, so the
+// caller falls back to the picker.
+func readModelList(tab Tab) (entries []Entry, read bool) {
+	raw, err := jsString(tab, ChatGPTList)
+	if err != nil {
+		return nil, false
+	}
+	var doc struct {
+		OK    bool `json:"ok"`
+		Items []struct {
+			Slug  string   `json:"slug"`
+			Title string   `json:"title"`
+			Lines []string `json:"lines"`
+		} `json:"items"`
+	}
+	if json.Unmarshal([]byte(rawOrEmpty(raw)), &doc) != nil || !doc.OK {
+		return nil, false
+	}
+	out := make([]Entry, 0, len(doc.Items))
+	seen := map[string]bool{}
+	for _, it := range doc.Items {
+		value := strings.TrimSpace(it.Slug)
+		if value == "" || seen[value] {
+			continue
+		}
+		seen[value] = true
+		lines := it.Lines
+		name := strings.TrimSpace(it.Title)
+		if name == "" && len(lines) > 0 {
+			name = strings.TrimSpace(lines[0])
+		}
+		if name == "" {
+			name = value
+		}
+		desc := ""
+		if len(lines) > 1 {
+			desc = strings.TrimSpace(strings.Join(lines[1:], " "))
+		}
+		out = append(out, Entry{Value: value, Name: name, Description: desc})
+	}
+	if len(out) == 0 {
+		return nil, false
+	}
+	return out, true
 }
 
 // previewRows joins a few row texts for an error line.

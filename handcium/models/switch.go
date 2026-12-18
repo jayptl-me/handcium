@@ -100,6 +100,31 @@ const (
     x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2)});
 })()`
 
+	// ChatGPT: today's page has no model control at all. Its composer
+	// shows Add files, Think, Dictate and Start Voice, the header has no
+	// model button, and the only live source of model rows is the list the
+	// page's own picker is built from: GET /backend-api/models, read on the
+	// page's own session (measured 18 Dec 2026: five rows, default "auto").
+	ChatGPTList = `(async () => {
+  try {
+    const r = await fetch('/backend-api/models', {credentials: 'include',
+      headers: {accept: 'application/json'}});
+    if (!r.ok) return JSON.stringify({ok: false, why: 'the model list answered ' + r.status});
+    const doc = await r.json();
+    const models = Array.isArray(doc.models) ? doc.models : [];
+    const items = models.filter(m => m && m.slug).map(m => ({
+      text: [m.title, m.description].filter(Boolean).join('\n'),
+      slug: m.slug,
+      title: m.title || '',
+      lines: [m.title, m.description].filter(Boolean)
+    }));
+    return JSON.stringify({ok: items.length > 0,
+      default: doc.default_model_slug || '', items: items});
+  } catch (e) {
+    return JSON.stringify({ok: false, why: 'the model list could not be read'});
+  }
+})()`
+
 	// Claude hides older models behind "More models": focus + ArrowRight
 	// opens it; a plain click dismisses the whole menu.
 	ClaudeExpand = `(() => {
@@ -224,6 +249,25 @@ func click(tab Tab, x, y float64) error {
 		}
 	}
 	return nil
+}
+
+// pressAt engages the control the picker read found at x,y from inside the
+// page. A tab the browser has parked in the background does not always let
+// a CDP mouse press through (measured on Claude, 18 Dec 2026: the menu
+// never opened for a claimed-but-hidden tab, while the page's own click()
+// opened it), so the same control is pressed in page before a silent menu
+// is believed.
+func pressAt(x, y float64) string {
+	return fmt.Sprintf(`(() => {
+  const el = document.elementFromPoint(%g, %g);
+  for (let n = el, i = 0; n && i < 6; i++, n = n.parentElement) {
+    if (n.tagName === 'BUTTON' || n.getAttribute('role') === 'button') {
+      n.click();
+      return JSON.stringify({ok: true});
+    }
+  }
+  return JSON.stringify({ok: false});
+})()`, x, y)
 }
 
 func dismiss(tab Tab) {
