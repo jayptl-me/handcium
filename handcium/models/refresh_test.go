@@ -634,7 +634,7 @@ func TestRefreshSiteMarksPartialWhenSubmenuRevealsNothingNew(t *testing.T) {
 }
 
 func TestRefreshSiteRefusesNoPicker(t *testing.T) {
-	SwitchSleep = func(time.Duration) {}
+	shortWaits(t)
 	tab := &menuTab{first: `{"ok":true,"items":[]}`}
 	if _, _, err := RefreshSite(tab, "chatgpt"); err == nil {
 		t.Fatal("a menu with no rows must be an error")

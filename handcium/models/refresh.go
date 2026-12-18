@@ -161,12 +161,13 @@ func StaticValues(site string) []string {
 func RefreshSite(tab Tab, site string) (entries []Entry, complete bool, err error) {
 	// Today's ChatGPT page has no model control at all: the composer shows
 	// Add files, Think, Dictate and Start Voice, and the page's own model
-	// list is the only live source of rows (18 Dec 2026). Its list is
-	// complete by construction, unlike a menu that may hide rows, so the
-	// catalog coverage check below does not apply to it.
+	// list is the only live source of rows (18 Dec 2026). A list is one
+	// read like any other, so it is complete only when it covers every
+	// model this build already knows (5 rows against 15 built-ins is a
+	// partial read, and the picker fills the rest).
 	if site == "chatgpt" {
 		if list, read := readModelList(tab); read {
-			return list, true, nil
+			return list, coversCatalog("chatgpt", list), nil
 		}
 	}
 	page, err := awaitPicker(tab, site)
@@ -185,24 +186,26 @@ func RefreshSite(tab Tab, site string) (entries []Entry, complete bool, err erro
 		dismiss(tab)
 		return nil, false, err
 	}
+	pressed := false
 	if len(rows) == 0 {
 		// A background tab's mouse press is ignored; press the same control
-		// from the page, then press it with the mouse again, before the
-		// menu is called silent.
-		if _, err := jsString(tab, pressAt(x, y)); err == nil {
+		// from the page and give it the full menu time, because a press
+		// that worked may still paint its first row late. Never click a
+		// second time after a press that landed: on a menu that is already
+		// open the click toggles it shut. Only a press the page itself
+		// accepted counts as landed; a refused press still gets the retry.
+		if out, err := jsString(tab, pressAt(x, y)); err == nil && strings.Contains(out, `"ok":true`) {
+			pressed = true
 			SwitchSleep(300 * time.Millisecond)
-			rows, dropped, err = awaitMenuWithin(tab, site, quickMenuWait)
-			if err != nil {
-				dismiss(tab)
-				return nil, false, err
-			}
 		}
 	}
-	if len(rows) == 0 {
+	if len(rows) == 0 && !pressed {
 		if err := click(tab, x, y); err != nil {
 			dismiss(tab)
 			return nil, false, err
 		}
+	}
+	if len(rows) == 0 {
 		rows, dropped, err = awaitMenu(tab, site)
 		if err != nil {
 			dismiss(tab)
@@ -285,26 +288,29 @@ var quickMenuWait = 1500 * time.Millisecond
 // awaitMenu polls the open popup until it shows rows, and keeps polling
 // until two reads agree: the page paints its rows in one at a time, and a
 // read taken mid-animation loses the last row (Gemini read three of its
-// four model rows live on 18 Dec 2026).
+// four model rows live on 18 Dec 2026). The comparison is the joined row
+// text, not the count: four rows of one menu and four rows of the next
+// read must not pass for agreement.
 func awaitMenu(tab Tab, site string) (rows, dropped []string, err error) {
 	return awaitMenuWithin(tab, site, MenuWait)
 }
 
 func awaitMenuWithin(tab Tab, site string, wait time.Duration) (rows, dropped []string, err error) {
 	deadline := time.Now().Add(wait)
-	prev := -1
+	prev, have := "", false
 	for {
 		rows, dropped, err = menuRows(tab, site)
 		if err != nil {
 			return nil, nil, err
 		}
-		if len(rows) > 0 && len(rows) == prev {
+		joined := strings.Join(rows, "\x00")
+		if len(rows) > 0 && have && joined == prev {
 			return rows, dropped, nil
 		}
 		if time.Now().After(deadline) {
 			return rows, dropped, nil
 		}
-		prev = len(rows)
+		prev, have = joined, true
 		SwitchSleep(400 * time.Millisecond)
 	}
 }
