@@ -291,3 +291,51 @@ func TestStopScriptMissingButtonResponses(t *testing.T) {
 		t.Error("chatgpt.Stop must not add a visibility filter")
 	}
 }
+
+// The read-old / write-new contract for the two site names.
+func TestNewSiteEnvNamesAreHonoured(t *testing.T) {
+	t.Setenv("DIA_SITE", "")
+	t.Setenv("HANDCIUM_SITE", "mistral")
+	if got := siteID(t); got != "mistral" {
+		t.Fatalf("HANDCIUM_SITE: Get(\"\") = %q, want mistral", got)
+	}
+	t.Setenv("DIA_SITE", "claude")
+	if got := siteID(t); got != "mistral" {
+		t.Fatalf("HANDCIUM_SITE must win over DIA_SITE: got %q, want mistral", got)
+	}
+	t.Setenv("HANDCIUM_SITE", "")
+	if got := siteID(t); got != "claude" {
+		t.Fatalf("DIA_SITE claude must keep working: got %q", got)
+	}
+
+	t.Setenv("DIA_SITES", "")
+	t.Setenv("HANDCIUM_SITES", "gemini")
+	if ids := enabledIDs(); !ids["gemini"] {
+		t.Fatalf("HANDCIUM_SITES gemini not enabled: %v", ids)
+	}
+	t.Setenv("DIA_SITES", "claude")
+	if ids := enabledIDs(); !ids["gemini"] || ids["claude"] {
+		t.Fatalf("HANDCIUM_SITES must win over DIA_SITES: %v", ids)
+	}
+	t.Setenv("HANDCIUM_SITES", "")
+	if ids := enabledIDs(); !ids["claude"] || ids["gemini"] {
+		t.Fatalf("DIA_SITES claude must keep working alone: %v", ids)
+	}
+}
+
+func siteID(t *testing.T) string {
+	t.Helper()
+	s, err := Get("")
+	if err != nil {
+		t.Fatalf("Get(\"\") error: %v", err)
+	}
+	return s.ID
+}
+
+func enabledIDs() map[string]bool {
+	out := map[string]bool{}
+	for _, s := range Enabled() {
+		out[s.ID] = true
+	}
+	return out
+}

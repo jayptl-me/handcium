@@ -114,3 +114,51 @@ test("a row seen twice is kept once, and a new latest row goes last", () => {
   D.mergeRows(out, known, ["b", "z"].map(row));
   expect(keys(out)).toEqual(["a", "b", "z"]);
 });
+
+test("clickElement dispatches the full pointer and mouse sequence at the element center", () => {
+  const events: Array<{ ctor: string; type: string; init: any }> = [];
+  const prevWindow = (globalThis as any).window;
+  const prevPointer = (globalThis as any).PointerEvent;
+  const prevMouse = (globalThis as any).MouseEvent;
+  class FakePointerEvent {
+    ctor = "PointerEvent";
+    constructor(public type: string, public init: any) {}
+  }
+  class FakeMouseEvent {
+    ctor = "MouseEvent";
+    constructor(public type: string, public init: any) {}
+  }
+  (globalThis as any).window = {};
+  (globalThis as any).PointerEvent = FakePointerEvent;
+  (globalThis as any).MouseEvent = FakeMouseEvent;
+  try {
+    const rect = { left: 10, top: 20, width: 100, height: 40 };
+    const fakeEl = {
+      getBoundingClientRect: () => rect,
+      dispatchEvent: (ev: any) => {
+        events.push({ ctor: ev.ctor, type: ev.type, init: ev.init });
+        return true;
+      },
+    };
+    const out = D.clickElement(fakeEl);
+    expect(out).toBe(rect);
+    expect(events.map((e) => [e.ctor, e.type])).toEqual([
+      ["PointerEvent", "pointerover"],
+      ["PointerEvent", "pointerdown"],
+      ["MouseEvent", "mousedown"],
+      ["PointerEvent", "pointerup"],
+      ["MouseEvent", "mouseup"],
+      ["MouseEvent", "click"],
+    ]);
+    for (const e of events) {
+      expect(e.init.bubbles).toBe(true);
+      expect(e.init.cancelable).toBe(true);
+      expect(e.init.clientX).toBe(60);
+      expect(e.init.clientY).toBe(40);
+    }
+  } finally {
+    (globalThis as any).window = prevWindow;
+    (globalThis as any).PointerEvent = prevPointer;
+    (globalThis as any).MouseEvent = prevMouse;
+  }
+});

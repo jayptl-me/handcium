@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/jayptl-me/handcium/internal/sysutil"
 )
 
 func int64Ptr(v int64) *int64       { return &v }
@@ -185,7 +187,7 @@ func TestClaimReleaseAndDetach(t *testing.T) {
 		if err != nil {
 			t.Fatalf("unexpected second release error: %v", err)
 		}
-		if !truthy(rel["windowRemoved"]) || s.window != nil {
+		if !sysutil.StrictBool(rel["windowRemoved"]) || s.window != nil {
 			t.Fatalf("expected window removed and s.window nil, got rel=%+v window=%v", rel, s.window)
 		}
 	})
@@ -465,46 +467,46 @@ func TestRegisteredTools2MCPHandlers(t *testing.T) {
 		}
 	})
 
-	t.Run("dia_status", func(t *testing.T) {
-		got := callToolText(t, cs, "dia_status", nil)
+	t.Run("status", func(t *testing.T) {
+		got := callToolText(t, cs, "status", nil)
 		if !strings.Contains(got, `"attached_tab"`) || !strings.Contains(got, `"bridge"`) {
-			t.Fatalf("unexpected dia_status output: %q", got)
+			t.Fatalf("unexpected status output: %q", got)
 		}
 	})
 
-	t.Run("dia_cdp", func(t *testing.T) {
+	t.Run("cdp", func(t *testing.T) {
 		// Methods outside the scoped allowlist refuse before dispatch.
-		got := callToolError(t, cs, "dia_cdp", map[string]any{"method": "Page.getFrameTree"})
+		got := callToolError(t, cs, "cdp", map[string]any{"method": "Page.getFrameTree"})
 		if !strings.Contains(got, "ERR_SCOPED_CAPABILITY") {
 			t.Fatalf("got %q, want ERR_SCOPED_CAPABILITY", got)
 		}
 
 		// An allowed method reaches the bridge.
-		got = callToolText(t, cs, "dia_cdp", map[string]any{"method": "Page.reload"})
+		got = callToolText(t, cs, "cdp", map[string]any{"method": "Page.reload"})
 		if !strings.Contains(got, `"frameId"`) {
-			t.Fatalf("unexpected dia_cdp output: %q", got)
+			t.Fatalf("unexpected cdp output: %q", got)
 		}
 	})
 
-	t.Run("dia_dom_claim_release_detach_close_session", func(t *testing.T) {
-		callToolError(t, cs, "dia_dom", map[string]any{"action": "read", "tab_id": 101})
-		callToolText(t, cs, "dia_claim", map[string]any{"url": "https://example.com"})
+	t.Run("dom_claim_release_detach_close_session", func(t *testing.T) {
+		callToolError(t, cs, "dom", map[string]any{"action": "read", "tab_id": 101})
+		callToolText(t, cs, "claim", map[string]any{"url": "https://example.com"})
 
 		// Detach first: a completed release clears the selection, so
 		// detaching afterwards would report "no tab attached".
-		got := callToolText(t, cs, "dia_detach", nil)
+		got := callToolText(t, cs, "detach", nil)
 		if got != "detached" {
-			t.Fatalf("dia_detach = %q, want detached", got)
+			t.Fatalf("detach = %q, want detached", got)
 		}
 
-		got = callToolText(t, cs, "dia_release", map[string]any{})
+		got = callToolText(t, cs, "release", map[string]any{})
 		if !strings.Contains(got, `"windowRemoved":true`) {
-			t.Fatalf("dia_release = %q, want windowRemoved receipt", got)
+			t.Fatalf("release = %q, want windowRemoved receipt", got)
 		}
 
-		got = callToolText(t, cs, "dia_close_session", nil)
+		got = callToolText(t, cs, "close_session", nil)
 		if !strings.Contains(got, `"closed"`) {
-			t.Fatalf("dia_close_session = %q, want cleanup receipt", got)
+			t.Fatalf("close_session = %q, want cleanup receipt", got)
 		}
 	})
 

@@ -7,7 +7,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -19,6 +21,7 @@ import (
 	"github.com/jayptl-me/handcium/handcium/tabdriver"
 	"github.com/jayptl-me/handcium/handcium/turn"
 	"github.com/jayptl-me/handcium/internal/lease"
+	"github.com/jayptl-me/handcium/internal/sysutil"
 )
 
 type bridgeRequest struct {
@@ -553,6 +556,14 @@ func TestStatePathOf(t *testing.T) {
 	t.Setenv("HANDCIUM_STATE_PATH", "")
 	if got := statePathOf(); !strings.HasSuffix(got, string(filepath.Separator)+"state.json") && got != "state.json" {
 		t.Fatalf("statePathOf() default = %q, want .../state.json", got)
+	}
+
+	cmd := exec.Command("true")
+	sysutil.DetachProcess(cmd)
+	if runtime.GOOS != "windows" {
+		if cmd.SysProcAttr == nil || !cmd.SysProcAttr.Setsid {
+			t.Fatalf("detachProcess did not set SysProcAttr.Setsid = true")
+		}
 	}
 }
 
