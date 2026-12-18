@@ -1,12 +1,10 @@
-// Outside-in parity suite for dia-mcp. Asserts behaviour from diamcp-spec-2026-12-06.md only:
+// Outside-in parity suite for handcium:
 // the MCP server over stdio, the bridge over HTTP, a fake extension polling the bridge. No Dia needed.
-// Run: DIAMCP_ROOT=<repo> DIAMCP_PY=<python> bun test parity/   (or DIAMCP_SERVER_CMD / DIAMCP_BRIDGE_CMD)
+// Run: HANDCIUM_BIN=<path> bun test parity/   (or HANDCIUM_SERVER_CMD / HANDCIUM_BRIDGE_CMD)
 import { describe, test, expect, beforeEach, afterEach } from "bun:test";
 import { Rig, dia, TABS, BASE } from "./lib/env";
 
 const T = 60_000;
-// DIAMCP_LEGACY=1 marks a run against today's Python code: tests for its two known defects are skipped.
-const LEGACY = process.env.DIAMCP_LEGACY === "1";
 let r: Rig;
 beforeEach(async () => { r = new Rig(); await r.startBridge(); });
 afterEach(async () => { await r.stop(); });
@@ -17,14 +15,15 @@ const EXPECTED_TOOLS = [
   "wait_for", "evaluate_script", "get_css_styles", "list_network_requests", "get_network_request",
   "list_console_messages", "get_console_message", "emulate", "resize_page", "lighthouse_audit",
   "performance_start_trace", "performance_stop_trace", "performance_analyze_insight", "screencast_start",
-  "screencast_stop", "take_heapsnapshot", "dia_status", "dia_detach", "dia_cdp", "dia_claim", "dia_release",
-  "dia_close_session", "dia_dom",
+  "screencast_stop", "take_heapsnapshot", "status", "detach", "cdp", "claim", "release",
+  "close_session", "dom",
 ];
 const UNAVAILABLE = ["lighthouse_audit", "performance_start_trace", "performance_stop_trace",
   "performance_analyze_insight", "screencast_start", "screencast_stop", "take_heapsnapshot"];
 
 describe("bridge HTTP (spec 2)", () => {
-  test("GET /health needs no token and carries the diagnosis fields", async () => {
+  test("GET /health requires a token and carries the diagnosis fields", async () => {
+    expect((await r.raw("/health", { token: null })).status).toBe(403);
     const h = await r.health();
     for (const k of ["ok", "queued", "leases", "leased_oldest_seconds", "pollers", "polls", "last_poll_seconds_ago", "inflight", "inflight_oldest_seconds",
       "refused_polls", "last_refused_seconds_ago", "refused_since_poll"]) expect(h).toHaveProperty(k);
@@ -123,14 +122,12 @@ describe("bridge delivery rules (spec 2.3, probe P8)", () => {
     expect(res.json.error).toContain("timeout waiting for extension");
   }, T);
 
-  // Known defect D2 (probe P7): a refused request's body is left unread and poisons the next request on
-  // the same keep-alive connection (501 "Unsupported method ('{}GET')"). Skipped for the legacy run only.
-  test.skipIf(LEGACY)("a refused POST with a body does not poison the next request on the same connection", async () => {
+  test("a refused POST with a body does not poison the next request on the same connection", async () => {
     let got = "";
     const sock = await Bun.connect({ hostname: "127.0.0.1", port: Number(new URL(BASE).port), socket: { data(_s, d) { got += new TextDecoder().decode(d); } } });
-    sock.write("POST /request HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: 2\r\nx-bridge-token: bad\r\n\r\n{}");
+    sock.write("POST /request HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 2\r\nx-bridge-token: bad\r\n\r\n{}");
     await Bun.sleep(300);
-    sock.write("GET /health HTTP/1.1\r\nHost: x\r\n\r\n");
+    sock.write(`GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nx-bridge-token: ${r.token}\r\n\r\n`);
     await Bun.sleep(600); sock.end();
     expect(got).toContain("403");
     expect(got).not.toContain("501");
@@ -211,37 +208,35 @@ describe("MCP server over stdio (spec 3)", () => {
     expect(String(evals[0].expression)).toContain("hello");
   }, T);
 
-  test("dia_dom refuses an unknown action and sends nothing", async () => {
+  test("dom refuses an unknown action and sends nothing", async () => {
     const e = r.ext(dia());
     const s = await r.server();
     const before = e.cmds.length;
-    const res = await s.call("dia_dom", { action: "explode", tab_id: 101 });
+    const res = await s.call("dom", { action: "explode", tab_id: 101 });
     expect(res.isError).toBe(true);
     expect(e.cmds.slice(before).filter((c) => String(c.type).startsWith("dom_")).length).toBe(0);
   }, T);
 
-  // The scoped protocol has no direct DOM command: every dia_dom action
+  // The scoped protocol has no direct DOM command: every dom action
   // refuses and sends nothing (tools2.go registers it unavailable).
-  test("dia_dom read refuses and sends no dom_read", async () => {
+  test("dom read refuses and sends no dom_read", async () => {
     const e = r.ext(dia());
     const s = await r.server();
-    const res = await s.call("dia_dom", { action: "read", tab_id: 101 });
+    const res = await s.call("dom", { action: "read", tab_id: 101 });
     expect(res.isError).toBe(true);
     expect(e.ofType("dom_read").length).toBe(0);
   }, T);
 
-  test("dia_claim never sends force", async () => {
+  test("claim never sends force", async () => {
     const e = r.ext(dia({ ensure_window: () => ({ ok: true, result: { windowId: 5 } }), claim: (c) => ({ ok: true, result: { tabId: 303, windowId: c.windowId ?? 5, ours: true, ownerVerified: true } }) }));
     const s = await r.server();
-    await s.call("dia_claim", { url: "https://claim.test/" });
+    await s.call("claim", { url: "https://claim.test/" });
     const claims = e.ofType("claim");
     expect(claims.length).toBeGreaterThan(0);
     for (const c of claims) expect(c.force).toBeUndefined();
   }, T);
 
-  // Spec 2.7. Today's Python server sends NO release when stdin closes: its token read fails during
-  // interpreter shutdown (probe P6, 6 Dec). Known defect D1: skipped for the legacy run only.
-  test.skipIf(LEGACY)("ending the session sends exactly one release for its own agent", async () => {
+  test("ending the session sends exactly one release for its own agent", async () => {
     const e = r.ext(dia());
     const s = await r.server();
     await s.call("list_pages");
@@ -251,12 +246,12 @@ describe("MCP server over stdio (spec 3)", () => {
     expect(e.ofType("release").filter((c) => c.agent === agent).length).toBe(1);
   }, T);
 
-  test("dia_release sends one release for this agent and returns the extension's answer", async () => {
+  test("release sends one release for this agent and returns the extension's answer", async () => {
     const e = r.ext(dia({ release: () => ({ ok: true, result: {
       closed: [7], detached: [], failedToClose: [], failedToDetach: [], unattributed: [],
     } }) }));
     const s = await r.server();
-    const res = await s.call("dia_release", {});
+    const res = await s.call("release", {});
     expect(res.isError).toBe(false);
     expect(JSON.parse(res.text).closed).toEqual([7]);
     expect(JSON.parse(res.text).complete).toBe(true);

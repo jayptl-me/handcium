@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+
+	"github.com/jayptl-me/handcium/internal/sysutil"
 )
 
 const setupTotal = 4
@@ -42,7 +44,7 @@ func TokenState(c Config) string {
 }
 
 func binaryStep(c Config, dry bool) bool {
-	if fileExists(c.Binary) {
+	if regularFileExists(c.Binary) {
 		say(c, 1, fmt.Sprintf("binary          already there: %s", c.Binary))
 		return true
 	}
@@ -132,9 +134,23 @@ func unmergeableWhy(path, format string, parent []string) string {
 	if !isMap {
 		return fmt.Sprintf("its top level is a %s, not an object", pythonTypeName(obj))
 	}
-	for _, key := range parent {
+	for i, key := range parent {
 		next, present := node[key]
 		if !present {
+			return ""
+		}
+		if format == "toml-array" && i == len(parent)-1 {
+			arr, isArr := next.([]any)
+			if !isArr || len(arr) == 0 {
+				return fmt.Sprintf("%q holds a %s, not an array of tables, so there is nothing "+
+					"safe to merge into", key, pythonTypeName(next))
+			}
+			for _, elem := range arr {
+				if _, ok := elem.(map[string]any); !ok {
+					return fmt.Sprintf("%q holds a %s element, not a table, so there is nothing "+
+						"safe to merge into", key, pythonTypeName(elem))
+				}
+			}
 			return ""
 		}
 		nextMap, isMap := next.(map[string]any)
@@ -182,11 +198,40 @@ func diaEntryAnywhere(path, format string) map[string]any {
 	return findDia(obj)
 }
 
-// entryAt is the dia entry where the harness actually reads it, or nil.
-// A stray root-level "dia" does not count: the harness reads parent.dia.
+// entryAt is our entry (either name) where the harness actually reads it, or
+// nil. A stray root-level "dia" does not count: the harness reads parent.dia.
 func entryAt(path, format string, parent []string) map[string]any {
 	obj, ok := readParsedConfig(path, format)
 	if !ok {
+		return nil
+	}
+	if format == "toml-array" {
+		node := obj
+		for _, key := range parent {
+			m, ok := node.(map[string]any)
+			if !ok {
+				return nil
+			}
+			node = m[key]
+		}
+		arr, ok := node.([]any)
+		if !ok {
+			return nil
+		}
+		for _, name := range entryNames {
+			for _, elem := range arr {
+				m, ok := elem.(map[string]any)
+				if !ok || m["name"] != name {
+					continue
+				}
+				if _, has := m["command"]; has {
+					return m
+				}
+				if _, has := m["type"]; has {
+					return m
+				}
+			}
+		}
 		return nil
 	}
 	return lookupDiaAt(obj, parent, true)
@@ -280,7 +325,7 @@ func spliceSetupJSON(text string, parent []string, key string, block map[string]
 	body := marshalNoEscape(block)
 	firstBrace := strings.Index(text, "{")
 	if firstBrace < 0 {
-		return "", errors.New("refusing: the config has no object to insert into; nothing was written.")
+		return "", errors.New("refusing: the config has no object to insert into; nothing was written")
 	}
 	if len(parent) == 0 {
 		return insertAfterBrace(text, firstBrace+1, fmt.Sprintf("%q: %s", key, body), "  "), nil
@@ -298,20 +343,27 @@ func spliceSetupJSON(text string, parent []string, key string, block map[string]
 	return insertAfterBrace(text, firstBrace+1, full[1:len(full)-1], "  "), nil
 }
 
-var diaObjectRe = regexp.MustCompile(`"dia"\s*:\s*\{`)
+// entryObjectRe matches one entry name as a JSON key holding an object.
+func entryObjectRe(name string) *regexp.Regexp {
+	return regexp.MustCompile(`"` + regexp.QuoteMeta(name) + `"\s*:\s*\{`)
+}
 
-// jsonSpan returns the dia object's offsets: its { to the matching }.
+// jsonSpan returns our entry object's offsets: its { to the matching }.
+// Both names count, the one this version writes first.
 func jsonSpan(text string) (int, int, bool) {
-	loc := diaObjectRe.FindStringIndex(text)
-	if loc == nil {
-		return 0, 0, false
+	for _, name := range entryNames {
+		loc := entryObjectRe(name).FindStringIndex(text)
+		if loc == nil {
+			continue
+		}
+		start := loc[1] - 1
+		end, err := jsonValueEnd(text, start)
+		if err != nil {
+			continue
+		}
+		return start, end, true
 	}
-	start := loc[1] - 1
-	end, err := jsonValueEnd(text, start)
-	if err != nil {
-		return 0, 0, false
-	}
-	return start, end, true
+	return 0, 0, false
 }
 
 type tomlSection struct {
@@ -359,8 +411,9 @@ func tomlSectionHasName(body, want string) bool {
 	return false
 }
 
-// tomlSpan returns the [mcp_servers.dia] table's (or matching [[mcp_servers]]
-// entry's) offsets to the next real table header.
+// tomlSpan returns the [mcp_servers.<name>] table's (or matching
+// [[mcp_servers]] entry's) offsets to the next real table header. Both names
+// count, the one this version writes first.
 func tomlSpan(text string) (int, int, bool) {
 	var sections []tomlSection
 	atLineStart := true
@@ -507,17 +560,19 @@ func tomlSpan(text string) (int, int, bool) {
 		}
 	}
 
-	for idx, sec := range sections {
-		end := len(text)
-		if idx+1 < len(sections) {
-			end = sections[idx+1].start
-		}
-		if !sec.isArray && len(sec.segs) == 2 && sec.segs[0] == "mcp_servers" && sec.segs[1] == "dia" {
-			return sec.start, end, true
-		}
-		if sec.isArray && len(sec.segs) == 1 && sec.segs[0] == "mcp_servers" {
-			if tomlSectionHasName(text[sec.headerEnd:end], "dia") {
+	for _, name := range entryNames {
+		for idx, sec := range sections {
+			end := len(text)
+			if idx+1 < len(sections) {
+				end = sections[idx+1].start
+			}
+			if !sec.isArray && len(sec.segs) == 2 && sec.segs[0] == "mcp_servers" && sec.segs[1] == name {
 				return sec.start, end, true
+			}
+			if sec.isArray && len(sec.segs) == 1 && sec.segs[0] == "mcp_servers" {
+				if tomlSectionHasName(text[sec.headerEnd:end], name) {
+					return sec.start, end, true
+				}
 			}
 		}
 	}
@@ -532,7 +587,7 @@ func repointInSpan(c Config, span string, entry map[string]any) (string, bool) {
 	for _, old := range pathsIn(entry) {
 		var repl string
 		switch baseName(old) {
-		case "python", "python.exe", "python3":
+		case "python", "python.exe", "python3", "handcium", "handcium.exe":
 			repl = c.Binary
 		case "mcp_server.py":
 			repl = "serve"
@@ -546,6 +601,17 @@ func repointInSpan(c Config, span string, entry map[string]any) (string, bool) {
 		if strings.Contains(span, quotedOld) {
 			span = strings.ReplaceAll(span, quotedOld, marshalNoEscape(repl))
 			changed = true
+		}
+		if !strings.ContainsAny(old, "'\r\n") {
+			litOld := "'" + old + "'"
+			if strings.Contains(span, litOld) {
+				litRepl := "'" + repl + "'"
+				if strings.ContainsAny(repl, "'\r\n") {
+					litRepl = marshalNoEscape(repl)
+				}
+				span = strings.ReplaceAll(span, litOld, litRepl)
+				changed = true
+			}
 		}
 	}
 	return span, changed
@@ -562,7 +628,7 @@ func setupReplace(c Config, h Harness) (string, string, string, error) {
 	path, ok := Find(c, h)
 	if !ok {
 		return "", "", "", fmt.Errorf("no config file for %s. Run %s once so it writes its own config, "+
-			"then retry this command.", h.Key, h.Key)
+			"then retry this command", h.Key, h.Key)
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -578,7 +644,7 @@ func setupReplace(c Config, h Harness) (string, string, string, error) {
 	}
 	if !found {
 		return path, old, "", errors.New("refusing: its dia entry is not in a shape this reader can place, so " +
-			"nothing was written; edit that entry by hand.")
+			"nothing was written; edit that entry by hand")
 	}
 	entry := diaEntryAnywhere(path, h.Format)
 	if entry == nil {
@@ -587,7 +653,7 @@ func setupReplace(c Config, h Harness) (string, string, string, error) {
 	body, changed := repointInSpan(c, old[start:end], entry)
 	if !changed {
 		return path, old, "", errors.New("refusing: no interpreter or mcp_server.py path inside the dia entry could " +
-			"be identified, so nothing was written; edit that entry by hand.")
+			"be identified, so nothing was written; edit that entry by hand")
 	}
 	newText := old[:start] + body + old[end:]
 	if err := Validate(h.Format, newText); err != nil {
@@ -733,11 +799,11 @@ func bridgeState(c Config, dry bool) {
 		return
 	}
 	when := "no poll since start"
-	if ago, ok := numField(health, "last_poll_seconds_ago"); ok {
+	if ago, ok := sysutil.AsFloat(health["last_poll_seconds_ago"]); ok {
 		when = fmt.Sprintf("last poll %.0fs ago", ago)
 	}
 	state := "polling"
-	if pollers, _ := numField(health, "pollers"); pollers == 0 {
+	if pollers, _ := sysutil.AsFloat(health["pollers"]); pollers == 0 {
 		state = fmt.Sprintf("parked (%s)", when)
 	}
 	say(c, 4, fmt.Sprintf("bridge        up, extension %s", state))
@@ -750,7 +816,7 @@ func humanStep(c Config) {
 	fmt.Fprintln(c.Out)
 	fmt.Fprintf(c.Out, "  1. Open your browser's extensions page (chrome://extensions), turn on Developer mode,\n")
 	fmt.Fprintf(c.Out, "     click Load unpacked, and choose:  %s\n", ext)
-	fmt.Fprintf(c.Out, "  2. Say `dia_status` (or `%s register --doctor`) in a new agent session.\n", c.Binary)
+	fmt.Fprintf(c.Out, "  2. Say `status` (or `%s register --doctor`) in a new agent session.\n", c.Binary)
 	fmt.Fprintln(c.Out)
 	fmt.Fprintln(c.Out, "If you made the token just now and the extension was already loaded, press Reload on its card.")
 }

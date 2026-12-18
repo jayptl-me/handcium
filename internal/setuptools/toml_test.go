@@ -218,6 +218,58 @@ func TestSpliceTOML(t *testing.T) {
 	}
 }
 
+func TestParseTOMLMultilineStrings(t *testing.T) {
+	text := "basic_trim = \"\"\"\nline 1\nline 2\"\"\"\n" +
+		"basic_crlf = \"\"\"\r\nfirst\r\nsecond\"\"\"\n" +
+		"basic_cont = \"\"\"\nThe quick brown \\\n  \t fox jumps\"\"\"\n" +
+		"basic_quotes = \"\"\"say \"hi\" and \"\"bye\"\"\"\"\"\n" +
+		"basic_one_quote = \"\"\"end with quote\"\"\"\"\n" +
+		"basic_empty = \"\"\"\"\"\"\n" +
+		"lit_trim = '''\nC:\\Users\\dia\n[not_a_table]\n'''\n" +
+		"lit_quotes = '''here are 'one' and ''two'''''\n" +
+		"lit_empty = ''''''\n"
+
+	doc, err := parseTOML(text)
+	if err != nil {
+		t.Fatalf("parseTOML failed on multiline strings: %v", err)
+	}
+	checks := map[string]string{
+		"basic_trim":      "line 1\nline 2",
+		"basic_crlf":      "first\r\nsecond",
+		"basic_cont":      "The quick brown fox jumps",
+		"basic_quotes":    `say "hi" and ""bye""`,
+		"basic_one_quote": `end with quote"`,
+		"basic_empty":     "",
+		"lit_trim":        "C:\\Users\\dia\n[not_a_table]\n",
+		"lit_quotes":      "here are 'one' and ''two''",
+		"lit_empty":       "",
+	}
+	for k, want := range checks {
+		if got, ok := doc[k].(string); !ok || got != want {
+			t.Errorf("%s = %#v, want %q", k, doc[k], want)
+		}
+	}
+
+	badInputs := []struct {
+		name string
+		text string
+	}{
+		{"unterminated multiline basic", "a = \"\"\"\nhello"},
+		{"unterminated multiline literal", "a = '''\nhello"},
+		{"multiline basic key rejected", "\"\"\"a\"\"\" = 1\n"},
+		{"multiline literal key rejected", "'''a''' = 1\n"},
+		{"too many closing quotes basic", "a = \"\"\"hello\"\"\"\"\"\"\n"},
+		{"too many closing quotes literal", "a = '''hello''''''\n"},
+	}
+	for _, tc := range badInputs {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := parseTOML(tc.text); err == nil {
+				t.Errorf("expected error for %q, got nil", tc.text)
+			}
+		})
+	}
+}
+
 func TestParseTOMLQuotedCRLFHeaders(t *testing.T) {
 	text := "[mcp_servers.\"a]b\"] # comment\r\ncommand = \"/bin/other\"\r\n" +
 		"[mcp_servers.\"dia\"]\r\ncommand = \"/old/python\"\r\n" +
