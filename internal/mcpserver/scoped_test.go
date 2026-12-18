@@ -103,7 +103,7 @@ func TestConcurrentMCPClientsShareOnlyTheBridge(t *testing.T) {
 		go func() {
 			defer claims.Done()
 			res, err := client.CallTool(ctx, &mcp.CallToolParams{
-				Name: "dia_claim", Arguments: map[string]any{"url": urls[s.owner]},
+				Name: "claim", Arguments: map[string]any{"url": urls[s.owner]},
 			})
 			if err != nil || res.IsError {
 				t.Errorf("claim: %+v %v", res, err)
@@ -125,7 +125,7 @@ func TestConcurrentMCPClientsShareOnlyTheBridge(t *testing.T) {
 	}
 	snapshot(ca, urls[a.owner])
 	snapshot(cb, urls[b.owner])
-	if res, err := ca.CallTool(ctx, &mcp.CallToolParams{Name: "dia_close_session"}); err != nil || res.IsError {
+	if res, err := ca.CallTool(ctx, &mcp.CallToolParams{Name: "close_session"}); err != nil || res.IsError {
 		t.Fatalf("close A: %+v %v", res, err)
 	}
 	a.closeOnExit() // no second release after explicit close
@@ -351,7 +351,7 @@ func TestCloseSessionIsOneRelease(t *testing.T) {
 	tab, win := int64(101), int64(17)
 	s.attachedTab, s.window = &tab, &win
 	cs := connectTestClient(t, s)
-	res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "dia_close_session"})
+	res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "close_session"})
 	if err != nil || res.IsError {
 		t.Fatalf("error closing: %+v %v", res, err)
 	}
@@ -403,7 +403,7 @@ func TestDetachUsesExactTabOnce(t *testing.T) {
 	s.attachedTab = &tab
 	cs := connectTestClient(t, s)
 	for i := 0; i < 2; i++ {
-		res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "dia_detach"})
+		res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "detach"})
 		if err != nil || res.IsError {
 			t.Fatalf("error detaching: %+v %v", res, err)
 		}

@@ -4,8 +4,8 @@
 // dom_click, dom_fill and dom_key work through chrome.scripting, so a foreign extension frame in
 // the tab cannot veto them the way it vetoes chrome.debugger (WhatsApp Web, 27 Nov). That same
 // power means a wrong tab would get a real click. Two rules stand between them and that:
-//   1. The tab. An act runs on a tab we opened, or on one the owner named for the job
-//      (force:true), exactly like attach. app.devin.ai stays a standing named site.
+//   1. The tab. An act runs only on a tab we opened; an unowned tab is refused
+//      (force:true alone is not sufficient), exactly like attach. app.devin.ai stays a standing named site.
 //   2. A real send. A click on a Send control, or Enter in a message box, needs confirm:true,
 //      and no act is ever a step in a batch, so that confirm is one a person saw (28 Nov).
 

@@ -4,7 +4,7 @@
 // The dom_* acts work through chrome.scripting, so a foreign extension frame cannot stop them
 // (it does stop chrome.debugger: WhatsApp Web, 27 Nov). Until 4 Dec they ran on app.devin.ai
 // only. Jay asked for them everywhere (4 Dec). Two things still stop them:
-//   1. the tab: an act runs only on a tab we opened, or one the owner named (force:true);
+//   1. the tab: an act runs only on a tab we opened; an unowned tab is refused (force:true alone is not sufficient);
 //   2. a real send: a click on a Send control, or Enter in a message box, needs confirm:true,
 //      and no act is ever a step inside a batch, so that confirm cannot be buried.
 import { expect, test } from "bun:test";
@@ -30,6 +30,7 @@ test("an act runs on any web page when the tab is ours", () => {
 test("unowned tabs require an explicit user-granted tab lease; force:true and standing origins do not bypass", () => {
   const unowned = domActRefusal("dom_click", "https://web.whatsapp.com/", {});
   expect(unowned).toContain("Nothing was clicked or typed");
+  expect(unowned).toContain("not owned");
   expect(unowned).toContain("tab lease");
 
   const forced = domActRefusal("dom_click", "https://web.whatsapp.com/", { force: true });
@@ -37,9 +38,11 @@ test("unowned tabs require an explicit user-granted tab lease; force:true and st
   expect(forced).toContain("force:true alone is not sufficient");
 
   const devinUnowned = domActRefusal("dom_click", "https://app.devin.ai/settings", {});
+  expect(devinUnowned).toContain("not owned");
   expect(devinUnowned).toContain("tab lease");
 
   const devinForced = domActRefusal("dom_click", "https://app.devin.ai/settings", { force: true });
+  expect(devinForced).toContain("not owned");
   expect(devinForced).toContain("tab lease");
 
   expect(domActRefusal("dom_click", "https://web.whatsapp.com/", { leased: true })).toBe(null);

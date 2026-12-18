@@ -11,7 +11,6 @@ package loop
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -21,8 +20,10 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/jayptl-me/handcium/handcium/core"
 	"github.com/jayptl-me/handcium/handcium/hands"
 	"github.com/jayptl-me/handcium/handcium/turn"
+	"github.com/jayptl-me/handcium/internal/sysutil"
 )
 
 // One round is one chat reply costing one request against the account
@@ -69,7 +70,7 @@ var Tools = map[string]ToolInfo{
 	"notify_phone":        {"other", "Phone: {text}", "Send one line to Jay's phone"},
 	"add_related_folder":  {"other", "Add a folder to read: {path}", "Read a folder outside the project"},
 	"related":             {"read", "List related folders", "See the folders you may read outside the project"},
-	"drop_related_folder": {"read", "Drop a related folder: {path}", "Stop reading a folder"},
+	"drop_related_folder": {"other", "Drop a related folder: {path}", "Stop reading a folder"},
 	"step_for_you":        {"other", "Step for you: {command}", "Hand a human-only step to Jay"},
 	"step_done":           {"other", "Step {step_id} is done", "Mark a step for you as done"},
 	"waiting_steps":       {"read", "Waiting steps", "List the steps still waiting on Jay"},
@@ -153,14 +154,6 @@ var ProtocolHash = func() string {
 	return hex.EncodeToString(sum[:])[:12]
 }()
 
-func randID(prefix string, nBytes int) string {
-	b := make([]byte, nBytes)
-	if _, err := rand.Read(b); err != nil {
-		return fmt.Sprintf("%s%x", prefix, os.Getpid())
-	}
-	return prefix + hex.EncodeToString(b)
-}
-
 // ---- reply reading ----------------------------------------------------------
 
 var escapeRe = regexp.MustCompile(`(?s)<escape>(.*?)</escape>`)
@@ -180,6 +173,9 @@ type Call struct {
 }
 
 func callAt(text string, at int, extra []ExtraTool) (*Call, int, bool) {
+	if at < 0 || at >= len(text) {
+		return nil, 0, false
+	}
 	if !strings.HasPrefix(text[at:], "TOOL ") {
 		return nil, 0, false
 	}
@@ -519,6 +515,9 @@ func PlanEntries(args map[string]any) []PlanEntry {
 	}
 	entries := []PlanEntry{}
 	add := func(content, status string) {
+		if len(entries) >= 20 {
+			return
+		}
 		content = strings.TrimSpace(content)
 		status = strings.ToLower(strings.TrimSpace(status))
 		if content == "" {
@@ -539,8 +538,8 @@ func PlanEntries(args map[string]any) []PlanEntry {
 		}
 	case []any:
 		for _, item := range steps {
-			if len(entries) >= 20 {
-				break
+			if item == nil {
+				continue
 			}
 			if m, ok := item.(map[string]any); ok {
 				content, _ := m["step"].(string)
@@ -598,7 +597,7 @@ func cutObservation(text string) string {
 
 // Observation is one tool result as one chat message.
 func Observation(result map[string]any) string {
-	return "RESULT\n" + cutObservation(jsonText(result)) +
+	return "RESULT\n" + cutObservation(core.Redact(jsonText(result))) +
 		"\n\nContinue with the next tool, or reply with the answer itself."
 }
 
@@ -608,7 +607,7 @@ func ObservationMany(pairs []Pair) string {
 	for _, p := range pairs {
 		payload = append(payload, map[string]any{"call": p.Name, "result": p.Result})
 	}
-	text := cutObservation(jsonText(payload))
+	text := cutObservation(core.Redact(jsonText(payload)))
 	return fmt.Sprintf("RESULTS (%d tool calls, in order)\n%s\n\nContinue with the next tool, or reply with the answer itself.", len(pairs), text)
 }
 
@@ -788,6 +787,15 @@ func stopped(ctx context.Context, shouldStop func() bool) bool {
 	return shouldStop != nil && shouldStop()
 }
 
+func isExtraTool(name string, extra []ExtraTool) bool {
+	for _, t := range extra {
+		if t.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
 // Run is one user turn, start to finish.
 func Run(ctx context.Context, conv Conv, task string, opts Options) (Result, error) {
 	emit := opts.Emit
@@ -857,11 +865,13 @@ func Run(ctx context.Context, conv Conv, task string, opts Options) (Result, err
 			if args == nil {
 				args = map[string]any{}
 			}
+			info, isBuiltin := Tools[name]
+			isExtra := isExtraTool(name, opts.Extra)
 			kind := "other"
-			if info, ok := Tools[name]; ok {
+			if isBuiltin && !isExtra {
 				kind = info.Kind
 			}
-			callID := randID("call_", 5)
+			callID := sysutil.RandID("call_", 5)
 			title := TitleFor(name, args)
 			emit(map[string]any{
 				"sessionUpdate": "tool_call", "toolCallId": callID, "title": title,
@@ -893,7 +903,7 @@ func Run(ctx context.Context, conv Conv, task string, opts Options) (Result, err
 			}
 
 			allowed := Permission{Allowed: true}
-			if kind == "edit" || kind == "execute" || name == "add_related_folder" {
+			if !(isBuiltin && !isExtra && info.Kind == "read") {
 				if opts.RequestPermission == nil {
 					allowed = Permission{Allowed: false}
 				} else {
@@ -991,10 +1001,11 @@ func Run(ctx context.Context, conv Conv, task string, opts Options) (Result, err
 		return Result{}, err
 	}
 	if final.Outcome != "completed" {
-		return Result{Outcome: final.Outcome, Seconds: final.Seconds, Steps: steps, Used: used}, nil
+		return Result{Outcome: final.Outcome, Text: final.Text, Seconds: final.Seconds,
+			Steps: steps, Used: used, Source: final.Source, Limit: final.Limit}, nil
 	}
 	return Result{Outcome: "max_steps", Text: Answer(final.Text), Seconds: final.Seconds,
-		Steps: steps, Used: used}, nil
+		Steps: steps, Used: used, Source: final.Source, Limit: final.Limit}, nil
 }
 
 func entriesToAny(entries []PlanEntry) []any {
