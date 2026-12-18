@@ -175,7 +175,7 @@ describe("MCP server over stdio (spec 3)", () => {
     for (const n of UNAVAILABLE) {
       const res = await s.call(n, {});
       expect(res.isError).toBe(true);
-      expect(res.text).toContain("not available when driving Dia");
+      expect(res.text).toContain("not available in this browser");
     }
   }, T);
 
