@@ -2,11 +2,16 @@ package hands
 
 import (
 	"context"
+	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 func testCtx(t *testing.T) (context.Context, string) {
@@ -178,6 +183,18 @@ func TestTunnelGrantRefuses(t *testing.T) {
 	if err != nil || res["ok"] != false || res["needs_human"] != true {
 		t.Fatalf("tunnel write without grant = %v err %v", res, err)
 	}
+	errMsg, _ := res["error"].(string)
+	if !strings.Contains(errMsg, "handcium hands allow --session sess-test --cwd ") || !strings.Contains(errMsg, "--minutes 15 --write") {
+		t.Fatalf("tunnel write refusal error = %q, want session/cwd-scoped handcium hands allow --minutes 15 --write", errMsg)
+	}
+	runRes, err := CallTool(ctx, "run_command", map[string]any{"command": "echo hi"}, true)
+	if err != nil || runRes["ok"] != false || runRes["needs_human"] != true {
+		t.Fatalf("tunnel run without grant = %v err %v", runRes, err)
+	}
+	runErrMsg, _ := runRes["error"].(string)
+	if !strings.Contains(runErrMsg, "handcium hands allow --session sess-test --cwd ") || !strings.Contains(runErrMsg, "--minutes 15 --run") {
+		t.Fatalf("tunnel run refusal error = %q, want session/cwd-scoped handcium hands allow --minutes 15 --run", runErrMsg)
+	}
 	sibling := t.TempDir()
 	res, err = CallTool(ctx, "add_related_folder", map[string]any{"path": sibling, "why": "read"}, true)
 	if err != nil || res["ok"] != false || res["needs_human"] != true {
@@ -265,6 +282,737 @@ func TestStepDoneRejectsTraversalAndSymlinks(t *testing.T) {
 	}
 }
 
+func initTempGitRepo(t *testing.T) (context.Context, string) {
+	t.Helper()
+	ctx, dir := testCtx(t)
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, out)
+		}
+	}
+	runGit("init")
+	runGit("config", "user.email", "test@example.com")
+	runGit("config", "user.name", "Test User")
+	if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte("line1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "a.txt")
+	runGit("commit", "-m", "initial")
+	if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte("line1\nline2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return ctx, dir
+}
+
+func TestGitToolsNoShellAndPathValidation(t *testing.T) {
+	ctx, dir := initTempGitRepo(t)
+	marker := filepath.Join(dir, "shell-executed.txt")
+
+	cases := []struct {
+		name string
+		path string
+	}{
+		{name: "semicolon command injection", path: "; touch " + marker},
+		{name: "command substitution injection", path: "$(touch " + marker + ")"},
+		{name: "semicolon id", path: "; id"},
+		{name: "subshell id", path: "$(id)"},
+		{name: "backtick injection", path: "`id`"},
+		{name: "pipe injection", path: "a.txt | cat /etc/passwd"},
+		{name: "relative outside path", path: "../outside.txt"},
+		{name: "absolute outside path", path: "/etc/passwd"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res := GitDiff(ctx, tc.path, false)
+			if res["ok"] != false {
+				t.Fatalf("GitDiff(%q) = %v, want ok=false", tc.path, res)
+			}
+			if _, err := os.Stat(marker); !os.IsNotExist(err) {
+				t.Fatalf("GitDiff(%q) executed shell command and created %s", tc.path, marker)
+			}
+		})
+	}
+
+	// Valid git operations still work without /bin/sh.
+	diffRes := GitDiff(ctx, "a.txt", false)
+	if diffRes["ok"] != true || !strings.Contains(diffRes["output"].(string), "+line2") {
+		t.Fatalf("valid GitDiff(a.txt) = %v", diffRes)
+	}
+	allDiff := GitDiff(ctx, "", false)
+	if allDiff["ok"] != true || !strings.Contains(allDiff["output"].(string), "+line2") {
+		t.Fatalf("valid GitDiff('') = %v", allDiff)
+	}
+	statusRes := GitStatus(ctx)
+	if statusRes["ok"] != true || !strings.Contains(statusRes["output"].(string), "a.txt") {
+		t.Fatalf("GitStatus = %v", statusRes)
+	}
+	logRes := GitLog(ctx, 5)
+	if logRes["ok"] != true || !strings.Contains(logRes["output"].(string), "initial") {
+		t.Fatalf("GitLog = %v", logRes)
+	}
+}
+
+func TestAddDropRelatedFolder(t *testing.T) {
+	base := t.TempDir()
+	proj := filepath.Join(base, "proj")
+	sub := filepath.Join(proj, "sub")
+	sibling := filepath.Join(base, "sibling")
+	for _, d := range []string{proj, sub, sibling} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(sibling, "note.txt"), []byte("hello"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HANDCIUM_STATE_PATH", filepath.Join(base, "state.json"))
+	t.Setenv("HANDCIUM_RELATED_PATH", filepath.Join(base, "related.json"))
+	ctx := WithContext(context.Background(), proj, "sess-rel")
+
+	// Reject /, ancestors, project itself, subdir of project, blank, missing.
+	rejectCases := []struct {
+		name string
+		ctx  context.Context
+		path string
+	}{
+		{name: "root slash", ctx: ctx, path: "/"},
+		{name: "direct parent ancestor", ctx: ctx, path: base},
+		{name: "project itself", ctx: ctx, path: proj},
+		{name: "subdir of project", ctx: ctx, path: sub},
+		{name: "empty path", ctx: ctx, path: "  "},
+		{name: "nonexistent path", ctx: ctx, path: filepath.Join(base, "does-not-exist")},
+		{name: "empty session", ctx: WithContext(context.Background(), proj, ""), path: sibling},
+	}
+	for _, tc := range rejectCases {
+		t.Run("reject_"+tc.name, func(t *testing.T) {
+			res := AddRelatedFolder(tc.ctx, tc.path, "testing")
+			if res["ok"] != false {
+				t.Fatalf("AddRelatedFolder(%q) = %v, want ok=false", tc.path, res)
+			}
+		})
+	}
+
+	// Accept valid sibling folder, list it, read from it, and drop it.
+	addRes := AddRelatedFolder(ctx, sibling, "need reference")
+	if addRes["ok"] != true {
+		t.Fatalf("AddRelatedFolder(sibling) = %v, want ok=true", addRes)
+	}
+	relRes := Related(ctx)
+	if relRes["ok"] != true {
+		t.Fatalf("Related = %v", relRes)
+	}
+	folders, _ := relRes["folders"].([]string)
+	if len(folders) != 1 {
+		t.Fatalf("Related folders = %v, want 1 folder", folders)
+	}
+	if _, err := ResolveRead(ctx, filepath.Join(sibling, "note.txt")); err != nil {
+		t.Fatalf("ResolveRead inside related folder failed: %v", err)
+	}
+	// Idempotent re-add.
+	dupRes := AddRelatedFolder(ctx, sibling, "again")
+	if dupRes["ok"] != true || dupRes["already"] != true {
+		t.Fatalf("duplicate AddRelatedFolder = %v", dupRes)
+	}
+	dropRes := DropRelatedFolder(ctx, sibling)
+	if dropRes["ok"] != true {
+		t.Fatalf("DropRelatedFolder(sibling) = %v", dropRes)
+	}
+	if got := RelatedFolders(ctx); len(got) != 0 {
+		t.Fatalf("RelatedFolders after drop = %v, want empty", got)
+	}
+	if badDrop := DropRelatedFolder(ctx, sibling); badDrop["ok"] != false {
+		t.Fatalf("dropping non-member folder = %v, want ok=false", badDrop)
+	}
+
+	// Persistence failure must return ok=false.
+	t.Run("persistence_failure", func(t *testing.T) {
+		blockerDir := filepath.Join(base, "related-is-a-dir")
+		if err := os.MkdirAll(blockerDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("HANDCIUM_RELATED_PATH", blockerDir)
+		res := AddRelatedFolder(ctx, sibling, "should fail save")
+		if res["ok"] != false {
+			t.Fatalf("AddRelatedFolder with unwritable related path = %v, want ok=false", res)
+		}
+	})
+}
+
+func TestGateSafeModeBypassRegression(t *testing.T) {
+	withMode(t, "safe")
+	ctx, _ := testCtx(t)
+
+	blockedCases := []struct {
+		name string
+		cmd  string
+	}{
+		{name: "double quoted absolute path", cmd: `cat "/etc/passwd"`},
+		{name: "single quoted absolute path", cmd: `cat '/etc/passwd'`},
+		{name: "backslash escaped absolute path", cmd: `cat /et\c/passwd`},
+		{name: "quoted traversal path", cmd: `cat "../secret.txt"`},
+		{name: "flag equals outside path", cmd: `grep --file=/etc/passwd foo a.txt`},
+		{name: "short flag attached outside path", cmd: `grep -f/etc/passwd a.txt`},
+		{name: "git diff outside absolute path", cmd: `git diff /etc/passwd`},
+		{name: "git diff quoted outside path", cmd: `git diff "/etc/passwd"`},
+		{name: "git log outside path", cmd: `git log -- /etc/hosts`},
+		{name: "git diff flag outside path", cmd: `git diff --src-prefix=/etc/`},
+		{name: "unclosed double quote", cmd: `cat "a.txt`},
+		{name: "unclosed single quote", cmd: `cat 'a.txt`},
+		{name: "input redirect outside", cmd: `cat < /etc/passwd`},
+		{name: "variable expansion", cmd: `cat $HOME/secret`},
+		{name: "double quoted variable expansion", cmd: `cat "$HOME/secret"`},
+		{name: "quoted deny verb", cmd: `"rm" a.txt`},
+	}
+	for _, tc := range blockedCases {
+		t.Run("block_"+tc.name, func(t *testing.T) {
+			if why := Gate(ctx, tc.cmd); why == "" {
+				t.Fatalf("Gate(%q) = \"\", want refusal", tc.cmd)
+			}
+		})
+	}
+
+	allowedCases := []struct {
+		name string
+		cmd  string
+	}{
+		{name: "ls flags", cmd: `ls -la`},
+		{name: "cat relative file", cmd: `cat a.txt`},
+		{name: "cat quoted relative file", cmd: `cat "sub/a.txt"`},
+		{name: "git status", cmd: `git status --short --branch`},
+		{name: "git diff relative", cmd: `git diff -- a.txt`},
+		{name: "git log", cmd: `git log --oneline -n 5`},
+		{name: "grep literal pattern", cmd: `grep -n "hello world" a.txt`},
+	}
+	for _, tc := range allowedCases {
+		t.Run("allow_"+tc.name, func(t *testing.T) {
+			if why := Gate(ctx, tc.cmd); why != "" {
+				t.Fatalf("Gate(%q) = %q, want allowed", tc.cmd, why)
+			}
+		})
+	}
+}
+
+func TestInBuildFolderAndAutoOK(t *testing.T) {
+	base := t.TempDir()
+	buildDir := filepath.Join(base, "Projects", "Games", "zombie-city")
+	if err := os.MkdirAll(filepath.Join(buildDir, "src"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HANDCIUM_STATE_PATH", filepath.Join(base, "state.json"))
+	buildCtx := WithContext(context.Background(), buildDir, "sess-build")
+	otherCtx := WithContext(context.Background(), base, "sess-other")
+
+	if !InBuildFolder(buildCtx, "src/main.gd") {
+		t.Fatal("src/main.gd inside build folder must be in build folder")
+	}
+	if InBuildFolder(buildCtx, "../outside.txt") {
+		t.Fatal("traversal outside build folder must not be in build folder")
+	}
+	if InBuildFolder(otherCtx, "other.txt") {
+		t.Fatal("unrelated folder must not be in build folder")
+	}
+	if !InBuildFolder(otherCtx, "Projects/Games/zombie-city/src/main.gd") {
+		t.Fatal("nested build folder path from parent must be in build folder")
+	}
+
+	// Write auto-approval inside vs outside build folder.
+	if !AutoOK(buildCtx, "write_file", "edit", map[string]any{"path": "src/main.gd"}) {
+		t.Fatal("write_file inside build folder should be AutoOK")
+	}
+	if AutoOK(buildCtx, "write_file", "edit", map[string]any{"path": "../escape.txt"}) {
+		t.Fatal("write_file outside build folder must not be AutoOK")
+	}
+	if AutoOK(otherCtx, "write_file", "edit", map[string]any{"path": "outside.txt"}) {
+		t.Fatal("write_file in non-build folder must not be AutoOK")
+	}
+
+	// commandStaysHere / AutoOK for run_command.
+	rejectCmds := []struct {
+		name string
+		cmd  string
+	}{
+		{name: "outside path in words[0]", cmd: `/bin/cat a.txt`},
+		{name: "traversal in words[0]", cmd: `../evil.sh`},
+		{name: "tilde in words[0]", cmd: `~/evil.sh`},
+		{name: "quoted absolute arg", cmd: `cat "/etc/passwd"`},
+		{name: "single quoted absolute arg", cmd: `cat '/etc/passwd'`},
+		{name: "quoted traversal arg", cmd: `cat "../secret"`},
+		{name: "output redirect", cmd: `echo hi > /tmp/out.txt`},
+		{name: "relative output redirect", cmd: `echo hi > out.txt`},
+		{name: "input redirect", cmd: `cat < /etc/passwd`},
+		{name: "flag equals outside path", cmd: `grep --file=/etc/passwd foo`},
+		{name: "short flag attached outside path", cmd: `grep -f/etc/passwd foo`},
+		{name: "var expansion", cmd: `cat $HOME/secret`},
+		{name: "double quoted var expansion", cmd: `cat "$HOME/secret"`},
+		{name: "command substitution", cmd: `echo $(cat /etc/passwd)`},
+		{name: "backtick substitution", cmd: "echo `id`"},
+		{name: "unclosed quote", cmd: `cat "a.txt`},
+	}
+	for _, tc := range rejectCmds {
+		t.Run("reject_"+tc.name, func(t *testing.T) {
+			if commandStaysHere(buildCtx, tc.cmd) {
+				t.Fatalf("commandStaysHere(%q) = true, want false", tc.cmd)
+			}
+			if AutoOK(buildCtx, "run_command", "execute", map[string]any{"command": tc.cmd}) {
+				t.Fatalf("AutoOK(%q) = true, want false", tc.cmd)
+			}
+		})
+	}
+
+	allowCmds := []string{
+		`ls -la`,
+		`cat src/main.gd`,
+		`cat "src/main.gd"`,
+		`./build.sh --release`,
+	}
+	for _, cmd := range allowCmds {
+		if !AutoOK(buildCtx, "run_command", "execute", map[string]any{"command": cmd}) {
+			t.Fatalf("AutoOK(%q) = false, want true", cmd)
+		}
+	}
+}
+
+func TestStepDoneTraversalRejected(t *testing.T) {
+	_, dir := testCtx(t)
+	stateFile := filepath.Join(dir, "state.json")
+	allowFile := filepath.Join(dir, "allow.json")
+	origState := `{"hands":{"cwd":"/tmp/original"}}`
+	origAllow := `{"cwd":"/tmp/original","expires":9999999999,"allow":["write"]}`
+	if err := os.WriteFile(stateFile, []byte(origState), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(allowFile, []byte(origAllow), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(stepsDir(), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	badIDs := []string{
+		"../state",
+		"../allow",
+		`..\state`,
+		"a/b",
+		`a\b`,
+		"..",
+		".hidden",
+		"step..1",
+		"step id with spaces",
+		"",
+	}
+	for _, id := range badIDs {
+		t.Run("bad_id_"+id, func(t *testing.T) {
+			res := StepDone(id, "tampered", false)
+			if res["ok"] != false {
+				t.Fatalf("StepDone(%q) = %v, want ok=false", id, res)
+			}
+		})
+	}
+
+	// Verify state.json and allow.json were not modified.
+	gotState, err := os.ReadFile(stateFile)
+	if err != nil || string(gotState) != origState {
+		t.Fatalf("state.json was modified: got %q, want %q (err=%v)", string(gotState), origState, err)
+	}
+	gotAllow, err := os.ReadFile(allowFile)
+	if err != nil || string(gotAllow) != origAllow {
+		t.Fatalf("allow.json was modified: got %q, want %q (err=%v)", string(gotAllow), origAllow, err)
+	}
+}
+
+func TestAllowGrantsAndAllowMain(t *testing.T) {
+	ctx, dir := testCtx(t)
+	t.Chdir(dir)
+
+	// Empty or whitespace cwd in allow.json must return nil even when process cwd == session root.
+	for _, badCWD := range []string{"", "   ", "\t"} {
+		payload, _ := json.Marshal(map[string]any{
+			"sess-test": map[string]any{
+				"cwd":     badCWD,
+				"expires": float64(time.Now().Add(10 * time.Minute).Unix()),
+				"allow":   []string{"write", "run"},
+			},
+		})
+		if err := os.WriteFile(AllowPath(), payload, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if grants := AllowGrants(ctx); grants != nil {
+			t.Fatalf("AllowGrants with cwd=%q returned %v, want nil", badCWD, grants)
+		}
+	}
+
+	// Expired grant must return nil.
+	expiredPayload, _ := json.Marshal(map[string]any{
+		"sess-test": map[string]any{
+			"cwd":     dir,
+			"expires": float64(time.Now().Add(-10 * time.Minute).Unix()),
+			"allow":   []string{"write"},
+		},
+	})
+	if err := os.WriteFile(AllowPath(), expiredPayload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if grants := AllowGrants(ctx); grants != nil {
+		t.Fatalf("AllowGrants with expired grant returned %v, want nil", grants)
+	}
+
+	// AllowMain succeeds on valid path and AllowGrants reads it back.
+	if code := AllowMain(ctx, []string{"--session", "sess-test", "--cwd", dir, "--minutes", "5", "--write"}); code != 0 {
+		t.Fatalf("AllowMain valid = %d, want 0", code)
+	}
+	grants := AllowGrants(ctx)
+	if !grants["write"] || grants["run"] {
+		t.Fatalf("AllowGrants after AllowMain --write = %v", grants)
+	}
+
+	// AllowMain must return non-zero when writing allow.json fails.
+	blockerDir := filepath.Join(dir, "allow-dir-blocker")
+	if err := os.MkdirAll(blockerDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HANDCIUM_ALLOW_PATH", blockerDir)
+	if code := AllowMain(ctx, []string{"--session", "sess-test", "--cwd", dir, "--minutes", "5", "--write"}); code == 0 {
+		t.Fatalf("AllowMain with unwritable allow path returned 0, want non-zero")
+	}
+}
+
+func TestWorkingDirFallbacks(t *testing.T) {
+	dir := t.TempDir()
+	stateFile := filepath.Join(dir, "state.json")
+	t.Setenv("HANDCIUM_STATE_PATH", stateFile)
+	SetWorkingDir("")
+	t.Cleanup(func() { SetWorkingDir("") })
+
+	// Missing state.json returns an error.
+	if _, err := WorkingDir(context.Background()); err == nil {
+		t.Fatal("WorkingDir with missing state.json should fail")
+	}
+	// Invalid JSON returns an error.
+	if err := os.WriteFile(stateFile, []byte("{bad"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := WorkingDir(context.Background()); err == nil {
+		t.Fatal("WorkingDir with bad JSON should fail")
+	}
+	// Valid state.json is not read by WorkingDir; unbound still fails closed.
+	payload, _ := json.Marshal(map[string]any{"hands": map[string]any{"cwd": dir}})
+	if err := os.WriteFile(stateFile, payload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := WorkingDir(context.Background()); err == nil {
+		t.Fatal("WorkingDir must not fall back to state.json")
+	}
+	// SetWorkingDir overrides state.json.
+	other := t.TempDir()
+	SetWorkingDir(other)
+	got, err := WorkingDir(context.Background())
+	wantOther, _ := realPath(other)
+	if err != nil || got != wantOther {
+		t.Fatalf("WorkingDir after SetWorkingDir = %q, %v; want %q", got, err, wantOther)
+	}
+}
+
+func TestGateBypassesSafeAndTrusted(t *testing.T) {
+	cases := []struct {
+		name string
+		cmd  string
+	}{
+		// Env prefixes & dangerous env overrides
+		{"env prefix rm", `X=1 rm file`},
+		{"PATH override", `PATH=/tmp ls`},
+		{"IFS override", `IFS=/ ls`},
+		{"LD_PRELOAD override", `LD_PRELOAD=/tmp/evil.so ls`},
+		{"DYLD_INSERT_LIBRARIES override", `DYLD_INSERT_LIBRARIES=/tmp/evil.dylib ls`},
+		{"ENV override", `ENV=/tmp/rc ls`},
+		{"BASH_ENV override", `BASH_ENV=/tmp/rc ls`},
+		{"export PATH", `export PATH=/tmp`},
+
+		// Shell & command wrappers
+		{"env wrapper", `env rm file`},
+		{"command wrapper", `command rm file`},
+		{"builtin wrapper", `builtin echo hi`},
+		{"exec wrapper", `exec rm file`},
+		{"eval wrapper", `eval "rm file"`},
+		{"nohup wrapper", `nohup rm file`},
+		{"nice wrapper", `nice rm file`},
+		{"time wrapper", `time rm file`},
+		{"xargs wrapper", `ls | xargs rm`},
+		{"sh -c", `sh -c "rm file"`},
+		{"bash -c", `bash -c "rm file"`},
+		{"zsh -c", `zsh -c "rm file"`},
+		{"dash -c", `dash -c "rm file"`},
+		{"fish -c", `fish -c "rm file"`},
+
+		// Inline code interpreters
+		{"python", `python -c "import os"`},
+		{"python3", `python3 -c "import os"`},
+		{"node", `node -e "process.exit(1)"`},
+		{"bun", `bun -e "console.log(1)"`},
+		{"perl", `perl -e "system('id')"`},
+		{"ruby", `ruby -e "system('id')"`},
+		{"php", `php -r "system('id');"`},
+		{"awk", `awk '{print}' a.txt`},
+		{"sed", `sed -i 's/a/b/' a.txt`},
+
+		// Quoted & escaped verbs and paths
+		{"double quoted verb", `"rm" file`},
+		{"single quoted verb", `'rm' file`},
+		{"backslash escaped verb", `r\m file`},
+		{"absolute path verb", `/bin/rm file`},
+		{"double quoted abs path", `cat "/etc/passwd"`},
+		{"single quoted abs path", `cat '/etc/passwd'`},
+		{"tilde path", `cat ~/secret.txt`},
+		{"quoted tilde path", `cat "~/secret.txt"`},
+		{"quoted parent path", `cat "../outside.txt"`},
+
+		// Global git flags & path flags
+		{"git -C push", `git -C /tmp push`},
+		{"git -C outside log", `git -C /etc log`},
+		{"git -C attached outside", `git -C/etc log`},
+		{"git --git-dir= outside", `git --git-dir=/etc/.git status`},
+		{"git --git-dir space outside", `git --git-dir /etc/.git status`},
+		{"git --work-tree= outside", `git --work-tree=/etc status`},
+		{"git -c exec", `git -c core.pager=sh log`},
+		{"git config write", `git config user.name evil`},
+
+		// Dangerous flags on allowlisted verbs
+		{"rg --pre", `rg --pre sh foo`},
+		{"rg --pre=", `rg --pre=sh foo`},
+		{"rg --pre-glob", `rg --pre-glob '*.txt' foo`},
+		{"rg --pre-glob=", `rg --pre-glob=*.txt foo`},
+		{"find -exec", `find . -exec sh {} \;`},
+		{"find -execdir", `find . -execdir sh {} \;`},
+		{"find -delete", `find . -delete`},
+		{"find -ok", `find . -ok rm {} \;`},
+		{"curl -o after url", `curl https://example.com -o /tmp/out`},
+
+		// Dynamic & unparseable shell syntax
+		{"cmd subst dollar", `echo $(id)`},
+		{"cmd subst backtick", "echo `id`"},
+		{"proc subst", `cat <(ls)`},
+		{"subshell", `(ls)`},
+		{"func def", `f() { ls; }; f`},
+		{"var expansion", `cat $HOME/.ssh/id_rsa`},
+		{"unterminated quote", `echo "unterminated`},
+	}
+
+	for _, mode := range []string{"safe", "trusted"} {
+		t.Run(mode, func(t *testing.T) {
+			withMode(t, mode)
+			ctx, _ := testCtx(t)
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					if why := Gate(ctx, tc.cmd); why == "" {
+						t.Fatalf("Gate(%q) in %s mode = allowed, want refused", tc.cmd, mode)
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestGateSafeModeValidAndSafeOnlyRefusals(t *testing.T) {
+	withMode(t, "safe")
+	ctx, _ := testCtx(t)
+
+	valid := []string{
+		`ls -la`,
+		`git status`,
+		`git log -n 5`,
+		`git diff HEAD~1`,
+		`git -C sub status`,
+		`rg pattern src/`,
+		`cat "src/main.go"`,
+		`ls | head -n 5`,
+	}
+	for _, cmd := range valid {
+		if why := Gate(ctx, cmd); why != "" {
+			t.Fatalf("Gate(%q) in safe mode = %q, want allowed", cmd, why)
+		}
+	}
+
+	safeRefused := []string{
+		`sort -o out.txt in.txt`,
+		`git branch -D main`,
+		`git remote add origin https://example.com/repo.git`,
+		`echo hi > out.txt`,
+		`> out.txt`,
+		`FOO=1`,
+	}
+	for _, cmd := range safeRefused {
+		if why := Gate(ctx, cmd); why == "" {
+			t.Fatalf("Gate(%q) in safe mode = allowed, want refused", cmd)
+		}
+	}
+}
+
+func TestMacBuildWhyAST(t *testing.T) {
+	blocked := []struct {
+		name string
+		cmd  string
+		want string
+	}{
+		{"env prefix go test", `FOO=1 go test ./...`, "go test"},
+		{"env wrapper cargo build", `env cargo build`, "cargo build"},
+		{"env wrapper with flags and cargo toolchain", `env FOO=1 cargo +nightly --offline build`, "cargo build"},
+		{"nohup go build", `nohup go build ./...`, "go build"},
+		{"time npm global flag", `time npm --prefix app run build`, "npm run"},
+		{"npm boolean flag", `npm --silent test`, "npm test"},
+		{"yarn --cwd", `yarn --cwd app build`, "yarn build"},
+		{"pnpm -C", `pnpm -C app install`, "pnpm install"},
+		{"bun --cwd", `bun --cwd app test`, "bun test"},
+		{"pip --no-cache-dir", `pip --no-cache-dir install requests`, "pip install"},
+		{"pip3 -q", `pip3 -q install requests`, "pip3 install"},
+		{"chained cargo -C", `echo ok && cargo -C crate check`, "cargo check"},
+		{"subshell", `(go test ./...)`, ""},
+		{"cmd subst", `echo $(go test ./...)`, ""},
+		{"func def", `f() { go test ./...; }; f`, ""},
+		{"dynamic verb", `$CMD test ./...`, ""},
+		{"dynamic subcmd", `go $SUB`, ""},
+		{"syntax error", `echo "unterminated`, ""},
+	}
+
+	allowed := []string{
+		`ls -la`,
+		`git -C . status`,
+		`echo hello`,
+		`echo $HOME`,
+	}
+
+	for _, mode := range []string{"safe", "trusted", "dangerous"} {
+		t.Run(mode, func(t *testing.T) {
+			withMode(t, mode)
+			for _, tc := range blocked {
+				t.Run(tc.name, func(t *testing.T) {
+					got := MacBuildWhy(tc.cmd)
+					if got == "" {
+						t.Fatalf("MacBuildWhy(%q) = %q, want non-empty", tc.cmd, got)
+					}
+					if tc.want != "" && got != tc.want {
+						t.Fatalf("MacBuildWhy(%q) = %q, want %q", tc.cmd, got, tc.want)
+					}
+				})
+			}
+			for _, cmd := range allowed {
+				if got := MacBuildWhy(cmd); got != "" {
+					t.Fatalf("MacBuildWhy(%q) = %q, want empty", cmd, got)
+				}
+			}
+		})
+	}
+}
+
+func TestAutoOKBuildFolder(t *testing.T) {
+	base := t.TempDir()
+	buildDir := filepath.Join(base, "Projects", "Games", "zombie-city")
+	if err := os.MkdirAll(buildDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HANDCIUM_STATE_PATH", filepath.Join(base, "state.json"))
+	t.Setenv("HANDCIUM_ALLOW_PATH", filepath.Join(base, "allow.json"))
+	ctx := WithContext(context.Background(), buildDir, "sess-build")
+
+	if !InBuildFolder(ctx, buildDir) {
+		t.Fatalf("expected %s to be recognized as a build folder", buildDir)
+	}
+
+	refused := []struct {
+		name string
+		cmd  string
+	}{
+		{"quoted /etc/passwd", `cat "/etc/passwd"`},
+		{"single quoted /etc/passwd", `cat '/etc/passwd'`},
+		{"var expansion", `cat $HOME/.ssh/id_rsa`},
+		{"redirection outside", `echo x > /tmp/out`},
+		{"redirection local", `echo x > out.txt`},
+		{"cd outside", `cd /tmp && ls`},
+		{"cd local", `cd sub && ls`},
+		{"git -C outside", `git -C /tmp status`},
+		{"git --git-dir= outside", `git --git-dir=/tmp/.git status`},
+		{"quoted parent dir", `cat "../outside"`},
+		{"quoted tilde", `cat "~/secret"`},
+		{"cmd subst", `echo $(pwd)`},
+		{"subshell", `(ls)`},
+		{"dangerous env", `PATH=/tmp ls`},
+		{"syntax error", `echo "unterminated`},
+	}
+	for _, tc := range refused {
+		t.Run("refuse_"+tc.name, func(t *testing.T) {
+			if AutoOK(ctx, "run_command", "execute", map[string]any{"command": tc.cmd}) {
+				t.Fatalf("AutoOK(%q) = true, want false", tc.cmd)
+			}
+		})
+	}
+
+	allowed := []string{
+		`ls -la`,
+		`cat "src/main.go"`,
+		`rg pattern src/`,
+		`git status`,
+	}
+	for _, cmd := range allowed {
+		t.Run("allow_"+cmd, func(t *testing.T) {
+			if !AutoOK(ctx, "run_command", "execute", map[string]any{"command": cmd}) {
+				t.Fatalf("AutoOK(%q) = false, want true", cmd)
+			}
+		})
+	}
+}
+
+func TestBoxGateAST(t *testing.T) {
+	allowed := []string{
+		`uname -sr; nproc; df -h / | tail -1`,
+		`ls ~/work`,
+		`git status`,
+		`git -C repo log -n 5`,
+		`mkdir -p build && ls build`,
+	}
+	for _, cmd := range allowed {
+		t.Run("allow_"+cmd, func(t *testing.T) {
+			if why := BoxGate(cmd); why != "" {
+				t.Fatalf("BoxGate(%q) = %q, want allowed", cmd, why)
+			}
+		})
+	}
+
+	refused := []struct {
+		name string
+		cmd  string
+	}{
+		{"env prefix", `FOO=1 ls`},
+		{"PATH override", `PATH=/tmp ls`},
+		{"env wrapper", `env ls`},
+		{"sh wrapper", `sh -c "ls"`},
+		{"bash wrapper", `bash -c "ls"`},
+		{"var expansion", `echo $HOME`},
+		{"cmd subst", `echo $(id)`},
+		{"backticks", "echo `id`"},
+		{"output redir", `echo x > out.txt`},
+		{"input redir", `cat < in.txt`},
+		{"subshell", `(ls)`},
+		{"func def", `f() { ls; }; f`},
+		{"python3 interpreter", `python3 -c "import os"`},
+		{"node interpreter", `node -e "console.log(1)"`},
+		{"bun interpreter", `bun -e "console.log(1)"`},
+		{"git -C push", `git -C /tmp push`},
+		{"git -c exec", `git -c core.pager=sh log`},
+		{"find -exec", `find . -exec sh {} \;`},
+		{"find -delete", `find . -delete`},
+		{"tar --to-command", `tar --to-command=sh -xf a.tar`},
+		{"syntax error", `echo "unterminated`},
+	}
+	for _, tc := range refused {
+		t.Run("refuse_"+tc.name, func(t *testing.T) {
+			if why := BoxGate(tc.cmd); why == "" {
+				t.Fatalf("BoxGate(%q) = allowed, want refused", tc.cmd)
+			}
+		})
+	}
+}
+
 type fakeLanes struct {
 	spawned []string
 }
@@ -304,7 +1052,7 @@ func TestTunnelGrantParityForAllGatedTools(t *testing.T) {
 		}
 	}
 
-	ctx, _ := testCtx(t)
+	ctx, dir := testCtx(t)
 	sibling := t.TempDir()
 	if res := AddRelatedFolder(ctx, sibling, "compare"); res["ok"] != true {
 		t.Fatalf("seed related folder failed: %v", res)
@@ -354,7 +1102,7 @@ func TestTunnelGrantParityForAllGatedTools(t *testing.T) {
 
 	// 2. With only the wrong grant: still refused.
 	for _, tc := range cases {
-		if code := AllowMain(ctx, []string{"--minutes", "15", tc.wrongFlag}); code != 0 {
+		if code := AllowMain(ctx, []string{"--session", "sess-test", "--cwd", dir, "--minutes", "15", tc.wrongFlag}); code != 0 {
 			t.Fatalf("AllowMain(%s) = %d", tc.wrongFlag, code)
 		}
 		res, err := CallTool(ctx, tc.name, tc.args, true)
@@ -365,7 +1113,7 @@ func TestTunnelGrantParityForAllGatedTools(t *testing.T) {
 
 	// 3. With the required grant: each tool succeeds.
 	for _, tc := range cases {
-		if code := AllowMain(ctx, []string{"--minutes", "15", tc.rightFlag}); code != 0 {
+		if code := AllowMain(ctx, []string{"--session", "sess-test", "--cwd", dir, "--minutes", "15", tc.rightFlag}); code != 0 {
 			t.Fatalf("AllowMain(%s) = %d", tc.rightFlag, code)
 		}
 		res, err := CallTool(ctx, tc.name, tc.args, true)
@@ -379,4 +1127,296 @@ func TestTunnelGrantParityForAllGatedTools(t *testing.T) {
 	if len(lanes.spawned) != 1 || lanes.spawned[0] != "check build" {
 		t.Fatalf("spawn_lane calls = %v, want [check build]", lanes.spawned)
 	}
+}
+
+func TestRunOnceLogPermissions(t *testing.T) {
+	ctx, _ := testCtx(t)
+	res := RunOnce(ctx, "sleep 0.3", 0.05, true, nil)
+	jobID, _ := res["job"].(string)
+	if jobID == "" {
+		t.Fatalf("expected background job, got %v", res)
+	}
+	jobs.Lock()
+	j := jobs.m[jobID]
+	jobs.Unlock()
+	if j == nil {
+		t.Fatalf("job %s not tracked", jobID)
+	}
+	t.Cleanup(func() {
+		<-j.doneCh
+		_ = os.Remove(j.path)
+	})
+	info, err := os.Stat(j.path)
+	if err != nil {
+		t.Fatalf("stat log %s: %v", j.path, err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("command log perm = %o, want 0600", perm)
+	}
+}
+
+func TestWorkingDirFailsClosedWithoutBinding(t *testing.T) {
+	dir := t.TempDir()
+	statePath := filepath.Join(dir, "state.json")
+	if err := os.WriteFile(statePath, []byte(`{"hands":{"cwd":"`+dir+`","sessionId":"legacy"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HANDCIUM_STATE_PATH", statePath)
+	SetWorkingDir("")
+	SetSession("")
+
+	if wd, err := WorkingDir(context.Background()); err == nil {
+		t.Fatalf("WorkingDir(unbound) = %q, want error (must not read state.json)", wd)
+	}
+}
+
+func TestRelatedFoldersRejectEmptySession(t *testing.T) {
+	dir := t.TempDir()
+	sibling := t.TempDir()
+	relPath := filepath.Join(dir, "related.json")
+	t.Setenv("HANDCIUM_RELATED_PATH", relPath)
+	SetWorkingDir("")
+	SetSession("")
+
+	// Context has a directory but empty session ID.
+	ctxNoSess := WithContext(context.Background(), dir, "")
+	res := AddRelatedFolder(ctxNoSess, sibling, "spec")
+	if res["ok"] != false {
+		t.Fatalf("AddRelatedFolder with empty session = %v, want ok=false", res)
+	}
+	if _, err := os.Stat(relPath); !os.IsNotExist(err) {
+		t.Fatalf("related.json must not be created on empty session")
+	}
+
+	res = DropRelatedFolder(ctxNoSess, sibling)
+	if res["ok"] != false {
+		t.Fatalf("DropRelatedFolder with empty session = %v, want ok=false", res)
+	}
+	if _, err := os.Stat(relPath); !os.IsNotExist(err) {
+		t.Fatalf("related.json must remain absent after DropRelatedFolder with empty session")
+	}
+
+	// Bound session A can add sibling; session B cannot read inside sibling.
+	ctxA := WithContext(context.Background(), dir, "sess-A")
+	ctxB := WithContext(context.Background(), dir, "sess-B")
+	if err := os.WriteFile(filepath.Join(sibling, "spec.txt"), []byte("hello"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if addRes := AddRelatedFolder(ctxA, sibling, "spec"); addRes["ok"] != true {
+		t.Fatalf("AddRelatedFolder(sess-A) = %v, want ok=true", addRes)
+	}
+	if _, err := ResolveRead(ctxA, filepath.Join(sibling, "spec.txt")); err != nil {
+		t.Fatalf("ResolveRead(sess-A, sibling) err = %v, want nil", err)
+	}
+	if _, err := ResolveRead(ctxB, filepath.Join(sibling, "spec.txt")); err == nil {
+		t.Fatal("ResolveRead(sess-B, sibling) must be refused")
+	}
+}
+
+func TestAllowMainAndGrantsSessionAndDirScoped(t *testing.T) {
+	repoA := t.TempDir()
+	repoB := t.TempDir()
+	allowPath := filepath.Join(t.TempDir(), "state", "allow.json")
+	t.Setenv("HANDCIUM_ALLOW_PATH", allowPath)
+	t.Setenv("HANDCIUM_SESSION_ID", "")
+	t.Setenv("HANDCIUM_CWD", "")
+
+	// Missing session/cwd fails with exit code 2.
+	if code := AllowMain(context.Background(), []string{"--write"}); code != 2 {
+		t.Fatalf("AllowMain(missing session/cwd) = %d, want 2", code)
+	}
+
+	// Seed an expired grant and a valid grant for another session.
+	if err := os.MkdirAll(filepath.Dir(allowPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	seed := map[string]allowGrant{
+		"expired-sess": {CWD: repoA, Expires: float64(time.Now().Add(-10 * time.Minute).Unix()), Allow: []string{"write"}},
+		"other-sess":   {CWD: repoB, Expires: float64(time.Now().Add(10 * time.Minute).Unix()), Allow: []string{"run"}},
+	}
+	seedBytes, _ := json.Marshal(seed)
+	if err := os.WriteFile(allowPath, seedBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Grant write to sess-A in repoA.
+	if code := AllowMain(context.Background(), []string{"--session", "sess-A", "--cwd", repoA, "--minutes", "15", "--write"}); code != 0 {
+		t.Fatalf("AllowMain(sess-A) = %d, want 0", code)
+	}
+
+	// Check file mode is 0o600 and expired entry was pruned while other-sess was preserved.
+	st, err := os.Stat(allowPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Mode().Perm() != 0o600 {
+		t.Fatalf("allow.json perm = %o, want 0600", st.Mode().Perm())
+	}
+	table := readAllowTable(allowPath)
+	if _, ok := table["expired-sess"]; ok {
+		t.Fatal("expired-sess should have been pruned")
+	}
+	if _, ok := table["other-sess"]; !ok {
+		t.Fatal("other-sess valid grant should have been preserved")
+	}
+
+	ctxAInA := WithContext(context.Background(), repoA, "sess-A")
+	ctxBInA := WithContext(context.Background(), repoA, "sess-B")
+	ctxAInB := WithContext(context.Background(), repoB, "sess-A")
+	ctxEmptySess := WithContext(context.Background(), repoA, "")
+
+	// Session A in repoA can write_file via tunnel.
+	res, err := CallTool(ctxAInA, "write_file", map[string]any{"path": "ok.txt", "content": "from-A"}, true)
+	if err != nil || res["ok"] != true {
+		t.Fatalf("sess-A write_file in repoA = %v err %v, want ok=true", res, err)
+	}
+
+	// Session B in repoA is denied even for the same directory, and refusal message has exact command.
+	res, err = CallTool(ctxBInA, "write_file", map[string]any{"path": "nope.txt", "content": "from-B"}, true)
+	if err != nil || res["ok"] != false || res["needs_human"] != true {
+		t.Fatalf("sess-B write_file in repoA = %v err %v, want refused", res, err)
+	}
+	errMsg, _ := res["error"].(string)
+	wantCmd := "handcium hands allow --session sess-B --cwd "
+	if !strings.Contains(errMsg, wantCmd) || !strings.Contains(errMsg, "--minutes 15 --write") {
+		t.Fatalf("refusal message = %q, want %q and --minutes 15 --write", errMsg, wantCmd)
+	}
+
+	// Session A in repoB is denied (cwd mismatch).
+	if grants := AllowGrants(ctxAInB); grants != nil {
+		t.Fatalf("AllowGrants(sess-A in repoB) = %v, want nil", grants)
+	}
+
+	// Empty session fails closed.
+	if grants := AllowGrants(ctxEmptySess); grants != nil {
+		t.Fatalf("AllowGrants(empty session) = %v, want nil", grants)
+	}
+}
+
+func TestConcurrentBoundMCPServersIsolateDirectories(t *testing.T) {
+	withMode(t, "safe")
+	dirA := t.TempDir()
+	dirB := t.TempDir()
+	allowPath := filepath.Join(t.TempDir(), "allow.json")
+	t.Setenv("HANDCIUM_ALLOW_PATH", allowPath)
+	t.Setenv("HANDCIUM_STATE_PATH", filepath.Join(t.TempDir(), "state.json"))
+
+	if err := os.WriteFile(filepath.Join(dirA, "id.txt"), []byte("project-A"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dirB, "id.txt"), []byte("project-B"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Grant run to both sessions for their respective dirs so we can also test run_command/Gate.
+	if code := AllowMain(context.Background(), []string{"--session", "sess-A", "--cwd", dirA, "--run"}); code != 0 {
+		t.Fatalf("AllowMain(sess-A) = %d", code)
+	}
+	if code := AllowMain(context.Background(), []string{"--session", "sess-B", "--cwd", dirB, "--run"}); code != 0 {
+		t.Fatalf("AllowMain(sess-B) = %d", code)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	startClient := func(sessionID, cwd string) *mcp.ClientSession {
+		t.Helper()
+		srv, err := NewServer(ServerConfig{SessionID: sessionID, CWD: cwd})
+		if err != nil {
+			t.Fatalf("NewServer(%s): %v", sessionID, err)
+		}
+		t1, t2 := mcp.NewInMemoryTransports()
+		if _, err := srv.Connect(ctx, t1, nil); err != nil {
+			t.Fatalf("srv.Connect(%s): %v", sessionID, err)
+		}
+		client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "0.1.0"}, nil)
+		cs, err := client.Connect(ctx, t2, nil)
+		if err != nil {
+			t.Fatalf("client.Connect(%s): %v", sessionID, err)
+		}
+		t.Cleanup(func() { _ = cs.Close() })
+		return cs
+	}
+
+	clientA := startClient("sess-A", dirA)
+	clientB := startClient("sess-B", dirB)
+
+	realA, _ := realPath(dirA)
+	realB, _ := realPath(dirB)
+
+	var wg sync.WaitGroup
+	for i := 0; i < 6; i++ {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			res, err := clientA.CallTool(ctx, &mcp.CallToolParams{
+				Name:      "read_file",
+				Arguments: map[string]any{"path": "id.txt"},
+			})
+			if err != nil || res.IsError {
+				t.Errorf("clientA read_file err=%v isError=%v", err, res != nil && res.IsError)
+				return
+			}
+			txt := res.Content[0].(*mcp.TextContent).Text
+			if !strings.Contains(txt, "project-A") || strings.Contains(txt, "project-B") {
+				t.Errorf("clientA read_file got %q, want project-A", txt)
+			}
+			// Cross-directory read must be refused.
+			cross, err := clientA.CallTool(ctx, &mcp.CallToolParams{
+				Name:      "read_file",
+				Arguments: map[string]any{"path": filepath.Join(dirB, "id.txt")},
+			})
+			if err != nil || !cross.IsError {
+				t.Errorf("clientA cross-dir read must fail: err=%v res=%+v", err, cross)
+			}
+			// run_command must execute in dirA.
+			runRes, err := clientA.CallTool(ctx, &mcp.CallToolParams{
+				Name:      "run_command",
+				Arguments: map[string]any{"command": "pwd"},
+			})
+			if err != nil || runRes.IsError {
+				t.Errorf("clientA pwd err=%v isError=%v", err, runRes != nil && runRes.IsError)
+				return
+			}
+			if !strings.Contains(runRes.Content[0].(*mcp.TextContent).Text, realA) {
+				t.Errorf("clientA pwd = %q, want %s", runRes.Content[0].(*mcp.TextContent).Text, realA)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			res, err := clientB.CallTool(ctx, &mcp.CallToolParams{
+				Name:      "read_file",
+				Arguments: map[string]any{"path": "id.txt"},
+			})
+			if err != nil || res.IsError {
+				t.Errorf("clientB read_file err=%v isError=%v", err, res != nil && res.IsError)
+				return
+			}
+			txt := res.Content[0].(*mcp.TextContent).Text
+			if !strings.Contains(txt, "project-B") || strings.Contains(txt, "project-A") {
+				t.Errorf("clientB read_file got %q, want project-B", txt)
+			}
+			// Gate must reject command referencing dirA from session B.
+			runRes, err := clientB.CallTool(ctx, &mcp.CallToolParams{
+				Name:      "run_command",
+				Arguments: map[string]any{"command": "cat " + filepath.Join(realA, "id.txt")},
+			})
+			if err != nil || !runRes.IsError {
+				t.Errorf("clientB cross-dir cat must be refused by Gate: err=%v res=%+v", err, runRes)
+			}
+			// run_command must execute in dirB.
+			pwdRes, err := clientB.CallTool(ctx, &mcp.CallToolParams{
+				Name:      "run_command",
+				Arguments: map[string]any{"command": "pwd"},
+			})
+			if err != nil || pwdRes.IsError {
+				t.Errorf("clientB pwd err=%v isError=%v", err, pwdRes != nil && pwdRes.IsError)
+				return
+			}
+			if !strings.Contains(pwdRes.Content[0].(*mcp.TextContent).Text, realB) {
+				t.Errorf("clientB pwd = %q, want %s", pwdRes.Content[0].(*mcp.TextContent).Text, realB)
+			}
+		}()
+	}
+	wg.Wait()
 }

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/jayptl-me/handcium/internal/sysutil"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -82,6 +83,65 @@ func TestPageLifecycleTools(t *testing.T) {
 			t.Fatalf("close_page(99) err = %q, want unknown pageId 99", errText)
 		}
 	})
+
+	t.Run("close_page cleans per-page uids, netIDs, consoleIDs, and current", func(t *testing.T) {
+		mb := newMockBridge(t)
+		mb.setTabs(
+			map[string]any{"tabId": 101, "title": "First", "url": "https://first.test"},
+			map[string]any{"tabId": 202, "title": "Second", "url": "https://second.test"},
+		)
+		mb.onCmd("close_tab", func(cmd map[string]any) map[string]any {
+			mb.setTabs(map[string]any{"tabId": 101, "title": "First", "url": "https://first.test"})
+			return map[string]any{"ok": true, "result": map[string]any{}}
+		})
+
+		s := newTestServer(t, mb)
+		cs := newTestMCPClient(t, s)
+		_ = callToolText(t, cs, "list_pages", nil)
+
+		// Select page 2 while attachedTab points to tab 101 (different tab).
+		cur := int64(2)
+		att := int64(101)
+		s.current = &cur
+		s.attachedTab = &att
+		s.uids["1_1"] = 11
+		s.uids["2_1"] = 21
+		s.uids["2_2"] = 22
+		s.netIDs[1] = []string{"req-1"}
+		s.netIDs[2] = []string{"req-2"}
+		s.consoleIDs[1] = []map[string]any{{"text": "c1"}}
+		s.consoleIDs[2] = []map[string]any{{"text": "c2"}}
+
+		_ = callToolText(t, cs, "close_page", map[string]any{"pageId": 2})
+
+		if s.current != nil {
+			t.Fatalf("s.current = %v, want nil after closing current page", *s.current)
+		}
+		if s.attachedTab == nil || *s.attachedTab != 101 {
+			t.Fatalf("s.attachedTab = %v, want 101 preserved", s.attachedTab)
+		}
+		if _, has := s.uids["2_1"]; has {
+			t.Fatalf("s.uids[2_1] was not deleted")
+		}
+		if _, has := s.uids["2_2"]; has {
+			t.Fatalf("s.uids[2_2] was not deleted")
+		}
+		if s.uids["1_1"] != 11 {
+			t.Fatalf("s.uids[1_1] = %v, want 11 preserved", s.uids["1_1"])
+		}
+		if _, has := s.netIDs[2]; has {
+			t.Fatalf("s.netIDs[2] was not deleted")
+		}
+		if len(s.netIDs[1]) != 1 {
+			t.Fatalf("s.netIDs[1] was unexpectedly modified: %v", s.netIDs[1])
+		}
+		if _, has := s.consoleIDs[2]; has {
+			t.Fatalf("s.consoleIDs[2] was not deleted")
+		}
+		if len(s.consoleIDs[1]) != 1 {
+			t.Fatalf("s.consoleIDs[1] was unexpectedly modified: %v", s.consoleIDs[1])
+		}
+	})
 }
 
 func TestNavigatePageTool(t *testing.T) {
@@ -138,7 +198,7 @@ func TestNavigatePageTool(t *testing.T) {
 		t.Fatalf("reload = %q", out)
 	}
 	reloads := mb.cdpCalls("Page.reload")
-	if len(reloads) != 1 || !truthy(reloads[0]["ignoreCache"]) {
+	if len(reloads) != 1 || !sysutil.StrictBool(reloads[0]["ignoreCache"]) {
 		t.Fatalf("Page.reload calls = %v, want ignoreCache=true", reloads)
 	}
 
@@ -169,7 +229,7 @@ func TestTakeSnapshotFilePath(t *testing.T) {
 	s := newTestServer(t, mb)
 	cs := newTestMCPClient(t, s)
 
-	dest := filepath.Join(t.TempDir(), "snap.txt")
+	dest := filepath.Join(s.fileRoot, "snap.txt")
 	out := callToolText(t, cs, "take_snapshot", map[string]any{
 		"pageId":   1,
 		"filePath": dest,
@@ -401,6 +461,22 @@ func TestEvaluateScriptTool(t *testing.T) {
 		t.Fatalf("eval expression = %v", evalCmds)
 	}
 
+	// Plain JSON objects are preserved intact (only single-key {"value": ...} is unwrapped)
+	mb.resetRequests()
+	_ = callToolText(t, cs, "evaluate_script", map[string]any{
+		"pageId":   1,
+		"function": "(a, b, c) => [a, b, c]",
+		"args": []any{
+			map[string]any{"foo": "bar"},
+			map[string]any{"value": 1, "extra": 2},
+			map[string]any{"value": 3},
+		},
+	})
+	evalCmds = mb.cmdsOfType("eval")
+	if len(evalCmds) != 1 || strAny(evalCmds[0]["expression"]) != `((a, b, c) => [a, b, c])(...[{"foo":"bar"},{"extra":2,"value":1},3])` {
+		t.Fatalf("plain object eval expression = %v", evalCmds)
+	}
+
 	// uid arg is refused before dispatch (unscoped CDP path).
 	if errText := callToolError(t, cs, "evaluate_script", map[string]any{
 		"pageId":   1,
@@ -411,7 +487,7 @@ func TestEvaluateScriptTool(t *testing.T) {
 	}
 
 	// filePath with plain args
-	dest := filepath.Join(t.TempDir(), "eval.json")
+	dest := filepath.Join(s.fileRoot, "eval.json")
 	out = callToolText(t, cs, "evaluate_script", map[string]any{
 		"pageId":   1,
 		"function": "(a) => a + 1",
@@ -506,7 +582,7 @@ func TestTakeScreenshotTool(t *testing.T) {
 
 	// 3. uid + filePath -> verified element identity on the command
 	mb.resetRequests()
-	dest := filepath.Join(t.TempDir(), "elem.png")
+	dest := filepath.Join(s.fileRoot, "elem.png")
 	out := callToolText(t, cs, "take_screenshot", map[string]any{
 		"pageId":   1,
 		"uid":      "1_1",
@@ -537,4 +613,90 @@ func TestTakeScreenshotTool(t *testing.T) {
 	if errText := callToolError(t, cs, "take_screenshot", map[string]any{"pageId": 1}); !strings.Contains(errText, "unconfirmed or oversized screenshot") {
 		t.Fatalf("empty image data err = %q", errText)
 	}
+
+	// 5. invalid base64 image data error
+	mb.onCmd("screenshot", func(cmd map[string]any) map[string]any {
+		return map[string]any{
+			"ok": true,
+			"result": map[string]any{
+				"base64": "!!!not-valid-base64!!!",
+				"format": "png",
+			},
+		}
+	})
+	if errText := callToolError(t, cs, "take_screenshot", map[string]any{"pageId": 1}); !strings.Contains(errText, "invalid screenshot data") {
+		t.Fatalf("invalid base64 err = %q, want invalid screenshot data", errText)
+	}
+}
+func TestValidateWebURLAndNavigationSchemeGuards(t *testing.T) {
+	disallowed := []string{
+		"file:///etc/passwd",
+		"javascript:alert(1)",
+		"data:text/html,<h1>hi</h1>",
+		"chrome://settings/",
+		"chrome-extension://abcdefghijklmnop/shell.html",
+		"about:blank",
+		"about:srcdoc",
+		"ftp://example.com/file.txt",
+		"http://",
+		"https:///no-host",
+		"http://:8080/path",
+		"not a url",
+		"",
+		"   ",
+	}
+
+	t.Run("validateWebURL accepts http and https with host", func(t *testing.T) {
+		for _, raw := range []string{
+			"http://127.0.0.1:9777/health",
+			"https://example.com/path?q=1#top",
+			"  HTTPS://EXAMPLE.COM/  ",
+		} {
+			got, err := validateWebURL(raw)
+			if err != nil {
+				t.Fatalf("validateWebURL(%q) unexpected error: %v", raw, err)
+			}
+			if got == "" {
+				t.Fatalf("validateWebURL(%q) returned empty string", raw)
+			}
+		}
+	})
+
+	t.Run("new_page rejects disallowed schemes before calling bridge", func(t *testing.T) {
+		mb := newMockBridge(t)
+		s := newTestServer(t, mb)
+		cs := newTestMCPClient(t, s)
+
+		for _, bad := range disallowed {
+			mb.resetRequests()
+			errText := callToolError(t, cs, "new_page", map[string]any{"url": bad})
+			if errText == "" {
+				t.Fatalf("new_page(%q) expected error, got none", bad)
+			}
+			if reqs := mb.requests(); len(reqs) != 0 {
+				t.Fatalf("new_page(%q) sent %d bridge requests, want 0: %+v", bad, len(reqs), reqs)
+			}
+		}
+	})
+
+	t.Run("navigate_page rejects disallowed schemes before calling bridge", func(t *testing.T) {
+		mb := newMockBridge(t)
+		s := newTestServer(t, mb)
+		cs := newTestMCPClient(t, s)
+
+		for _, bad := range disallowed {
+			mb.resetRequests()
+			errText := callToolError(t, cs, "navigate_page", map[string]any{
+				"pageId": 1,
+				"type":   "url",
+				"url":    bad,
+			})
+			if errText == "" {
+				t.Fatalf("navigate_page(%q) expected error, got none", bad)
+			}
+			if reqs := mb.requests(); len(reqs) != 0 {
+				t.Fatalf("navigate_page(%q) sent %d bridge requests, want 0: %+v", bad, len(reqs), reqs)
+			}
+		}
+	})
 }

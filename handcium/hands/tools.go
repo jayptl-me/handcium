@@ -2,16 +2,17 @@ package hands
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
+	"flag"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -40,14 +41,6 @@ type LanesIface interface {
 
 // LanesImpl is nil until core wires its lanes.
 var LanesImpl LanesIface
-
-func randHex(n int) string {
-	b := make([]byte, n)
-	if _, err := rand.Read(b); err != nil {
-		return fmt.Sprintf("%d", time.Now().UnixNano())
-	}
-	return hex.EncodeToString(b)
-}
 
 func argStr(args map[string]any, key string) string {
 	if s, ok := args[key].(string); ok {
@@ -254,15 +247,16 @@ func RunOnce(ctx context.Context, argvOrShell string, timeoutS float64, shell bo
 	cmd.Env = ChildEnv()
 	cmd.Stdin = nil
 	sysutil.DetachProcess(cmd)
-	outPath := filepath.Join(os.TempDir(), fmt.Sprintf("dia-hands-%s.log", randHex(4)))
-	out, err := os.Create(outPath)
+	out, err := os.CreateTemp("", "dia-hands-*.log")
 	if err != nil {
 		return map[string]any{"ok": false, "error": err.Error()}
 	}
+	outPath := out.Name()
 	cmd.Stdout = out
 	cmd.Stderr = out
 	if err := cmd.Start(); err != nil {
 		out.Close()
+		_ = os.Remove(outPath)
 		return map[string]any{"ok": false, "error": err.Error()}
 	}
 	doneCh := make(chan struct{})
@@ -283,7 +277,7 @@ func RunOnce(ctx context.Context, argvOrShell string, timeoutS float64, shell bo
 			code := cmd.ProcessState.ExitCode()
 			return map[string]any{"ok": code == 0, "exit_code": code, "output": Clip(string(data))}
 		case <-deadline.C:
-			jobID := "job_" + randHex(5)
+			jobID := sysutil.RandID("job_", 5)
 			j := &job{cmd: cmd, path: outPath, started: time.Now(), doneCh: doneCh}
 			jobs.Lock()
 			jobs.m[jobID] = j
@@ -313,7 +307,7 @@ func RunOnce(ctx context.Context, argvOrShell string, timeoutS float64, shell bo
 		case <-ctx.Done():
 			// The caller gave up; the job keeps running detached, as in
 			// Python where the process owns it. Report it as a job.
-			jobID := "job_" + randHex(5)
+			jobID := sysutil.RandID("job_", 5)
 			j := &job{cmd: cmd, path: outPath, started: time.Now(), doneCh: doneCh}
 			jobs.Lock()
 			jobs.m[jobID] = j
@@ -463,18 +457,25 @@ func AskT3(ctx context.Context, what, detail string) (map[string]any, error) {
 }
 
 func GitStatus(ctx context.Context) map[string]any {
-	return RunOnce(ctx, "git status --short --branch", 20, true, nil)
+	return RunOnce(ctx, "git", 20, false, []string{"status", "--short", "--branch"})
 }
 
 func GitDiff(ctx context.Context, path string, staged bool) map[string]any {
-	cmd := "git diff"
+	args := []string{"diff"}
 	if staged {
-		cmd += " --cached"
+		args = append(args, "--cached")
 	}
 	if path != "" {
-		cmd += " -- " + path
+		if strings.ContainsAny(path, ";|&$`<>\n\r") {
+			return map[string]any{"ok": false, "error": fmt.Sprintf("invalid path for git diff: %q", path)}
+		}
+		full, err := Resolve(ctx, path)
+		if err != nil {
+			return map[string]any{"ok": false, "error": err.Error()}
+		}
+		args = append(args, "--", full)
 	}
-	return RunOnce(ctx, cmd, 30, true, nil)
+	return RunOnce(ctx, "git", 30, false, args)
 }
 
 func GitLog(ctx context.Context, limit int) map[string]any {
@@ -484,7 +485,7 @@ func GitLog(ctx context.Context, limit int) map[string]any {
 	if limit > 100 {
 		limit = 100
 	}
-	return RunOnce(ctx, fmt.Sprintf("git log --oneline -n %d", limit), 20, true, nil)
+	return RunOnce(ctx, "git", 20, false, []string{"log", "--oneline", "-n", strconv.Itoa(limit)})
 }
 
 // ---- skills -----------------------------------------------------------------
@@ -543,7 +544,7 @@ func ReadSkill(name string, maxChars int) (map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if full != root && !strings.HasPrefix(full, root+string(filepath.Separator)) {
+	if !isWithin(root, full) {
 		return nil, fmt.Errorf("that path is outside the skills folder")
 	}
 	path := filepath.Join(full, "SKILL.md")
@@ -721,7 +722,7 @@ func StepForYou(ctx context.Context, command, folder, expect, why string) (map[s
 	if err != nil {
 		return nil, err
 	}
-	ident := time.Now().Format("20060102-150405") + "-" + randHex(3)
+	ident := time.Now().Format("20060102-150405") + "-" + sysutil.RandHex(3)
 	record := map[string]any{
 		"id": ident, "at": time.Now().Format("2006-01-02T15:04:05"), "cwd": wd,
 		"command": command, "folder": folder, "expect": expect,
@@ -770,7 +771,7 @@ func StepDone(stepID, result string, failed bool) map[string]any {
 		return map[string]any{"ok": false, "error": fmt.Sprintf("step %q is a symlink and cannot be marked", stepID)}
 	}
 	path, err := realPath(candidate)
-	if err != nil || path == baseDir || !strings.HasPrefix(path, baseDir+string(filepath.Separator)) {
+	if err != nil || path == baseDir || !isWithin(baseDir, path) {
 		return map[string]any{"ok": false, "error": fmt.Sprintf("step %q resolves outside the steps folder", stepID)}
 	}
 	data, err := os.ReadFile(path)
@@ -871,9 +872,17 @@ func CallTool(ctx context.Context, name string, args map[string]any, viaTunnel b
 				flag = "--run"
 			}
 			logLine(fmt.Sprintf("tunnel %s refused: no fresh %s grant", name, need))
+			sess := ctxSession(ctx)
+			if sess == "" {
+				sess = "<id>"
+			}
+			dir, derr := WorkingDir(ctx)
+			if derr != nil || dir == "" {
+				dir = "<dir>"
+			}
 			return map[string]any{
 				"ok": false, "needs_human": true, "tool": name,
-				"error": fmt.Sprintf("the ChatGPT tunnel may not %s without a fresh grant from Jay. He runs, on this Mac: python3 hands.py allow --minutes 15 %s - and this call works until it expires. Nothing was written or run.", what, flag),
+				"error": fmt.Sprintf("the ChatGPT tunnel may not %s without a fresh grant from Jay. He runs, on this Mac: handcium hands allow --session %s --cwd %s --minutes 15 %s - and this call works until it expires. Nothing was written or run.", what, sess, dir, flag),
 			}, nil
 		}
 	}
@@ -958,42 +967,97 @@ func dispatch(ctx context.Context, name string, args map[string]any) (map[string
 	return nil, fmt.Errorf("unknown tool %q", name)
 }
 
-// AllowMain is `hands allow --minutes 15 [--write] [--run]`: leave a fresh
-// tunnel grant for the session folder, expiring after the given minutes.
+var allowMu sync.Mutex
+
+// AllowMain is `hands allow --session <id> --cwd <dir> --minutes 15 [--write] [--run]`:
+// leave a fresh session-scoped tunnel grant for the bound session and folder,
+// expiring after the given minutes.
 func AllowMain(ctx context.Context, argv []string) int {
-	minutes := 15.0
-	allow := []string{}
-	for i, arg := range argv {
-		switch arg {
-		case "--minutes":
-			if i+1 < len(argv) {
-				fmt.Sscanf(argv[i+1], "%g", &minutes)
-			}
-		case "--write":
-			allow = append(allow, "write")
-		case "--run":
-			allow = append(allow, "run")
-		}
-	}
-	if len(allow) == 0 {
-		allow = []string{"write", "run"}
-	}
-	root, err := WorkingDir(ctx)
-	if err != nil {
-		fmt.Printf("cannot grant: %s\n", err)
+	fs := flag.NewFlagSet("allow", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	var (
+		sessionID string
+		cwd       string
+		minutes   float64
+		wantWrite bool
+		wantRun   bool
+	)
+	fs.StringVar(&sessionID, "session", "", "session ID to grant access to")
+	fs.StringVar(&cwd, "cwd", "", "project directory to grant access to")
+	fs.Float64Var(&minutes, "minutes", 15.0, "grant duration in minutes")
+	fs.BoolVar(&wantWrite, "write", false, "grant write access")
+	fs.BoolVar(&wantRun, "run", false, "grant run access")
+	if err := fs.Parse(argv); err != nil {
+		fmt.Fprintf(os.Stderr, "cannot grant: %v\nusage: handcium hands allow --session <id> --cwd <dir> [--minutes 15] [--write] [--run]\n", err)
 		return 2
 	}
-	_ = os.MkdirAll(filepath.Dir(AllowPath()), 0o700)
-	_ = os.Chmod(filepath.Dir(AllowPath()), 0o700)
+	if fs.NArg() > 0 {
+		fmt.Fprintf(os.Stderr, "cannot grant: unexpected arguments: %s\nusage: handcium hands allow --session <id> --cwd <dir> [--minutes 15] [--write] [--run]\n", strings.Join(fs.Args(), " "))
+		return 2
+	}
+	if strings.TrimSpace(sessionID) == "" {
+		sessionID = os.Getenv("HANDCIUM_SESSION_ID")
+	}
+	if strings.TrimSpace(cwd) == "" {
+		cwd = os.Getenv("HANDCIUM_CWD")
+	}
+	cfg, err := ResolveServerConfig(sessionID, cwd)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "cannot grant: %v\n", err)
+		return 2
+	}
+	allow := []string{}
+	if wantWrite {
+		allow = append(allow, "write")
+	}
+	if wantRun {
+		allow = append(allow, "run")
+	}
+	if len(allow) == 0 {
+		allow = []string{"run", "write"}
+	} else {
+		sort.Strings(allow)
+	}
 	if minutes < 1 {
 		minutes = 1
 	}
-	expires := float64(time.Now().UnixMilli())/1000.0 + float64(minutes)*60
-	sort.Strings(allow)
-	data, _ := json.Marshal(map[string]any{"cwd": root, "expires": expires, "allow": allow})
-	_ = os.WriteFile(AllowPath(), data, 0o600)
-	fmt.Printf("granted %v for %s until %s\n", allow, root,
+
+	allowPath := AllowPath()
+	if err := os.MkdirAll(filepath.Dir(allowPath), 0o700); err != nil {
+		fmt.Fprintf(os.Stderr, "cannot grant: %v\n", err)
+		return 1
+	}
+
+	now := float64(time.Now().UnixMilli()) / 1000.0
+	expires := now + minutes*60
+
+	allowMu.Lock()
+	table := readAllowTable(allowPath)
+	for id, g := range table {
+		if g.Expires < now || strings.TrimSpace(g.CWD) == "" {
+			delete(table, id)
+		}
+	}
+	table[cfg.SessionID] = allowGrant{
+		CWD:     cfg.CWD,
+		Expires: expires,
+		Allow:   allow,
+	}
+	data, err := json.MarshalIndent(table, "", " ")
+	if err != nil {
+		allowMu.Unlock()
+		fmt.Fprintf(os.Stderr, "cannot grant: %v\n", err)
+		return 1
+	}
+	err = sysutil.WriteFileAtomic(allowPath, data, 0o600)
+	allowMu.Unlock()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "cannot grant: %v\n", err)
+		return 1
+	}
+
+	fmt.Printf("granted %v for session %s in %s until %s\n", allow, cfg.SessionID, cfg.CWD,
 		time.Unix(int64(expires), 0).UTC().Format("2006-01-02T15:04:05Z"))
-	fmt.Printf("the ChatGPT tunnel reads it from %s\n", AllowPath())
+	fmt.Printf("the ChatGPT tunnel reads it from %s\n", allowPath)
 	return 0
 }
