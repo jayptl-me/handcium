@@ -21,6 +21,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/jayptl-me/handcium/internal/envcompat"
 	"github.com/jayptl-me/handcium/internal/sysutil"
 	"mvdan.cc/sh/v3/syntax"
 )
@@ -39,11 +40,12 @@ const (
 
 var phoneSent atomic.Int64
 
-// Mode is DIA_HANDS_MODE: safe (read-only verbs), trusted, or dangerous.
+// Mode is HANDCIUM_HANDS_MODE (legacy DIA_HANDS_MODE): safe (read-only
+// verbs), trusted, or dangerous.
 var Mode = envMode()
 
 func envMode() string {
-	m := strings.ToLower(strings.TrimSpace(os.Getenv("DIA_HANDS_MODE")))
+	m := strings.ToLower(strings.TrimSpace(envcompat.Get("HANDS_MODE")))
 	if m == "" {
 		return "safe"
 	}
@@ -168,8 +170,8 @@ func ctxSession(ctx context.Context) string {
 	return ""
 }
 
-// WorkingDir is this thread's folder when one was set, else the value the
-// agent records in state.json.
+// WorkingDir is this thread's bound folder, or an explicit error if no
+// directory is bound to the context or process.
 func WorkingDir(ctx context.Context) (string, error) {
 	if cwd := sessionFrom(ctx).CWD; cwd != "" {
 		return cwd, nil
@@ -177,31 +179,7 @@ func WorkingDir(ctx context.Context) (string, error) {
 	if v := fallbackCWD.Load(); v != nil && v.(string) != "" {
 		return v.(string), nil
 	}
-	data, err := os.ReadFile(StatePath())
-	if err != nil {
-		if os.IsNotExist(err) {
-			return "", fmt.Errorf("no state.json yet: send one message in the T3 thread first, so the agent can record which project this is")
-		}
-		return "", err
-	}
-	var st struct {
-		Hands struct {
-			CWD string `json:"cwd"`
-		} `json:"hands"`
-	}
-	if err := json.Unmarshal(data, &st); err != nil {
-		return "", fmt.Errorf("state.json could not be read (%v)", err)
-	}
-	cwd := st.Hands.CWD
-	if cwd == "" {
-		return "", fmt.Errorf("state.json has no usable cwd (%q)", cwd)
-	}
-	if r, err := realPath(cwd); err == nil {
-		if s, err := os.Stat(r); err == nil && s.IsDir() {
-			return r, nil
-		}
-	}
-	return "", fmt.Errorf("state.json has no usable cwd (%q)", cwd)
+	return "", fmt.Errorf("no working directory bound for this session: pass --session and --cwd (or set HANDCIUM_SESSION_ID and HANDCIUM_CWD)")
 }
 
 // realPath is os.path.realpath: symlinks resolved for the existing prefix,
@@ -243,6 +221,16 @@ type OutsideFolder struct{ Msg string }
 
 func (e *OutsideFolder) Error() string { return e.Msg }
 
+// isWithin reports whether child is equal to or inside parent. Both paths
+// must be cleaned absolute paths.
+func isWithin(parent, child string) bool {
+	rel, err := filepath.Rel(parent, child)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+}
+
 // Resolve is a path inside the session directory, or a loud refusal.
 func Resolve(ctx context.Context, path string) (string, error) {
 	root, err := WorkingDir(ctx)
@@ -262,7 +250,7 @@ func Resolve(ctx context.Context, path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if real != root && !strings.HasPrefix(real, root+string(filepath.Separator)) {
+	if !isWithin(root, real) {
 		return "", &OutsideFolder{Msg: fmt.Sprintf("%q is outside the session directory %s", path, root)}
 	}
 	return real, nil
@@ -308,14 +296,21 @@ func relatedRowFor(ctx context.Context) *relatedRow {
 	return &row
 }
 
-func saveRelated(session, cwd string, folders []string) {
+func saveRelated(session, cwd string, folders []string) error {
+	if session == "" {
+		return nil
+	}
 	t := relatedTable()
 	t[session] = relatedRow{CWD: cwd, Folders: folders, At: float64(time.Now().UnixMicro()) / 1e6}
+	target := relatedPath()
+	if err := os.MkdirAll(filepath.Dir(target), 0o750); err != nil {
+		return err
+	}
 	data, err := json.MarshalIndent(t, "", " ")
 	if err != nil {
-		return
+		return err
 	}
-	_ = sysutil.WriteFileAtomic(relatedPath(), data, 0o644)
+	return sysutil.WriteFileAtomic(target, data, 0o644)
 }
 
 // RelatedFolders is the extra roots this thread may read.
@@ -353,11 +348,11 @@ func ResolveRead(ctx context.Context, path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if real == root || strings.HasPrefix(real, root+string(filepath.Separator)) {
+	if isWithin(root, real) {
 		return real, nil
 	}
 	for _, folder := range RelatedFolders(ctx) {
-		if real == folder || strings.HasPrefix(real, folder+string(filepath.Separator)) {
+		if isWithin(folder, real) {
 			return real, nil
 		}
 	}
@@ -369,6 +364,10 @@ func ResolveRead(ctx context.Context, path string) (string, error) {
 func AddRelatedFolder(ctx context.Context, path, why string) map[string]any {
 	raw := strings.TrimSpace(path)
 	fail := func(msg string) map[string]any { return map[string]any{"ok": false, "error": msg} }
+	session := ctxSession(ctx)
+	if session == "" {
+		return fail("no session bound for this context")
+	}
 	if raw == "" {
 		return fail("name the folder to add in `path`")
 	}
@@ -384,13 +383,12 @@ func AddRelatedFolder(ctx context.Context, path, why string) map[string]any {
 		return fail(err.Error())
 	}
 	root, _ = realPath(root)
-	sep := string(filepath.Separator)
 	switch {
 	case full == root:
 		return fail("that is the project folder itself, which is already readable; related folders are the places that are not")
-	case strings.HasPrefix(full, root+sep):
+	case isWithin(root, full):
 		return fail(fmt.Sprintf("%s is inside the project folder, so it is already readable and needs no entry", raw))
-	case root == full || strings.HasPrefix(root, full+sep):
+	case isWithin(full, root):
 		return fail(fmt.Sprintf("%s contains the project folder, so adding it would make everything under it readable. Name the folder you actually need", raw))
 	}
 	folders := RelatedFolders(ctx)
@@ -403,13 +401,19 @@ func AddRelatedFolder(ctx context.Context, path, why string) map[string]any {
 		return fail(fmt.Sprintf("already %d related folders; drop one before adding another", RelatedMax))
 	}
 	folders = append(folders, full)
-	saveRelated(ctxSession(ctx), root, folders)
+	if err := saveRelated(session, root, folders); err != nil {
+		return fail(fmt.Sprintf("could not save related folders: %v", err))
+	}
 	logLine("related: +" + full)
 	return map[string]any{"ok": true, "path": full, "why": sysutil.TruncateRunes(why, 200), "folders": folders, "read_only": true}
 }
 
 // DropRelatedFolder removes one related folder from this thread.
 func DropRelatedFolder(ctx context.Context, path string) map[string]any {
+	session := ctxSession(ctx)
+	if session == "" {
+		return map[string]any{"ok": false, "error": "no session bound for this context"}
+	}
 	raw := strings.TrimSpace(path)
 	if raw == "" {
 		return map[string]any{"ok": false, "error": "name the folder to drop in `path`"}
@@ -436,7 +440,9 @@ func DropRelatedFolder(ctx context.Context, path string) map[string]any {
 		return map[string]any{"ok": false, "error": err.Error()}
 	}
 	root, _ = realPath(root)
-	saveRelated(ctxSession(ctx), root, kept)
+	if err := saveRelated(ctxSession(ctx), root, kept); err != nil {
+		return map[string]any{"ok": false, "error": fmt.Sprintf("could not save related folders: %v", err)}
+	}
 	logLine("related: -" + full)
 	return map[string]any{"ok": true, "path": full, "folders": kept}
 }
@@ -451,30 +457,60 @@ func Related(ctx context.Context) map[string]any {
 	return map[string]any{"ok": true, "project": root, "folders": RelatedFolders(ctx), "read_only": true, "max": RelatedMax}
 }
 
-// AllowGrants is what a fresh tunnel grant unlocks, or nothing. Fails
-// closed: missing, unreadable, expired or other-folder grants grant nil.
-func AllowGrants(ctx context.Context) map[string]bool {
-	data, err := os.ReadFile(AllowPath())
+type allowGrant struct {
+	CWD     string   `json:"cwd"`
+	Expires float64  `json:"expires"`
+	Allow   []string `json:"allow"`
+}
+
+func readAllowTable(path string) map[string]allowGrant {
+	root, err := os.OpenRoot(filepath.Dir(path))
 	if err != nil {
+		return map[string]allowGrant{}
+	}
+	defer root.Close()
+	data, err := root.ReadFile(filepath.Base(path))
+	if err != nil {
+		return map[string]allowGrant{}
+	}
+	var table map[string]allowGrant
+	if json.Unmarshal(data, &table) != nil || table == nil {
+		return map[string]allowGrant{}
+	}
+	return table
+}
+
+// AllowGrants is what a fresh tunnel grant unlocks for the bound session and
+// working directory, or nothing. Fails closed: empty session, missing,
+// unreadable, expired, or other-folder grants grant nil.
+func AllowGrants(ctx context.Context) map[string]bool {
+	session := ctxSession(ctx)
+	if session == "" {
 		return nil
 	}
-	var g struct {
-		CWD     string   `json:"cwd"`
-		Expires float64  `json:"expires"`
-		Allow   []string `json:"allow"`
-	}
-	if json.Unmarshal(data, &g) != nil {
+	table := readAllowTable(AllowPath())
+	g, ok := table[session]
+	if !ok {
 		return nil
 	}
 	if g.Expires < float64(time.Now().UnixMicro())/1e6 {
 		return nil
 	}
-	named, _ := realPath(g.CWD)
+	if strings.TrimSpace(g.CWD) == "" {
+		return nil
+	}
+	named, err := realPath(g.CWD)
+	if err != nil {
+		return nil
+	}
 	root, err := WorkingDir(ctx)
 	if err != nil {
 		return nil
 	}
-	root, _ = realPath(root)
+	root, err = realPath(root)
+	if err != nil {
+		return nil
+	}
 	if named != root {
 		return nil
 	}
@@ -513,9 +549,8 @@ func InBuildFolder(ctx context.Context, path string) bool {
 	if err != nil {
 		return false
 	}
-	sep := string(filepath.Separator)
 	for _, root := range buildRoots(ctx) {
-		if full == root || strings.HasPrefix(full, root+sep) {
+		if isWithin(root, full) {
 			return true
 		}
 	}
@@ -570,7 +605,7 @@ func commandStaysHere(ctx context.Context, command string) bool {
 		if verb == "cd" || verb == "pushd" || verb == "popd" {
 			return false
 		}
-		if strings.HasPrefix(rawVerb, "~") || strings.Contains(rawVerb, "..") {
+		if strings.HasPrefix(rawVerb, "/") || strings.HasPrefix(rawVerb, "~") || strings.Contains(rawVerb, "..") {
 			return false
 		}
 		for _, w := range cmd.Args[1:] {
@@ -619,7 +654,10 @@ var keepNames = map[string]bool{
 }
 
 // ChildEnv is the environment a command runs in: harmless names kept, live
-// credentials and DIA_* dropped.
+// credentials dropped, and this product's own variables dropped under either
+// prefix — HANDCIUM_* today and the legacy DIA_* — so a child never inherits
+// them by accident. A child that genuinely needs one gets it from its own
+// explicit env, which mcpclient layers on top.
 func ChildEnv() []string {
 	env := []string{}
 	for _, kv := range os.Environ() {
@@ -627,7 +665,9 @@ func ChildEnv() []string {
 		switch {
 		case keepNames[name] || strings.HasPrefix(name, "LC_") || strings.HasPrefix(name, "XDG_"):
 			env = append(env, kv)
-		case secretName.MatchString(name) || strings.HasPrefix(name, "DIA_"):
+		case secretName.MatchString(name) ||
+			strings.HasPrefix(name, envcompat.Prefix) ||
+			strings.HasPrefix(name, envcompat.LegacyPrefix):
 			continue
 		default:
 			env = append(env, kv)
@@ -1158,6 +1198,10 @@ func extractPathCandidates(verb string, args []parsedWord) []string {
 		if strings.HasPrefix(w, "-") {
 			if _, rhs, ok := strings.Cut(w, "="); ok && looksLikePath(rhs) {
 				paths = append(paths, rhs)
+			} else if len(w) > 2 && w[1] != '-' {
+				if rest := w[2:]; looksLikePath(rest) {
+					paths = append(paths, rest)
+				}
 			}
 			continue
 		}

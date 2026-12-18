@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -253,5 +254,153 @@ func TestArmRegistersOnce(t *testing.T) {
 	RunExit()
 	if calls != 1 {
 		t.Fatalf("repeated shutdown dispatched %d releases", calls)
+	}
+}
+
+func TestExitPayloadDefaultTimeout(t *testing.T) {
+	got := ExitPayload("abc123def456")
+	want := map[string]any{
+		"cmd":     ScopedCommand(map[string]any{"type": "release", "agent": "abc123def456"}),
+		"timeout": ExitTimeoutSeconds,
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("ExitPayload() = %#v, want %#v", got, want)
+	}
+}
+
+func TestArmRejectsNilWithoutLockout(t *testing.T) {
+	ResetForTest()
+	t.Cleanup(ResetForTest)
+
+	registered := 0
+	if Arm(nil, func(func()) { registered++ }) {
+		t.Fatal("Arm(nil, register) returned true, want false")
+	}
+	if ArmExit(nil) {
+		t.Fatal("ArmExit(nil) returned true, want false")
+	}
+	if registered != 0 {
+		t.Fatalf("register was called %d times for nil fn, want 0", registered)
+	}
+	if Armed() {
+		t.Fatal("Armed() = true after nil Arm/ArmExit, want false")
+	}
+
+	var calls atomic.Int32
+	if !ArmExit(func() { calls.Add(1) }) {
+		t.Fatal("ArmExit(valid) returned false after nil rejection, want true")
+	}
+	if !Armed() {
+		t.Fatal("Armed() = false after valid ArmExit, want true")
+	}
+	RunExit()
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("exit callback ran %d times, want 1", got)
+	}
+}
+
+func TestArmReentrantRegisterDoesNotDeadlock(t *testing.T) {
+	ResetForTest()
+	t.Cleanup(ResetForTest)
+
+	var calls atomic.Int32
+	done := make(chan struct{})
+	var (
+		sawArmed     bool
+		nestedArmRes bool
+		armRes       bool
+	)
+	go func() {
+		defer close(done)
+		armRes = Arm(func() { calls.Add(1) }, func(func()) {
+			sawArmed = Armed()
+			nestedArmRes = Arm(func() {}, nil)
+			RunExit()
+		})
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("Arm deadlocked when register called back into Armed/Arm/RunExit")
+	}
+
+	if !armRes {
+		t.Fatal("outer Arm returned false, want true")
+	}
+	if !sawArmed {
+		t.Fatal("Armed() inside register returned false, want true")
+	}
+	if nestedArmRes {
+		t.Fatal("nested Arm inside register returned true, want false")
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("RunExit inside register ran callback %d times, want 1", got)
+	}
+}
+
+func TestRunExitRunsOnceSequentiallyAndConcurrently(t *testing.T) {
+	t.Run("sequential", func(t *testing.T) {
+		ResetForTest()
+		t.Cleanup(ResetForTest)
+
+		var calls atomic.Int32
+		if !ArmExit(func() { calls.Add(1) }) {
+			t.Fatal("ArmExit returned false")
+		}
+		RunExit()
+		RunExit()
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("sequential RunExit ran callback %d times, want 1", got)
+		}
+	})
+
+	t.Run("concurrent", func(t *testing.T) {
+		ResetForTest()
+		t.Cleanup(ResetForTest)
+
+		var calls atomic.Int32
+		if !ArmExit(func() { calls.Add(1) }) {
+			t.Fatal("ArmExit returned false")
+		}
+		const workers = 32
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for i := 0; i < workers; i++ {
+			go func() {
+				defer wg.Done()
+				<-start
+				RunExit()
+			}()
+		}
+		close(start)
+		wg.Wait()
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("concurrent RunExit ran callback %d times, want 1", got)
+		}
+	})
+}
+
+func TestRunExitUnarmedAndPanicRecovery(t *testing.T) {
+	ResetForTest()
+	t.Cleanup(ResetForTest)
+
+	// Unarmed RunExit is a safe no-op.
+	RunExit()
+
+	var calls atomic.Int32
+	if !ArmExit(func() {
+		calls.Add(1)
+		panic("boom")
+	}) {
+		t.Fatal("ArmExit returned false")
+	}
+
+	// Panic must not escape RunExit, and repeated calls must not re-run it.
+	RunExit()
+	RunExit()
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("panicking callback ran %d times, want 1", got)
 	}
 }

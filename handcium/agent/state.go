@@ -3,10 +3,12 @@ package agent
 import (
 	"encoding/json"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/jayptl-me/handcium/internal/envcompat"
 	"github.com/jayptl-me/handcium/internal/sysutil"
 )
 
@@ -41,15 +43,18 @@ func (s *Server) loadState() map[string]any {
 
 func (s *Server) saveState(state map[string]any) {
 	path := s.statePath()
+	if dir := filepath.Dir(path); dir != "" && dir != "." {
+		_ = os.MkdirAll(dir, 0o700)
+	}
 	if existing, err := os.ReadFile(path); err == nil {
-		_ = os.WriteFile(path+".bak", existing, 0o644)
+		_ = sysutil.WriteFileAtomic(path+".bak", existing, 0o600)
 	}
 	data, err := json.MarshalIndent(state, "", " ")
 	if err != nil {
 		s.logf("could not write state.json: %v", err)
 		return
 	}
-	if err := sysutil.WriteFileAtomic(path, data, 0o644); err != nil {
+	if err := sysutil.WriteFileAtomic(path, data, 0o600); err != nil {
 		s.logf("could not write state.json: %v", err)
 	}
 }
@@ -67,7 +72,10 @@ func (s *Server) mutateState(change func(state map[string]any)) map[string]any {
 }
 
 func (s *Server) mutateStateLocked(change func(state map[string]any)) map[string]any {
-	if f, err := os.OpenFile(s.statePath()+".lock", os.O_CREATE|os.O_RDWR, 0o644); err == nil {
+	if dir := filepath.Dir(s.statePath()); dir != "" && dir != "." {
+		_ = os.MkdirAll(dir, 0o700)
+	}
+	if f, err := os.OpenFile(s.statePath()+".lock", os.O_CREATE|os.O_RDWR, 0o600); err == nil {
 		lockFile(f)
 		defer func() {
 			unlockFile(f)
@@ -159,7 +167,7 @@ func nowUnix() float64 { return float64(time.Now().UnixMicro()) / 1e6 }
 
 const (
 	ProtocolVersion = 2
-	AgentName       = "dia-agent"
+	AgentName       = "handcium"
 	AgentTitle      = "HANDCIUM"
 	AgentVersion    = "0.0.3"
 	TurnLimitS      = 900.0
@@ -262,14 +270,6 @@ func (s *Server) modelKnown(site, slug string) bool {
 	return false
 }
 
-func (s *Server) modelValues(site string) []string {
-	out := []string{}
-	for _, m := range s.catalogFor(site) {
-		out = append(out, m.Slug)
-	}
-	return out
-}
-
 func (s *Server) sessionValue(entry map[string]any, site string) string {
 	v := strField(entry, "model")
 	if v == "" {
@@ -284,8 +284,13 @@ func (s *Server) sessionValue(entry map[string]any, site string) string {
 // currentModel is the session's chosen slug if set, else the stored
 // entry's, else the site default.
 func (s *Server) currentModel(sess *Session, site string) string {
-	if sess != nil && sess.Model != "" {
-		return sess.Model
+	if sess != nil {
+		s.mu.Lock()
+		model := sess.Model
+		s.mu.Unlock()
+		if model != "" {
+			return model
+		}
 	}
 	var entry map[string]any
 	if sess != nil {
@@ -449,7 +454,7 @@ func (s *Server) effortValue(sessionID string, entry map[string]any) string {
 }
 
 // SessionSite is the site this session drives: its stored site, else the
-// DIA_SITE env default, else chatgpt.
+// HANDCIUM_SITE env default (legacy DIA_SITE), else chatgpt.
 func (s *Server) SessionSite(sessionID string, entry map[string]any) string {
 	candidate := strField(entry, "site")
 	if candidate == "" {
@@ -460,7 +465,7 @@ func (s *Server) SessionSite(sessionID string, entry map[string]any) string {
 		s.mu.Unlock()
 	}
 	if candidate == "" {
-		candidate = strings.TrimSpace(os.Getenv("DIA_SITE"))
+		candidate = strings.TrimSpace(envcompat.Get("SITE"))
 	}
 	candidate = strings.ToLower(strings.TrimSpace(candidate))
 	if candidate == "" {

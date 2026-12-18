@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"regexp"
 	"sort"
@@ -20,6 +21,8 @@ import (
 
 // PEM blocks first: multi-line, so the body is not picked apart first.
 var pemRe = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
+
+var urlUserinfoRe = regexp.MustCompile("([A-Za-z][A-Za-z0-9+.\\-]*://)([^/\\s?#@<>\"'`]+)@")
 
 var urlParamRe = regexp.MustCompile(`(?i)([?&;](?:token|access_token|refresh_token|api_key|apikey|key|secret|client_secret|password|passwd|auth|sig|signature|x-amz-signature)=)([A-Za-z0-9_\-+/=]{16,})`)
 
@@ -39,8 +42,8 @@ var prefixedRes = []struct {
 var genericRunRe = regexp.MustCompile(`[A-Za-z0-9_\-+/=]{32,}`)
 
 var urlSpanRes = []*regexp.Regexp{
-	regexp.MustCompile("[A-Za-z][A-Za-z0-9+.\\-]*://[^\\s<>\"'`]+"),
-	regexp.MustCompile("\\bwww\\.[^\\s<>\"'`]+"),
+	regexp.MustCompile("[A-Za-z][A-Za-z0-9+.\\-]*://(?:<redacted: [a-z0-9\\-]+>|[^\\s<>\"'`])+"),
+	regexp.MustCompile("\\bwww\\.(?:<redacted: [a-z0-9\\-]+>|[^\\s<>\"'`])+"),
 }
 
 // Path spans, without Python's lookbehind; prev-char checks replace it.
@@ -66,6 +69,140 @@ func mixedRun(run string) bool {
 	return hasLetter && hasDigit
 }
 
+func hasUpperLowerDigit(s string) bool {
+	var hasUpper, hasLower, hasDigit bool
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c >= 'A' && c <= 'Z':
+			hasUpper = true
+		case c >= 'a' && c <= 'z':
+			hasLower = true
+		case c >= '0' && c <= '9':
+			hasDigit = true
+		}
+	}
+	return hasUpper && hasLower && hasDigit
+}
+
+func shannonEntropy(s string) float64 {
+	if len(s) == 0 {
+		return 0
+	}
+	var freq [256]int
+	for i := 0; i < len(s); i++ {
+		freq[s[i]]++
+	}
+	n := float64(len(s))
+	entropy := 0.0
+	for _, c := range freq {
+		if c == 0 {
+			continue
+		}
+		p := float64(c) / n
+		entropy -= p * math.Log2(p)
+	}
+	return entropy
+}
+
+func isHighEntropyURLSecret(seg string) bool {
+	if len(seg) < 24 || !hasUpperLowerDigit(seg) {
+		return false
+	}
+	for i := 0; i < len(seg); i++ {
+		c := seg[i]
+		ok := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+			c == '_' || c == '-' || c == '+' || c == '='
+		if !ok {
+			return false
+		}
+	}
+	return shannonEntropy(seg) >= 3.5
+}
+
+func looksLikeBase64WithSlash(s string) bool {
+	if len(s) < 32 || !hasUpperLowerDigit(s) {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		ok := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+			c == '+' || c == '/' || c == '='
+		if !ok {
+			return false
+		}
+	}
+	for _, part := range strings.Split(s, "/") {
+		if hasUpperLowerDigit(part) {
+			return true
+		}
+	}
+	return shannonEntropy(s) >= 4.2
+}
+
+func isURLSep(c byte) bool {
+	switch c {
+	case '/', '?', '&', ';', '#', '=', ':':
+		return true
+	}
+	return false
+}
+
+func redactURLTail(tail string) string {
+	var out strings.Builder
+	changed := false
+	for i := 0; i < len(tail); {
+		if strings.HasPrefix(tail[i:], "<redacted: ") {
+			if end := strings.IndexByte(tail[i:], '>'); end > 0 {
+				out.WriteString(tail[i : i+end+1])
+				i += end + 1
+				continue
+			}
+		}
+		if isURLSep(tail[i]) {
+			out.WriteByte(tail[i])
+			i++
+			continue
+		}
+		start := i
+		for i < len(tail) && !isURLSep(tail[i]) && !strings.HasPrefix(tail[i:], "<redacted: ") {
+			i++
+		}
+		seg := tail[start:i]
+		trimmed := strings.TrimRight(seg, ".,);!]")
+		if isHighEntropyURLSecret(trimmed) {
+			out.WriteString("<redacted: long-token>")
+			out.WriteString(seg[len(trimmed):])
+			changed = true
+		} else {
+			out.WriteString(seg)
+		}
+	}
+	if !changed {
+		return tail
+	}
+	return out.String()
+}
+
+func redactURLSecrets(text string) string {
+	out := text
+	for _, re := range urlSpanRes {
+		out = re.ReplaceAllStringFunc(out, func(u string) string {
+			searchFrom := 0
+			if idx := strings.Index(u, "://"); idx >= 0 {
+				searchFrom = idx + 3
+			}
+			rel := strings.IndexAny(u[searchFrom:], "/?#")
+			if rel < 0 {
+				return u
+			}
+			splitAt := searchFrom + rel
+			return u[:splitAt] + redactURLTail(u[splitAt:])
+		})
+	}
+	return out
+}
+
 func overlapsSpan(spans [][2]int, start, end int) bool {
 	for _, span := range spans {
 		if start < span[1] && span[0] < end {
@@ -83,14 +220,26 @@ func redactGeneric(text string) string {
 		}
 	}
 	for _, m := range absPathRe.FindAllStringIndex(text, -1) {
-		if m[0] > 0 && (isWordByte(text[m[0]-1]) || text[m[0]-1] == '/') {
+		if m[0] > 0 && (isWordByte(text[m[0]-1]) || text[m[0]-1] == '/' || text[m[0]-1] == '+' || text[m[0]-1] == '=') {
 			continue // Python: (?<![\w/])
+		}
+		if m[1] < len(text) && (text[m[1]] == '+' || text[m[1]] == '=') {
+			continue
+		}
+		if looksLikeBase64WithSlash(text[m[0]:m[1]]) {
+			continue
 		}
 		spans = append(spans, [2]int{m[0], m[1]})
 	}
 	for _, m := range relPathRe.FindAllStringIndex(text, -1) {
-		if m[0] > 0 && (isWordByte(text[m[0]-1]) || text[m[0]-1] == '/' || text[m[0]-1] == '.') {
+		if m[0] > 0 && (isWordByte(text[m[0]-1]) || text[m[0]-1] == '/' || text[m[0]-1] == '.' || text[m[0]-1] == '+' || text[m[0]-1] == '=') {
 			continue // Python: (?<![\w/.])
+		}
+		if m[1] < len(text) && (text[m[1]] == '+' || text[m[1]] == '=') {
+			continue
+		}
+		if looksLikeBase64WithSlash(text[m[0]:m[1]]) {
+			continue
 		}
 		spans = append(spans, [2]int{m[0], m[1]})
 	}
@@ -121,6 +270,10 @@ func Redact(text string) string {
 		return text
 	}
 	out := pemRe.ReplaceAllString(text, "<redacted: private-key-block>")
+	out = urlUserinfoRe.ReplaceAllStringFunc(out, func(m string) string {
+		sub := urlUserinfoRe.FindStringSubmatch(m)
+		return sub[1] + "<redacted: url-credentials>@"
+	})
 	out = urlParamRe.ReplaceAllStringFunc(out, func(m string) string {
 		sub := urlParamRe.FindStringSubmatch(m)
 		return sub[1] + "<redacted: long-token>"
@@ -138,6 +291,7 @@ func Redact(text string) string {
 		}
 		out = family.re.ReplaceAllString(out, "<redacted: "+family.name+">")
 	}
+	out = redactURLSecrets(out)
 	return redactGeneric(out)
 }
 
