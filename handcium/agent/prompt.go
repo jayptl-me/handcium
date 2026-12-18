@@ -147,7 +147,7 @@ func touchSessionState(state map[string]any, sessionID, cwd string) {
 	// Never adopt a pre-existing tab whose owner we cannot prove. Allocate
 	// once under the state lock before opening the first tab for a session.
 	if _, hasTab := entry["tabId"]; !hasTab && entry["tabNonce"] == nil {
-		entry["tabNonce"] = randHex(16)
+		entry["tabNonce"] = sysutil.RandHex(16)
 	}
 	if cwd != "" {
 		entry["cwd"] = cwd
@@ -172,14 +172,7 @@ func touchSessionState(state map[string]any, sessionID, cwd string) {
 			delete(sessions, k)
 		}
 	}
-	// hands.py has no idea which thread it serves: the last turn's
-	// directory wins in the shared state file.
-	wd := strField(entry, "cwd")
-	if wd == "" {
-		wd, _ = os.Getwd()
-	}
 	state["sessions"] = sessions
-	state["hands"] = map[string]any{"cwd": wd, "sessionId": sessionID, "updatedAt": nowUnix()}
 }
 
 func (s *Server) conversationForReal(ctx context.Context, sessionID, cwd string) (*turn.Conversation, bool, error) {
@@ -338,7 +331,7 @@ func (s *Server) prompt(rid json.RawMessage, params map[string]any) {
 	compaction := false
 	if taken != nil {
 		if taken.Reply != "" {
-			s.say(sessionID, taken.Reply, randID("msg_", 6))
+			s.say(sessionID, taken.Reply, sysutil.RandID("msg_", 6))
 			finish("end_turn")
 			return
 		}
@@ -353,7 +346,7 @@ func (s *Server) prompt(rid json.RawMessage, params map[string]any) {
 		userText = goalNote(goalText) + userText
 	}
 
-	messageID := randID("msg_", 6)
+	messageID := sysutil.RandID("msg_", 6)
 	sentText := ""
 	stream := func(answerSoFar string) {
 		delta := ""
@@ -561,6 +554,8 @@ func (s *Server) runTurn(ctx context.Context, sess *Session, sessionID, userText
 	var extraCall func(string, map[string]any) (string, error)
 	if s.NewPool != nil && len(sess.MCPServers) > 0 {
 		pool = s.NewPool(sess.MCPServers)
+		// NewPool contract: nil interface means "no pool" (wire returns it
+		// untyped-nil when nothing is configured); a valid pool otherwise.
 		if pool != nil {
 			extra = pool.Tools()
 			if broken := pool.Broken(); len(broken) > 0 {

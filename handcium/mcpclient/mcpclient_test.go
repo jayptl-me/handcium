@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"strings"
 	"sync"
 	"testing"
@@ -80,6 +81,13 @@ func runFakeServer() {
 			name, _ := params["name"].(string)
 			args, _ := params["arguments"].(map[string]any)
 			text, _ := args["text"].(string)
+			if name == "env" {
+				raw, _ := json.Marshal(os.Environ())
+				enc(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{
+					"content": []any{map[string]any{"type": "text", "text": string(raw)}},
+				}})
+				continue
+			}
 			if name == "boom" {
 				enc(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{
 					"content": []any{map[string]any{"type": "text", "text": "it broke"}},
@@ -250,10 +258,12 @@ func TestChattyCloseDoesNotLeakOrRace(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("Close() deadlocked on chatty server")
 	}
+	// The reader may still be draining just after Close returns; it must
+	// exit promptly, not leak.
 	select {
 	case <-readerDone:
-	default:
-		t.Fatal("reader goroutine did not exit before Close() returned")
+	case <-time.After(2 * time.Second):
+		t.Fatal("reader goroutine did not exit after Close() returned")
 	}
 }
 
@@ -280,8 +290,201 @@ func TestCloseKillsUnresponsiveChattyServer(t *testing.T) {
 	}
 	select {
 	case <-readerDone:
-	default:
-		t.Fatal("reader goroutine did not exit before Close() returned")
+	case <-time.After(2 * time.Second):
+		t.Fatal("reader goroutine did not exit after Close() returned")
+	}
+}
+
+// A server whose grandchild inherits stdout: Wait cannot return until the
+// pipe closes, so Close must give up awaiting Wait after the kill instead
+// of hanging forever. (Port hardening beyond PR45 text; see RECEIPT.)
+func TestCloseReturnsDespitePipeHoldingGrandchild(t *testing.T) {
+	if _, err := os.Stat("/bin/sh"); err != nil {
+		t.Skip("needs /bin/sh")
+	}
+	s := NewServer("grandchild", "/bin/sh",
+		[]string{"-c", "printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2024-11-05\",\"serverInfo\":{\"name\":\"gc\",\"version\":\"1\"}}}'; sleep 25 &\ncat\n"},
+		map[string]string{}, 5*time.Second)
+	if err := s.Start(); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	start := time.Now()
+	closed := make(chan struct{})
+	go func() {
+		s.Close()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+	case <-time.After(8 * time.Second):
+		t.Fatal("Close() hung with a pipe-holding grandchild")
+	}
+	if elapsed := time.Since(start); elapsed > 6*time.Second {
+		t.Fatalf("Close() took %v; expected the ~2s grace then kill, no unbounded Wait", elapsed)
+	}
+}
+
+// A server that answers the handshake, then closes stdout but stays
+// alive: readerDone fires at once, but the process must still be killed
+// by the deadline, not leaked.
+func TestCloseKillsProcessThatClosedStdout(t *testing.T) {
+	if _, err := os.Stat("/bin/sh"); err != nil {
+		t.Skip("needs /bin/sh")
+	}
+	s := NewServer("eof-alive", "/bin/sh",
+		[]string{"-c", "printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2024-11-05\",\"serverInfo\":{\"name\":\"eof\",\"version\":\"1\"}}}'; exec 1>&-; sleep 25\n"},
+		map[string]string{}, 5*time.Second)
+	if err := s.Start(); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	defer s.Close()
+	pid := s.cmd.Process.Pid
+	start := time.Now()
+	closed := make(chan struct{})
+	go func() {
+		s.Close()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+	case <-time.After(8 * time.Second):
+		t.Fatal("Close() hung on stdout-closed-but-alive server")
+	}
+	if elapsed := time.Since(start); elapsed > 6*time.Second {
+		t.Fatalf("Close() took %v; expected ~2s grace then kill", elapsed)
+	}
+	if _, err := os.Stat(fmt.Sprintf("/proc/%d", pid)); err == nil {
+		t.Fatalf("process %d still alive after Close returned (leaked)", pid)
+	}
+}
+
+// recordingWriter is a fake stdin that delivers each Write in two halves
+// with a yield between them, recording every delivered piece separately.
+// A partial-write pipe (or an artificial one like this) exposes
+// unsynchronised concurrent writers: pieces of two lines interleave.
+// writeMu must serialise whole lines so this never happens.
+type recordingWriter struct {
+	mu     sync.Mutex
+	chunks [][]byte
+}
+
+func (w *recordingWriter) Write(p []byte) (int, error) {
+	half := len(p) / 2
+	first := append([]byte(nil), p[:half]...)
+	rest := append([]byte(nil), p[half:]...)
+	w.mu.Lock()
+	w.chunks = append(w.chunks, first)
+	w.mu.Unlock()
+	time.Sleep(time.Millisecond) // yield: let another writer interleave
+	w.mu.Lock()
+	w.chunks = append(w.chunks, rest)
+	w.mu.Unlock()
+	return len(p), nil
+}
+
+func (w *recordingWriter) Close() error { return nil }
+
+func (w *recordingWriter) count() int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return len(w.chunks)
+}
+
+func (w *recordingWriter) snapshot() [][]byte {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	out := make([][]byte, len(w.chunks))
+	copy(out, w.chunks)
+	return out
+}
+
+// wholeLines: writeMu must serialise every write so concurrent Notify and
+// Request never interleave bytes into a partial line. (Round-4 review:
+// removing writeMu must fail this test.)
+func TestWriteWholeLinesUnderConcurrentNotify(t *testing.T) {
+	s := NewServer("rec", "unused", nil, nil, 5*time.Second)
+	rec := &recordingWriter{}
+	s.stdin = rec
+	// write requires a running server; an unstarted exec.Cmd suffices
+	// (only its non-nil identity is consulted).
+	s.cmd = exec.Command("true")
+	var wg sync.WaitGroup
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func(g int) {
+			defer wg.Done()
+			for j := 0; j < 25; j++ {
+				_ = s.Notify("notifications/ping", map[string]any{"n": g*1000 + j})
+			}
+		}(g)
+	}
+	wg.Wait()
+	chunks := rec.snapshot()
+	// Each write delivers 2 half-chunks; pairs must reassemble into whole
+	// JSON lines. If writeMu is removed, halves of concurrent lines
+	// interleave and reassembly fails immediately.
+	if len(chunks) != 200 {
+		t.Fatalf("recorded %d half-chunks, want 200 (100 writes x 2)", len(chunks))
+	}
+	for i := 0; i < len(chunks); i += 2 {
+		line := append(append([]byte(nil), chunks[i]...), chunks[i+1]...)
+		var m map[string]any
+		if err := json.Unmarshal(line, &m); err != nil {
+			t.Fatalf("reassembled line %d/%d is not whole JSON: %v (%q)", i/2, len(chunks)/2, err, string(line))
+		}
+		if !strings.HasSuffix(string(line), "\n") {
+			t.Fatalf("reassembled line %d/%d missing trailing newline: %q", i/2, len(chunks)/2, string(line))
+		}
+	}
+}
+
+// Close behind a blocked writer: a server that never reads stdin fills
+// the pipe; a large Notify blocks in Write. Close must still return
+// promptly (it never takes writeMu) and the writer must unwind with an
+// error once stdin closes. (Round-4 review: the mu-across-Write mutant
+// hangs Close here.)
+func TestCloseReturnsBehindBlockedWriter(t *testing.T) {
+	if _, err := os.Stat("/bin/sh"); err != nil {
+		t.Skip("needs /bin/sh")
+	}
+	s := NewServer("blocked-writer", "/bin/sh",
+		[]string{"-c", "printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2024-11-05\",\"serverInfo\":{\"name\":\"bw\",\"version\":\"1\"}}}'; sleep 25\n"},
+		map[string]string{}, 5*time.Second)
+	if err := s.Start(); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	//~200KB of notifications: the pipe (64KB) fills, the writer blocks.
+	big := strings.Repeat("x", 200*1024)
+	writeErr := make(chan error, 1)
+	go func() {
+		var err error
+		for i := 0; i < 20 && err == nil; i++ {
+			err = s.Notify("notifications/big", map[string]any{"data": big})
+		}
+		writeErr <- err
+	}()
+	time.Sleep(300 * time.Millisecond) // let the writer block on the full pipe
+	start := time.Now()
+	closed := make(chan struct{})
+	go func() {
+		s.Close()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+	case <-time.After(6 * time.Second):
+		t.Fatal("Close() wedged behind a blocked writer")
+	}
+	if elapsed := time.Since(start); elapsed > 4*time.Second {
+		t.Fatalf("Close() took %v behind blocked writer; expected prompt return", elapsed)
+	}
+	select {
+	case err := <-writeErr:
+		if err == nil {
+			t.Fatal("blocked writer returned nil after Close; expected an error")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("writer did not unwind after Close")
 	}
 }
 
@@ -418,5 +621,63 @@ func TestPoolStartHandlesToolsListError(t *testing.T) {
 	}
 	if len(logs) == 0 || !strings.Contains(logs[0], "list failed") {
 		t.Fatalf("logs = %v, want log containing 'list failed'", logs)
+	}
+}
+
+func TestStartFiltersHostEnvAndAppliesExplicitOverrides(t *testing.T) {
+	t.Setenv("DIA_BRIDGE_SECRET", "strip-dia")
+	t.Setenv("OPENAI_API_KEY", "strip-key")
+	t.Setenv("MY_AUTH_TOKEN", "strip-token")
+	t.Setenv("MCP_SAFE_HOST_VAR", "keep-me")
+	t.Setenv("HANDCIUM_OVERRIDE_VAR", "host-value")
+
+	s := NewServer("fake", os.Args[0],
+		[]string{"-test.run=TestHelperProcess"},
+		map[string]string{
+			"GO_WANT_HELPER_PROCESS": "1",
+			"CONNECTOR_API_KEY":      "explicit-connector-secret",
+			"DIA_CONNECTOR_FLAG":     "explicit-dia",
+			"HANDCIUM_OVERRIDE_VAR":  "override-value",
+		},
+		10*time.Second)
+	if err := s.Start(); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	t.Cleanup(s.Close)
+
+	raw, err := s.Call("env", nil)
+	if err != nil {
+		t.Fatalf("env call: %v", err)
+	}
+	var pairs []string
+	if err := json.Unmarshal([]byte(raw), &pairs); err != nil {
+		t.Fatalf("unmarshal env: %v", err)
+	}
+
+	seen := map[string][]string{}
+	for _, kv := range pairs {
+		k, v, ok := strings.Cut(kv, "=")
+		if !ok {
+			continue
+		}
+		seen[k] = append(seen[k], v)
+	}
+
+	for _, stripped := range []string{"DIA_BRIDGE_SECRET", "OPENAI_API_KEY", "MY_AUTH_TOKEN"} {
+		if vals, ok := seen[stripped]; ok {
+			t.Fatalf("host var %s leaked to child env: %v", stripped, vals)
+		}
+	}
+	if vals := seen["MCP_SAFE_HOST_VAR"]; len(vals) != 1 || vals[0] != "keep-me" {
+		t.Fatalf("MCP_SAFE_HOST_VAR = %v, want [keep-me]", vals)
+	}
+	if vals := seen["CONNECTOR_API_KEY"]; len(vals) != 1 || vals[0] != "explicit-connector-secret" {
+		t.Fatalf("CONNECTOR_API_KEY = %v, want [explicit-connector-secret]", vals)
+	}
+	if vals := seen["DIA_CONNECTOR_FLAG"]; len(vals) != 1 || vals[0] != "explicit-dia" {
+		t.Fatalf("DIA_CONNECTOR_FLAG = %v, want [explicit-dia]", vals)
+	}
+	if vals := seen["HANDCIUM_OVERRIDE_VAR"]; len(vals) != 1 || vals[0] != "override-value" {
+		t.Fatalf("HANDCIUM_OVERRIDE_VAR = %v, want single deduplicated [override-value]", vals)
 	}
 }
