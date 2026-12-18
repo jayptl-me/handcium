@@ -1126,6 +1126,51 @@ func TestConversationForRealResumesPersistedSite(t *testing.T) {
 	}
 }
 
+// TestConversationForRealEarlyErrors covers the three refusals before any
+// tab work: no session, no verifiable driver owner, and a failed open.
+func TestConversationForRealEarlyErrors(t *testing.T) {
+	t.Run("empty session id is refused before touching state", func(t *testing.T) {
+		srv, _ := stubServer(t)
+		srv.Driver = &fakeDriver{nextID: 5}
+
+		conv, lost, err := srv.conversationForReal(context.Background(), "", "/tmp/work")
+		if err == nil || !strings.Contains(err.Error(), "needs a session") || lost || conv != nil {
+			t.Fatalf("got (%v, %v, %v), want the needs-a-session error", conv, lost, err)
+		}
+		if sessions := sessionsOf(srv.loadState()); len(sessions) != 0 {
+			t.Fatalf("an empty session id touched state: %v", sessions)
+		}
+	})
+
+	t.Run("no verifiable driver owner leaves the tab untouched", func(t *testing.T) {
+		srv, _ := stubServer(t)
+		// Neither a process driver nor an owner hook is wired, so the
+		// saved tab cannot be proven to belong to this session.
+		conv, lost, err := srv.conversationForReal(context.Background(), "sess_owner", "/tmp/work")
+		if err == nil || !strings.Contains(err.Error(), "cannot verify") || lost || conv != nil {
+			t.Fatalf("got (%v, %v, %v), want the cannot-verify error", conv, lost, err)
+		}
+		if _, hasTab := entryOf(srv.loadState(), "sess_owner")["tabId"]; hasTab {
+			t.Fatalf("tabId written without a verified driver: %v", srv.loadState())
+		}
+	})
+
+	t.Run("open failure is returned and no tab is recorded", func(t *testing.T) {
+		srv, _ := stubServer(t)
+		srv.Driver = &fakeDriver{claimFn: func(context.Context, string, bool, int) (turn.Tab, int, error) {
+			return nil, 0, turn.ErrBridgeUnavailable
+		}}
+
+		conv, lost, err := srv.conversationForReal(context.Background(), "sess_open", "/tmp/work")
+		if !errors.Is(err, turn.ErrBridgeUnavailable) || lost || conv != nil {
+			t.Fatalf("got (%v, %v, %v), want (nil, false, ErrBridgeUnavailable)", conv, lost, err)
+		}
+		if _, hasTab := entryOf(srv.loadState(), "sess_open")["tabId"]; hasTab {
+			t.Fatalf("tabId recorded after a failed open: %v", srv.loadState())
+		}
+	})
+}
+
 func TestConversationForRealConcurrentStateUpdatePreservesEntries(t *testing.T) {
 	dir := t.TempDir()
 	statePath := filepath.Join(dir, "state.json")

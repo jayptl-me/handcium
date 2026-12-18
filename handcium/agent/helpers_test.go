@@ -408,6 +408,106 @@ func TestCompactHelper(t *testing.T) {
 			t.Fatalf("oldTab should remain open on ack failure")
 		}
 	})
+	t.Run("open without the hook uses the conversation's own driver", func(t *testing.T) {
+		srv, _ := stubServer(t)
+		srv.OpenConv = nil
+		site := compactTestSite()
+		oldTab := &scriptTab{
+			id: 10,
+			records: []string{
+				`{"ok":true,"status":"done","text":"old","messageId":"m1"}`,
+				`{"ok":true,"status":"done","text":"WHAT WE ARE DOING: testing","messageId":"m2"}`,
+			},
+		}
+		freshTab := &scriptTab{
+			id:    31,
+			draft: "This chat continues an earlier thread.",
+			records: []string{
+				`{"ok":false,"why":"empty"}`,
+				`{"ok":true,"status":"done","text":"ready","messageId":"m3"}`,
+			},
+		}
+		drv := &fakeDriver{
+			claimFn: func(_ context.Context, _ string, _ bool, windowID int) (turn.Tab, int, error) {
+				return freshTab, windowID, nil
+			},
+		}
+		oldConv := &turn.Conversation{Tab: oldTab, Site: site, Session: "sess_c5", Driver: drv}
+
+		ok, brief, why := srv.compact(context.Background(), "sess_c5", oldConv)
+		if !ok || why != "" || brief != "WHAT WE ARE DOING: testing" {
+			t.Fatalf("compact = (%v, %q, %q), want (true, brief, \"\")", ok, brief, why)
+		}
+		if !oldTab.closed {
+			t.Fatalf("oldTab should be closed after a successful compact")
+		}
+		entry := entryOf(srv.loadState(), "sess_c5")
+		if tabID, ok := intField(entry, "tabId"); !ok || tabID != 31 {
+			t.Fatalf("tabId = %v, want 31", entry)
+		}
+	})
+
+	t.Run("open without the hook still reports a failed open", func(t *testing.T) {
+		srv, _ := stubServer(t)
+		srv.OpenConv = nil
+		site := compactTestSite()
+		oldTab := &scriptTab{
+			id: 10,
+			records: []string{
+				`{"ok":true,"status":"done","text":"old","messageId":"m1"}`,
+				`{"ok":true,"status":"done","text":"brief text","messageId":"m2"}`,
+			},
+		}
+		drv := &fakeDriver{
+			claimFn: func(context.Context, string, bool, int) (turn.Tab, int, error) {
+				return nil, 0, turn.ErrBridgeUnavailable
+			},
+		}
+		oldConv := &turn.Conversation{Tab: oldTab, Site: site, Session: "sess_c7", Driver: drv}
+
+		ok, _, why := srv.compact(context.Background(), "sess_c7", oldConv)
+		if ok || !strings.Contains(why, "the new chat did not accept the brief") {
+			t.Fatalf("compact = (%v, %q), want open error", ok, why)
+		}
+		if oldTab.closed {
+			t.Fatalf("oldTab should remain open on open failure")
+		}
+	})
+
+	t.Run("ack not completed closes fresh tab and keeps old tab", func(t *testing.T) {
+		srv, _ := stubServer(t)
+		site := compactTestSite()
+		oldTab := &scriptTab{
+			id: 10,
+			records: []string{
+				`{"ok":true,"status":"done","text":"old","messageId":"m1"}`,
+				`{"ok":true,"status":"done","text":"brief text","messageId":"m2"}`,
+			},
+		}
+		freshTab := &scriptTab{
+			id:    20,
+			draft: "This chat continues an earlier thread.",
+			records: []string{
+				`{"ok":false,"why":"empty"}`,
+				`{"ok":true,"status":"running","text":"partial","messageId":"m3"}`,
+			},
+		}
+		srv.OpenConv = func(_ context.Context, _ string, _ string, _ map[string]float64) (*turn.Conversation, bool, error) {
+			return &turn.Conversation{Tab: freshTab, Site: site, Session: "sess_c6"}, false, nil
+		}
+		oldConv := &turn.Conversation{Tab: oldTab, Site: site, Session: "sess_c6"}
+
+		ok, _, why := srv.compact(context.Background(), "sess_c6", oldConv)
+		if ok || !strings.Contains(why, "the new chat did not accept the brief (stalled)") {
+			t.Fatalf("compact = (%v, %q), want the unstated-outcome refusal", ok, why)
+		}
+		if !freshTab.closed {
+			t.Fatalf("freshTab should be closed when the ack never completes")
+		}
+		if oldTab.closed {
+			t.Fatalf("oldTab should remain open when the ack never completes")
+		}
+	})
 }
 
 type customErr struct{ msg string }
