@@ -171,11 +171,20 @@ func TestSelftestOtherStatusIsOneLine(t *testing.T) {
 
 // --- the standalone run claims its own tab (18 Dec 2026) -------------------
 
-// recordingDia answers like fakeDia and keeps every command in order, so a
-// test can prove what the run does before it touches a page.
+// decoyTab is the tab a recording fixture claims: a number nothing else in
+// the fixture uses, so a run that drives tab 1 (the unnamed default), tab 2
+// (the ordinary fake's claim) or any other id is caught rather than excused.
+const decoyTab = 41
+
+// recordingDia answers like fakeDia, keeps every command and every reply in
+// order, and then refuses page work exactly as the live bridge does: no
+// tabId, or any tab but the one the claim reply named, is refused. A run that
+// drops its tabId or drives a tab it never claimed goes red instead of
+// passing quietly.
 type recordingDia struct {
 	fakeDia
-	cmds []map[string]any
+	cmds    []map[string]any
+	replies []map[string]any
 }
 
 func (r *recordingDia) call(cmd map[string]any, d time.Duration) (map[string]any, *CannotRun) {
@@ -184,7 +193,42 @@ func (r *recordingDia) call(cmd map[string]any, d time.Duration) (map[string]any
 		copied[k] = v
 	}
 	r.cmds = append(r.cmds, copied)
-	return r.fakeDia.call(cmd, d)
+	r.replies = append(r.replies, nil)
+	res, cr := r.fakeDia.call(cmd, d)
+	r.replies[len(r.replies)-1] = res
+	if cr != nil || res == nil {
+		return res, cr
+	}
+	claim := r.claimedTab()
+	if claim == "" || !pageWork(copied) {
+		return res, nil
+	}
+	if copied["tabId"] == nil {
+		return map[string]any{"ok": false,
+			"error": "command has no agent and names no tab; pass an agent or name a tabId first"}, nil
+	}
+	if got := fmt.Sprint(copied["tabId"]); got != claim {
+		return map[string]any{"ok": false,
+			"error": "refusing to drive a tab we did not open: " + got}, nil
+	}
+	return res, nil
+}
+
+// claimedTab is the tab id the CLAIM REPLY reported. Never the id a command
+// under test chose to send: a test that reads the expectation out of the
+// command it is checking cannot fail.
+func (r *recordingDia) claimedTab() string {
+	for i, cmd := range r.cmds {
+		if fmt.Sprint(cmd["type"]) != "claim" {
+			continue
+		}
+		if i < len(r.replies) {
+			if m, ok := r.replies[i]["result"].(map[string]any); ok {
+				return fmt.Sprint(m["tabId"])
+			}
+		}
+	}
+	return ""
 }
 
 func (r *recordingDia) kind(i int) string { return fmt.Sprint(r.cmds[i]["type"]) }
@@ -205,7 +249,7 @@ func pageWork(cmd map[string]any) bool {
 func recordedRun(t *testing.T) (*recordingDia, string, int) {
 	t.Helper()
 	cfg, root := selftestCfg(t, "http://127.0.0.1:9777")
-	rec := &recordingDia{fakeDia: fakeDia{fetchValue: 200, requests: requestsOK}}
+	rec := &recordingDia{fakeDia: fakeDia{fetchValue: 200, requests: requestsOK, claimTabID: decoyTab}}
 	cfg.Call = rec.call
 	cfg.ScreenshotPath = filepath.Join(t.TempDir(), "shot.png")
 	writeFile(t, filepath.Join(root, ".bridge-token"), "stub-token\n")
@@ -247,6 +291,12 @@ func TestSelftestClaimsItsOwnTabBeforeAnyPageWork(t *testing.T) {
 	if rec.cmds[claimAt]["windowId"] == nil {
 		t.Fatalf("claim named no window: %v", rec.cmds[claimAt])
 	}
+	// The expectation comes from the claim REPLY, never from a command under
+	// test, so a run that quietly drove another tab cannot satisfy it.
+	want := rec.claimedTab()
+	if want != fmt.Sprint(decoyTab) {
+		t.Fatalf("fixture claim reply named tab %q, want the decoy %d", want, decoyTab)
+	}
 	for i := firstPage; i < len(rec.cmds); i++ {
 		cmd := rec.cmds[i]
 		if !pageWork(cmd) {
@@ -255,31 +305,31 @@ func TestSelftestClaimsItsOwnTabBeforeAnyPageWork(t *testing.T) {
 		if cmd["tabId"] == nil {
 			t.Fatalf("command %d (%s) names no tab; an unnamed command is refused", i, fmt.Sprint(cmd["type"]))
 		}
+		if got := fmt.Sprint(cmd["tabId"]); got != want {
+			t.Fatalf("command %d (%s) drove tab %s, not our claimed %s", i, rec.kind(i), got, want)
+		}
 	}
-	// Every page command after the claim is about the one tab we claimed.
-	wantTab := fmt.Sprint(rec.cmds[firstPage]["tabId"])
-	for i := firstPage; i < len(rec.cmds); i++ {
-		if !pageWork(rec.cmds[i]) {
-			continue
-		}
-		if got := fmt.Sprint(rec.cmds[i]["tabId"]); got != wantTab {
-			t.Fatalf("command %d (%s) drove tab %s, not our claimed %s", i, rec.kind(i), got, wantTab)
-		}
+	// The attach that opens the run is about that same tab.
+	if got := fmt.Sprint(rec.cmds[firstPage]["tabId"]); got != want {
+		t.Fatalf("attach drove tab %s, not our claimed %s", got, want)
 	}
 	if n := strings.Count(out, "[SKIP]"); n != 0 {
 		t.Fatalf("a visible claimed tab must pass every check, got %d skips:\n%s", n, out)
 	}
 }
 
-// A run must hand its tab back: a scoped detach, then a close, of the tab it
-// claimed. The tab the person is reading is never named.
+// A run must hand its tab back: one scoped detach and one close, of the tab it
+// claimed, and never of the tab the person is reading.
 func TestSelftestClosesOnlyItsOwnTab(t *testing.T) {
 	rec, out, code := recordedRun(t)
 	if code != 0 {
 		t.Fatalf("code=%d out=%s", code, out)
 	}
-	ourTab := fmt.Sprint(rec.cmds[len(rec.cmds)-1]["tabId"])
-	var detached, closed bool
+	want := rec.claimedTab()
+	if want != fmt.Sprint(decoyTab) {
+		t.Fatalf("fixture claim reply named tab %q, want the decoy %d", want, decoyTab)
+	}
+	detached, closed := 0, 0
 	for i := range rec.cmds {
 		cmd := rec.cmds[i]
 		if !rec.scoped(i) {
@@ -287,21 +337,70 @@ func TestSelftestClosesOnlyItsOwnTab(t *testing.T) {
 		}
 		switch rec.kind(i) {
 		case "detach":
-			detached = cmd["tabId"] != nil && fmt.Sprint(cmd["tabId"]) == ourTab
+			detached++
+			if cmd["tabId"] == nil || fmt.Sprint(cmd["tabId"]) != want {
+				t.Fatalf("detach named %v, not our claimed %s", cmd["tabId"], want)
+			}
 		case "close_tab":
-			closed = cmd["tabId"] != nil && fmt.Sprint(cmd["tabId"]) == ourTab
+			closed++
+			if cmd["tabId"] == nil || fmt.Sprint(cmd["tabId"]) != want {
+				t.Fatalf("close_tab named %v, not our claimed %s", cmd["tabId"], want)
+			}
 		}
 	}
-	if !detached || !closed {
-		t.Fatalf("own tab %s must be detached (%v) and closed (%v): %v", ourTab, detached, closed, rec.cmds)
+	if detached != 1 || closed != 1 {
+		t.Fatalf("own tab %s must be detached once (%d) and closed once (%d)", want, detached, closed)
 	}
 	if line := rowLine(t, out, "detach (banner cleared)"); !strings.HasPrefix(line, "[PASS]") {
 		t.Fatalf("detach row: %s", line)
 	}
 }
 
+// A run that stops mid-way - a bridge that dies after the claim - must still
+// hand its tab back. Leaking it leaves an example.com tab on the person's
+// screen, which is the same class of fault as driving their tab.
+func TestSelftestMidRunStopStillClosesItsTab(t *testing.T) {
+	cfg, root := selftestCfg(t, "http://127.0.0.1:9777")
+	rec := &recordingDia{fakeDia: fakeDia{fetchValue: 200, requests: requestsOK, claimTabID: decoyTab}}
+	cfg.Call = func(cmd map[string]any, d time.Duration) (map[string]any, *CannotRun) {
+		if fmt.Sprint(cmd["type"]) == "snapshot" {
+			return nil, &CannotRun{Line: "the bridge stopped answering", Reason: "while the bridge is down"}
+		}
+		return rec.call(cmd, d)
+	}
+	cfg.ScreenshotPath = filepath.Join(t.TempDir(), "shot.png")
+	writeFile(t, filepath.Join(root, ".bridge-token"), "stub-token\n")
+	code, stop := SelftestRun(cfg)
+	out := outText(cfg)
+	if code != 1 || stop == nil {
+		t.Fatalf("a run that stopped early must exit 1 with its reason: code=%d stop=%v\n%s", code, stop, out)
+	}
+	want := rec.claimedTab()
+	if want != fmt.Sprint(decoyTab) {
+		t.Fatalf("fixture claim reply named tab %q, want the decoy %d", want, decoyTab)
+	}
+	var detached, closed bool
+	for i := range rec.cmds {
+		if !rec.scoped(i) {
+			continue
+		}
+		same := rec.cmds[i]["tabId"] != nil && fmt.Sprint(rec.cmds[i]["tabId"]) == want
+		switch rec.kind(i) {
+		case "detach":
+			detached = same
+		case "close_tab":
+			closed = same
+		}
+	}
+	if !detached || !closed {
+		t.Fatalf("a stopped run must still detach (%v) and close (%v) its own tab %s: %v", detached, closed, want, rec.cmds)
+	}
+	assertAccountedRows(t, out)
+}
+
 // Dia freezes a tab that sits in a background window, and its own refusal
-// names the remedy: tab_go reload, then retry. One thaw must be enough.
+// names the remedy: tab_go reload, then retry. Exactly one thaw, then the
+// command again - a second reload would be a retry loop, not a remedy.
 func TestSelftestThawsAFrozenTabOnce(t *testing.T) {
 	cfg, root := selftestCfg(t, "http://127.0.0.1:9777")
 	var mu sync.Mutex
@@ -334,26 +433,72 @@ func TestSelftestThawsAFrozenTabOnce(t *testing.T) {
 	if !strings.Contains(joined, "cdp,tab_go,cdp") {
 		t.Fatalf("expected cdp, then tab_go, then cdp again, got %s", joined)
 	}
+	if n := countOf(seen, "tab_go"); n != 1 {
+		t.Fatalf("exactly one thaw per freeze, got %d: %s", n, joined)
+	}
 	if line := rowLine(t, out, "focus tab (Page.bringToFront)"); !strings.HasPrefix(line, "[PASS]") {
 		t.Fatalf("focus row after one thaw: %s", line)
+	}
+}
+
+// A tab that stays frozen after its one thaw is a real failure, not a loop:
+// the run reloads once, retries once, and reports the row red.
+func TestSelftestStuckFrozenTabFailsInsteadOfLooping(t *testing.T) {
+	cfg, root := selftestCfg(t, "http://127.0.0.1:9777")
+	var mu sync.Mutex
+	var seen []string
+	base := &fakeDia{fetchValue: 200, requests: requestsOK}
+	cfg.Call = func(cmd map[string]any, d time.Duration) (map[string]any, *CannotRun) {
+		mu.Lock()
+		seen = append(seen, fmt.Sprint(cmd["type"]))
+		mu.Unlock()
+		if fmt.Sprint(cmd["type"]) == "cdp" {
+			return map[string]any{"ok": false,
+				"error": "tab 2 is frozen by the browser while it sits in the background, so page work would hang. " +
+					"Call tab_go with action reload on it, then retry."}, nil
+		}
+		return base.call(cmd, d)
+	}
+	cfg.ScreenshotPath = filepath.Join(t.TempDir(), "shot.png")
+	writeFile(t, filepath.Join(root, ".bridge-token"), "stub-token\n")
+	code, stop := SelftestRun(cfg)
+	out := outText(cfg)
+	if code != 1 || stop != nil {
+		t.Fatalf("a tab that stays frozen must exit 1, code=%d stop=%v\n%s", code, stop, out)
+	}
+	if n := countOf(seen, "tab_go"); n != 1 {
+		t.Fatalf("one reload attempt only, got %d: %s", n, strings.Join(seen, ","))
+	}
+	if line := rowLine(t, out, "focus tab (Page.bringToFront)"); !strings.HasPrefix(line, "[FAIL]") {
+		t.Fatalf("focus row must be red after one failed thaw: %s", line)
+	}
+	rows := countOf(seen, "cdp")
+	if rows != 2 {
+		t.Fatalf("one attempt, one retry, got %d cdp calls: %s", rows, strings.Join(seen, ","))
+	}
+}
+
+// hideVisibility answers the visibility eval with the given value, so a test
+// can place the run in a background window without a real browser.
+func hideVisibility(base *fakeDia, value any, reply map[string]any) func(map[string]any, time.Duration) (map[string]any, *CannotRun) {
+	return func(cmd map[string]any, d time.Duration) (map[string]any, *CannotRun) {
+		if expr, _ := cmd["expression"].(string); fmt.Sprint(cmd["type"]) == "eval" && expr == "document.visibilityState" {
+			if reply != nil {
+				return reply, nil
+			}
+			return map[string]any{"ok": true, "result": map[string]any{"value": value}}, nil
+		}
+		return base.call(cmd, d)
 	}
 }
 
 // A claimed tab in a window the browser keeps in the background reports
 // visibilityState "hidden" while it is still drivable (measured 18 Dec 2026:
 // hasFocus true, timers run). That is the environment, not a broken bridge:
-// the row is a skip and the run still exits 0. A visible tab passes it.
+// the row is a skip and the run still exits 0.
 func TestSelftestHiddenTabIsASkipNotAFailure(t *testing.T) {
 	cfg, root := selftestCfg(t, "http://127.0.0.1:9777")
-	base := &fakeDia{fetchValue: 200, requests: requestsOK}
-	cfg.Call = func(cmd map[string]any, d time.Duration) (map[string]any, *CannotRun) {
-		if cmd["type"] == "eval" {
-			if expr, _ := cmd["expression"].(string); expr == "document.visibilityState" {
-				return map[string]any{"ok": true, "result": map[string]any{"value": "hidden"}}, nil
-			}
-		}
-		return base.call(cmd, d)
-	}
+	cfg.Call = hideVisibility(&fakeDia{fetchValue: 200, requests: requestsOK}, "hidden", nil)
 	cfg.ScreenshotPath = filepath.Join(t.TempDir(), "shot.png")
 	writeFile(t, filepath.Join(root, ".bridge-token"), "stub-token\n")
 	code, stop := SelftestRun(cfg)
@@ -370,6 +515,82 @@ func TestSelftestHiddenTabIsASkipNotAFailure(t *testing.T) {
 	}
 	if !strings.Contains(out, "17/18 checks passed (1 could not run here") {
 		t.Fatalf("tally must count the skip apart from the passes:\n%s", out)
+	}
+}
+
+// An ok reply with no value is not a hidden window: it is a page that did not
+// answer. Calling it a skip would turn a broken bridge into a green run, so
+// the row is red, the value is named, and the run exits 1.
+func TestSelftestValueLessVisibilityReplyFails(t *testing.T) {
+	cfg, root := selftestCfg(t, "http://127.0.0.1:9777")
+	cfg.Call = hideVisibility(&fakeDia{fetchValue: 200, requests: requestsOK}, nil,
+		map[string]any{"ok": true, "result": map[string]any{}})
+	cfg.ScreenshotPath = filepath.Join(t.TempDir(), "shot.png")
+	writeFile(t, filepath.Join(root, ".bridge-token"), "stub-token\n")
+	code, stop := SelftestRun(cfg)
+	out := outText(cfg)
+	if code != 1 || stop != nil {
+		t.Fatalf("a value-less visibility reply must exit 1, code=%d stop=%v:\n%s", code, stop, out)
+	}
+	line := rowLine(t, out, "tab is visible after focus")
+	if !strings.HasPrefix(line, "[FAIL]") || !strings.Contains(line, "None") {
+		t.Fatalf("the row must be red and name the answer: %s", line)
+	}
+	if strings.Contains(out, "could not run here") {
+		t.Fatalf("a value-less reply must never be excused as the environment:\n%s", out)
+	}
+}
+
+// An environment skip must never launder a real failure: a hidden tab whose
+// fetch row is red still exits 1, so a tally that ignored "failed" cannot
+// survive.
+func TestSelftestHiddenTabWithAFailingRowStillFails(t *testing.T) {
+	cfg, root := selftestCfg(t, "http://127.0.0.1:9777")
+	cfg.Call = hideVisibility(&fakeDia{fetchValue: "ERR TypeError: Failed to fetch", requests: requestsOK},
+		"hidden", nil)
+	cfg.ScreenshotPath = filepath.Join(t.TempDir(), "shot.png")
+	writeFile(t, filepath.Join(root, ".bridge-token"), "stub-token\n")
+	code, stop := SelftestRun(cfg)
+	out := outText(cfg)
+	if code != 1 || stop != nil {
+		t.Fatalf("one red row must exit 1 even beside a skip, code=%d stop=%v:\n%s", code, stop, out)
+	}
+	if line := rowLine(t, out, "tab is visible after focus"); !strings.HasPrefix(line, "[SKIP]") {
+		t.Fatalf("hidden tab row: %s", line)
+	}
+	if line := rowLine(t, out, "fetch completes on focused tab"); !strings.HasPrefix(line, "[FAIL]") {
+		t.Fatalf("fetch row: %s", line)
+	}
+	if strings.Contains(out, "could not run here: no focused window)\n") {
+		t.Fatalf("a mixed run must not print the all-clear tally:\n%s", out)
+	}
+}
+
+// A refusal that carries its own words must be shown, not replaced by a
+// generic line: the person reads why the bridge said no.
+func TestSelftestRefusalNamesItsReason(t *testing.T) {
+	cfg, root := selftestCfg(t, "http://127.0.0.1:9777")
+	cfg.Call = func(cmd map[string]any, d time.Duration) (map[string]any, *CannotRun) {
+		switch fmt.Sprint(cmd["type"]) {
+		case "status":
+			return map[string]any{"ok": true, "result": map[string]any{}}, nil
+		case "ensure_window":
+			return map[string]any{"ok": false, "refused": true,
+				"reason": "the browser has too many windows open",
+				"fix":    "close a window and run this again"}, nil
+		}
+		return map[string]any{"ok": true, "result": map[string]any{}}, nil
+	}
+	writeFile(t, filepath.Join(root, ".bridge-token"), "stub-token\n")
+	code, stop := SelftestRun(cfg)
+	if code != 1 || stop == nil {
+		t.Fatalf("code=%d stop=%v", code, stop)
+	}
+	if !strings.Contains(stop.Line, "too many windows") {
+		t.Fatalf("the refusal's own reason must reach the screen: %q", stop.Line)
+	}
+	if strings.Contains(stop.Line, "without an error line") {
+		t.Fatalf("the generic line must not replace the reason: %q", stop.Line)
 	}
 }
 
@@ -425,6 +646,8 @@ func TestSelftestNoBridgeAccountsForEveryCheck(t *testing.T) {
 type fakeDia struct {
 	fetchValue any
 	requests   []map[string]any
+	// claimTabID is the tab the claim reply names; zero keeps the plain 2.
+	claimTabID any
 }
 
 func (f *fakeDia) call(cmd map[string]any, _ time.Duration) (map[string]any, *CannotRun) {
@@ -456,7 +679,11 @@ func (f *fakeDia) call(cmd map[string]any, _ time.Duration) (map[string]any, *Ca
 	case "ensure_window":
 		return ok(map[string]any{"windowId": 7})
 	case "claim":
-		return ok(map[string]any{"tabId": 2, "windowId": 7, "ours": true, "ownerVerified": true})
+		tab := f.claimTabID
+		if tab == nil {
+			tab = 2
+		}
+		return ok(map[string]any{"tabId": tab, "windowId": 7, "ours": true, "ownerVerified": true})
 	case "detach":
 		return ok(map[string]any{"detached": []any{2}})
 	case "close_tab":
@@ -494,6 +721,32 @@ func (f *fakeDia) call(cmd map[string]any, _ time.Duration) (map[string]any, *Ca
 var requestsOK = []map[string]any{
 	{"requestId": "r1", "url": "https://example.com/?dia-probe=1", "status": 200},
 	{"requestId": "r2", "url": "https://example.com/?dia-body=1", "status": 200},
+}
+
+// countOf counts how many times a command kind appeared, in order.
+func countOf(seen []string, kind string) int {
+	n := 0
+	for _, s := range seen {
+		if s == kind {
+			n++
+		}
+	}
+	return n
+}
+
+// assertAccountedRows proves one line per check without pinning the tally
+// shape, for runs that stop early and print their own line.
+func assertAccountedRows(t *testing.T, out string) {
+	t.Helper()
+	lines := 0
+	for _, ln := range strings.Split(out, "\n") {
+		if strings.HasPrefix(ln, "[PASS]") || strings.HasPrefix(ln, "[FAIL]") || strings.HasPrefix(ln, "[SKIP]") {
+			lines++
+		}
+	}
+	if lines != 18 {
+		t.Fatalf("one line per check, got %d:\n%s", lines, out)
+	}
 }
 
 func rowLine(t *testing.T, out, name string) string {

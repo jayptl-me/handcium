@@ -348,13 +348,15 @@ func skipLine(c Config, name, reason string) {
 }
 
 // scopedFailureLine is the one line a person reads when a claim or another
-// scoped command did not answer.
+// scoped command did not answer: the bridge's own words first, then its
+// reason, then its fix, and only then a generic line.
 func scopedFailureLine(res map[string]any) string {
-	line := sysutil.TruncateRunes(orEmptyStr(res["error"]), 200)
-	if line == "" {
-		line = "the bridge answered a scoped command without an error line"
+	for _, key := range []string{"error", "reason", "fix"} {
+		if line := strings.TrimSpace(orEmptyStr(res[key])); line != "" {
+			return sysutil.TruncateRunes(line, 200)
+		}
 	}
-	return line
+	return "the bridge answered a scoped command without an error line"
 }
 
 // frozenReply is the browser's own explanation that a background tab cannot
@@ -476,6 +478,28 @@ func runChecks(c Config, results *[]rowState) (stop *CannotRun) {
 	if ownTab == nil {
 		panic(&CannotRun{Line: scopedFailureLine(claimed), Reason: "without a tab of our own"})
 	}
+	// Own-tab cleanup, registered the moment the tab exists. A CannotRun
+	// anywhere in the checks below unwinds through the recover at the top of
+	// this function; a defer registered after it runs first (LIFO), so the
+	// tab is detached and closed before the run returns - a stopped run must
+	// never leave an example.com tab on the person's screen. The success path
+	// calls the same closure, so cleanup happens exactly once and its row is
+	// printed only when the run reached the end.
+	cleaned := false
+	cleanup := func(report bool) {
+		if cleaned {
+			return
+		}
+		cleaned = true
+		detachRes := c.scopedCall(map[string]any{"type": "detach", "agent": ownOwner, "requireOwner": true,
+			"tabId": ownTab}, 20*time.Second)
+		c.scopedCall(map[string]any{"type": "close_tab", "agent": ownOwner, "requireOwner": true,
+			"tabId": ownTab}, 20*time.Second)
+		if report {
+			appendOK("detach (banner cleared)", detachRes, "")
+		}
+	}
+	defer func() { cleanup(false) }()
 	res = c.scopedCall(map[string]any{"type": "attach", "agent": ownOwner, "requireOwner": true,
 		"tabId": ownTab}, 20*time.Second)
 	appendOK("attach to live tab", res, "own tab, claimed for this run")
@@ -504,14 +528,26 @@ func runChecks(c Config, results *[]rowState) (stop *CannotRun) {
 
 	res = defaultCall(map[string]any{"type": "eval", "expression": "document.visibilityState"})
 	vis := fmt.Sprint(resultValue(res))
-	if sysutil.StrictBool(res["ok"]) && vis != "visible" {
+	switch {
+	case !sysutil.StrictBool(res["ok"]):
+		appendOK("tab is visible after focus", res, pythonStr(resultValue(res)))
+	case vis == "visible":
+		appendOK("tab is visible after focus", res, pythonStr(resultValue(res)))
+	case vis == "hidden" || vis == "prerender":
 		// Dia keeps a tab in a background window awake but not visible
 		// (measured 18 Dec 2026 on a claimed tab: hasFocus true, timers ran,
 		// visibilityState hidden). The row cannot be observed from here and
 		// the timer row below proves the page still runs, so it is a skip.
 		skipHere("tab is visible after focus", "the browser is not in front ("+vis+")")
-	} else {
-		appendOK("tab is visible after focus", res, pythonStr(resultValue(res)))
+	default:
+		// Only a state we know is the environment. An ok reply carrying no
+		// value, or a word we do not recognise, is a page that did not
+		// answer: excusing it would turn a broken bridge into a green run.
+		appendOK("tab is visible after focus",
+			map[string]any{"ok": false,
+				"error": "the page answered " + pythonStr(resultValue(res)) +
+					" instead of a visibility state"},
+			pythonStr(resultValue(res)))
 	}
 
 	res = defaultCall(map[string]any{"type": "eval",
@@ -683,14 +719,10 @@ func runChecks(c Config, results *[]rowState) (stop *CannotRun) {
 		appendOK("screenshot", res, "")
 	}
 
-	// Hand the tab back: a scoped detach clears the banner and the close
-	// removes it, so a run leaves nothing behind on the person's screen and
-	// the tab the person is reading is never named.
-	ownDetach := c.scopedCall(map[string]any{"type": "detach", "agent": ownOwner, "requireOwner": true,
-		"tabId": ownTab}, 20*time.Second)
-	c.scopedCall(map[string]any{"type": "close_tab", "agent": ownOwner, "requireOwner": true,
-		"tabId": ownTab}, 20*time.Second)
-	appendOK("detach (banner cleared)", ownDetach, "")
+	// Hand the tab back exactly once. The success path prints the detach row;
+	// the deferred call above covers a run that stops early, and whichever
+	// runs first wins, so the tab is never left open and never closed twice.
+	cleanup(true)
 	return nil
 }
 
@@ -748,7 +780,9 @@ func SelftestRun(c Config) (int, *CannotRun) {
 	return Tally(c, results), nil
 }
 
-// SelftestMain is the selftest CLI: exit 0 only on a full pass.
+// SelftestMain is the selftest CLI: exit 0 when every check passed, or when
+// the only rows left could not run in this environment; a failed or unreached
+// check exits 1.
 func SelftestMain(args []string, c Config) int {
 	c = c.withDefaults()
 	code, stop := SelftestRun(c)
