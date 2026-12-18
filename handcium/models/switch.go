@@ -257,16 +257,30 @@ func click(tab Tab, x, y float64) error {
 // never opened for a claimed-but-hidden tab, while the page's own click()
 // opened it), so the same control is pressed in page before a silent menu
 // is believed.
+//
+// The press is the whole pointer sequence, not click() alone: a page wired
+// to pointerdown never sees a bare click (measured on Mistral, 18 Dec 2026:
+// click() left its menu shut, the sequence below opened it on a hidden tab).
 func pressAt(x, y float64) string {
 	return fmt.Sprintf(`(() => {
   const el = document.elementFromPoint(%g, %g);
+  let btn = null;
   for (let n = el, i = 0; n && i < 6; i++, n = n.parentElement) {
-    if (n.tagName === 'BUTTON' || n.getAttribute('role') === 'button') {
-      n.click();
-      return JSON.stringify({ok: true});
-    }
+    if (n.tagName === 'BUTTON' || n.getAttribute('role') === 'button') { btn = n; break; }
   }
-  return JSON.stringify({ok: false});
+  if (!btn) return JSON.stringify({ok: false, why: 'no button under the picker'});
+  const r = btn.getBoundingClientRect();
+  const base = {bubbles: true, cancelable: true, composed: true, view: window,
+    clientX: r.left + r.width / 2, clientY: r.top + r.height / 2, button: 0, buttons: 1};
+  const pointer = (type, extra) => new PointerEvent(type,
+    Object.assign({}, base, {pointerId: 1, pointerType: 'mouse', isPrimary: true}, extra));
+  btn.dispatchEvent(pointer('pointerover', {}));
+  btn.dispatchEvent(pointer('pointerdown', {}));
+  btn.dispatchEvent(new MouseEvent('mousedown', base));
+  btn.dispatchEvent(pointer('pointerup', {buttons: 0}));
+  btn.dispatchEvent(new MouseEvent('mouseup', Object.assign({}, base, {buttons: 0})));
+  btn.dispatchEvent(new MouseEvent('click', Object.assign({}, base, {buttons: 0})));
+  return JSON.stringify({ok: true});
 })()`, x, y)
 }
 

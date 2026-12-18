@@ -281,7 +281,7 @@ func (s *shutMenuTab) JS(script string) (any, error) {
 			return s.menu, nil
 		}
 		return `{"ok":false,"items":[]}`, nil
-	case strings.Contains(script, ".click()"):
+	case strings.Contains(script, "pointerdown"):
 		s.presses++
 		s.open = true
 		return `{"ok":true}`, nil
