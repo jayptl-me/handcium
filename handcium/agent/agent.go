@@ -624,8 +624,16 @@ func (s *Server) resumeSession(rid json.RawMessage, params map[string]any) {
 	adopted := s.sessions[sessionID] == nil
 	s.mu.Unlock()
 	model := ""
+	site := ""
 	if adopted {
-		model = s.defaultModelFor(s.SessionSite(sessionID, nil))
+		// Insight 92a7210a: a fresh process must restore the preselected
+		// model and site the session carried in state.json, not silently
+		// reset to the site default. Read the persisted entry and resolve
+		// both from it; sessionValue falls back to the site default when
+		// the entry has no model or the slug is no longer offered.
+		entry := entryOf(s.loadState(), sessionID)
+		site = s.SessionSite(sessionID, entry)
+		model = s.sessionValue(entry, site)
 	}
 	s.mu.Lock()
 	if adopted && s.sessions[sessionID] == nil {
@@ -633,6 +641,7 @@ func (s *Server) resumeSession(rid json.RawMessage, params map[string]any) {
 		if servers, ok := params["mcpServers"].([]any); ok {
 			sess.MCPServers = servers
 		}
+		sess.Site = site
 		sess.Model = model
 		s.sessions[sessionID] = sess
 	}

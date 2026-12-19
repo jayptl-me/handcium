@@ -1287,6 +1287,118 @@ func TestCurrentModelReadsStoredEntry(t *testing.T) {
 	}
 }
 
+// Insight 92a7210a (first half): on a fresh-process resume, resumeSession
+// must restore the preselected model the session carried in state.json, not
+// silently reset to the site default. The old code set sess.Model =
+// defaultModelFor(SessionSite(sessionID, nil)) on adoption, which ignored
+// the persisted entry entirely — so the model truth dropped on every fresh
+// process resume.
+func TestResumeSessionRestoresPersistedModelAndSite(t *testing.T) {
+	dir := t.TempDir()
+	statePath := filepath.Join(dir, "state.json")
+	t.Setenv("HANDCIUM_STATE_PATH", statePath)
+	t.Setenv("HANDCIUM_RECEIPTS_DIR", filepath.Join(dir, "receipts"))
+
+	// Server A: create a session, pick a non-default model on a non-default
+	// site, and let setModelOption persist both to state.json.
+	var bufA bytes.Buffer
+	srvA := NewServer(&bufA)
+	srvA.StatePath = statePath
+	srvA.Catalog = func(site string) []Model {
+		switch site {
+		case "claude":
+			return []Model{{Slug: "sonnet-5-5", Label: "Sonnet 5.5", Description: "page default"}}
+		}
+		return []Model{
+			{Slug: "auto", Label: "Auto", Description: "the page default"},
+			{Slug: "gpt-x", Label: "GPT X", Description: "only if offered"},
+		}
+	}
+	srvA.DefaultModel = func(site string) string {
+		if site == "claude" {
+			return "sonnet-5-5"
+		}
+		return "auto"
+	}
+	srvA.HandleLine(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}}`)
+	srvA.HandleLine(`{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp/proj"}}`)
+	sessID := findID(decodeLines(t, &bufA), 2).Result["sessionId"].(string)
+
+	// Pick claude:sonnet-5-5 — a non-default site with its own default model.
+	// Then pick gpt-x on chatgpt to prove the model (not just the site) is restored.
+	setLine, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0", "id": 3, "method": "session/set_config_option",
+		"params": map[string]any{"sessionId": sessID, "configId": "model", "value": "gpt-x"},
+	})
+	srvA.HandleLine(string(setLine))
+	if entry := entryOf(srvA.loadState(), sessID); entry == nil || entry["model"] != "gpt-x" {
+		t.Fatalf("persisted entry = %v, want model=gpt-x", entry)
+	}
+
+	// Server B: a fresh process over the same state file. resumeSession
+	// adopts the session. The in-memory sess.Model must be the persisted
+	// gpt-x, not the chatgpt site default (auto).
+	var bufB bytes.Buffer
+	srvB := NewServer(&bufB)
+	srvB.StatePath = statePath
+	srvB.Catalog = srvA.Catalog
+	srvB.DefaultModel = srvA.DefaultModel
+	resumeLine, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0", "id": 10, "method": "session/resume",
+		"params": map[string]any{"sessionId": sessID, "cwd": "/tmp/proj"},
+	})
+	srvB.HandleLine(string(resumeLine))
+	mB := findID(decodeLines(t, &bufB), 10)
+	if mB == nil || mB.Error != nil {
+		t.Fatalf("resume reply = %+v", mB)
+	}
+
+	// The adopted in-memory session must carry the persisted model.
+	srvB.mu.Lock()
+	adopted := srvB.sessions[sessID]
+	srvB.mu.Unlock()
+	if adopted == nil {
+		t.Fatal("resume did not adopt the session")
+	}
+	if adopted.Model != "gpt-x" {
+		t.Fatalf("adopted sess.Model = %q, want gpt-x (persisted), not the site default", adopted.Model)
+	}
+
+	// currentModel must also return the persisted model for the adopted session.
+	if got := srvB.currentModel(adopted, "chatgpt"); got != "gpt-x" {
+		t.Fatalf("currentModel(adopted) = %q, want gpt-x", got)
+	}
+
+	// Now prove the site is restored too: persist a claude-bound session and
+	// resume it in yet another fresh process.
+	srvA.stateUpdate("sess_claude", map[string]any{"site": "claude", "model": "sonnet-5-5"}, nil)
+	var bufC bytes.Buffer
+	srvC := NewServer(&bufC)
+	srvC.StatePath = statePath
+	srvC.Catalog = srvA.Catalog
+	srvC.DefaultModel = srvA.DefaultModel
+	resumeLine2, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0", "id": 11, "method": "session/resume",
+		"params": map[string]any{"sessionId": "sess_claude", "cwd": "/tmp/proj"},
+	})
+	srvC.HandleLine(string(resumeLine2))
+	srvC.mu.Lock()
+	adoptedC := srvC.sessions["sess_claude"]
+	srvC.mu.Unlock()
+	if adoptedC == nil {
+		t.Fatal("resume did not adopt sess_claude")
+	}
+	if adoptedC.Site != "claude" {
+		t.Fatalf("adopted sess.Site = %q, want claude (persisted)", adoptedC.Site)
+	}
+	if adoptedC.Model != "sonnet-5-5" {
+		t.Fatalf("adopted sess.Model = %q, want sonnet-5-5 (persisted)", adoptedC.Model)
+	}
+	if got := srvC.SessionSite("sess_claude", nil); got != "claude" {
+		t.Fatalf("SessionSite after resume = %q, want claude", got)
+	}
+}
+
 type cancelOnFirstWrite struct {
 	buf    *syncBuffer
 	cancel context.CancelFunc
