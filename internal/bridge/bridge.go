@@ -265,7 +265,7 @@ func LoadToken(path string) (string, error) {
 	tok, err := bridgecommand.ReadTokenFile(path)
 	if err != nil || tok == "" {
 		return "", fmt.Errorf("bridge token missing or empty: %s "+
-			"(create both copies with: python3 tools/rotate-token.py --apply)", path)
+			"(create both copies with: handcium rotate-token --apply)", path)
 	}
 	return tok, nil
 }

@@ -339,19 +339,46 @@ func (s *Server) bridge(cmd map[string]any, timeout float64) (map[string]any, er
 		return nil, errors.New("ERR_SCOPED_UNCONFIRMED: bridge did not confirm the command; do not replay")
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-		return nil, errors.New(bridgecommand.TokenRefusal(""))
+	const maxReceipt = 16 << 20
+	// Read the body before judging the status: a 403 refusal (bad token, host
+	// or origin) and a 409 reload refusal carry the reason in the body and are
+	// written without a scopedProtocol, so a status check that ran first would
+	// replace their own sentence with a generic one.
+	raw, readErr := io.ReadAll(io.LimitReader(resp.Body, maxReceipt+1))
+	if resp.StatusCode == http.StatusUnauthorized {
+		return nil, errors.New(bridgecommand.TokenRefusal(refusalSaid(raw)))
+	}
+	if resp.StatusCode == http.StatusForbidden {
+		// The bridge writes its token refusal through TokenRefusal, so the
+		// repair line is normally already there. A host or origin refusal is
+		// not a token problem, and pasting the token repair onto it would send
+		// the person to the wrong fix.
+		said := refusalSaid(raw)
+		if said == "" {
+			return nil, errors.New(bridgecommand.TokenRefusal(""))
+		}
+		if strings.Contains(strings.ToLower(said), "token") {
+			return nil, errors.New(bridgecommand.TokenRefusal(said))
+		}
+		return nil, errors.New(said)
 	}
 	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed {
 		return nil, errors.New("ERR_SCOPED_CAPABILITY: this bridge does not support scoped browser commands")
 	}
-	const maxReceipt = 16 << 20
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxReceipt+1))
-	if err != nil || len(raw) > maxReceipt {
+	if readErr != nil || len(raw) > maxReceipt {
 		return nil, errors.New("ERR_SCOPED_UNCONFIRMED: unreadable bridge receipt; do not replay")
 	}
 	var out map[string]any
-	if json.Unmarshal(raw, &out) != nil || out["scopedProtocol"] != lease.ScopedProtocol {
+	if json.Unmarshal(raw, &out) != nil {
+		return nil, errors.New("ERR_SCOPED_UNCONFIRMED: missing versioned bridge receipt; do not replay")
+	}
+	if out["scopedProtocol"] != lease.ScopedProtocol {
+		// A refusal that carries its own sentence (a 409 reload, or any other
+		// reply the bridge refused before dispatch) is the answer the person
+		// needs; the receipt guard still refuses a replay.
+		if said := bridgecommand.UnconfirmedRefusal(out); said != "" {
+			return nil, errors.New("ERR_SCOPED_UNCONFIRMED: " + said)
+		}
 		return nil, errors.New("ERR_SCOPED_UNCONFIRMED: missing versioned bridge receipt; do not replay")
 	}
 	ok, typed := out["ok"].(bool)
@@ -1074,6 +1101,19 @@ func strAny(v any) string {
 	default:
 		return fmt.Sprint(t)
 	}
+}
+
+// refusalSaid returns the bridge's own sentence from a refusal body, or "" when
+// the body is empty or is not JSON.
+func refusalSaid(raw []byte) string {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return ""
+	}
+	var out map[string]any
+	if json.Unmarshal(raw, &out) != nil {
+		return ""
+	}
+	return strAny(out["error"])
 }
 
 func intVal(v any) int64 {

@@ -434,7 +434,7 @@ func PollDiagnosis(health map[string]any) string {
 	}
 	return fmt.Sprintf("the extension is polling with a token the bridge refuses "+
 		"(%d poll(s), last %.0fs ago), so either its extension/bridge-token.txt is "+
-		"out of date, or Dia is not running. If Dia is open, run tools/rotate-token.py --apply "+
+		"out of date, or Dia is not running. If Dia is open, run handcium rotate-token --apply "+
 		"(it writes both sides), then Reload the extension in chrome://extensions.", refused, ago)
 }
 
@@ -490,7 +490,7 @@ func sortByLeaseAge(agents []string, leases map[string]float64) {
 // TokenRepair is the one repair sentence every surface shows on a token
 // refusal, so the MCP server, the CLI and the extension cannot drift apart.
 const TokenRepair = "The bridge and the extension hold different tokens: write both copies with " +
-	".venv/bin/python tools/rotate-token.py --apply, then Reload the extension in " +
+	"handcium rotate-token --apply, then Reload the extension in " +
 	"chrome://extensions; a bridge started before the token changed needs a restart."
 
 // TokenRefusal returns said with the repair appended once. Idempotent.
@@ -504,6 +504,34 @@ func TokenRefusal(said string) string {
 		said += "."
 	}
 	return strings.TrimSpace(said + " " + TokenRepair)
+}
+
+// UnconfirmedRefusal is the one line a caller gets when the bridge answered
+// with a refusal of its own but no scoped receipt: the bridge's reason first,
+// then the do-not-replay guard. A bad token, host or origin (403) and a reload
+// the bridge must not queue (409) are written without a scopedProtocol, so a
+// receipt check that ran first would replace the real reason with "missing
+// receipt" and leave the person guessing. It returns "" when the reply carries
+// no reason, so the caller keeps its own missing-receipt text.
+func UnconfirmedRefusal(reply map[string]any) string {
+	if reply == nil {
+		return ""
+	}
+	if ok, typed := reply["ok"].(bool); !typed || ok {
+		return ""
+	}
+	said := strings.TrimSpace(pythonStr(reply["error"]))
+	if code := strings.TrimSpace(pythonStr(reply["code"])); code != "" {
+		if said == "" {
+			said = code
+		} else {
+			said = code + ": " + said
+		}
+	}
+	if said == "" {
+		return ""
+	}
+	return strings.TrimRight(said, ".") + "; do not replay"
 }
 
 func numValue(v any) (float64, bool) {

@@ -336,14 +336,31 @@ func Open(ctx context.Context, driver Driver, site *sites.Site, session string, 
 	}
 	if !active {
 		if err := driver.ActivateTab(ctx, tab.ID()); err != nil {
+			releaseClaimed(tab)
 			return nil, err
 		}
 	}
 	conv := &Conversation{Tab: tab, Site: site, Session: session, Driver: driver}
 	if err := conv.Boot(ctx, 0); err != nil {
+		releaseClaimed(tab)
 		return nil, err
 	}
 	return conv, nil
+}
+
+// releaseClaimed gives back the tab Open just claimed when the open stops
+// early. The claim holds one of a helper's two leased window slots from
+// Claim onwards, and a nil Conversation leaves the caller nothing to close,
+// so the tab is released here or its slot is lost for the session's life.
+// Only the claimed tab is touched; a failed release is logged and never
+// masks the error that stopped the open.
+func releaseClaimed(tab Tab) {
+	if tab == nil {
+		return
+	}
+	if err := tab.Close(); err != nil {
+		logf("open stopped after claim; releasing tab %d: %v", tab.ID(), err)
+	}
 }
 
 // Attach reattaches to a tab opened earlier, for a later turn. It errors
