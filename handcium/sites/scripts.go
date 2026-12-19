@@ -96,17 +96,37 @@ func buildSampleScript(spec sampleSpec) string {
 // confirmSendBlock returns the shared 350ms post-click confirmation statements
 // used by async Send scripts. It expects `c` (composer) and `send` (button) to
 // be bound in the enclosing async IIFE.
-func confirmSendBlock(movedExpr string) string {
+//
+// The confirmation is evidence-based (insight 74963e77): it captures the
+// pre-click state — composer text length, stop-button presence, URL — and
+// passes only when a post-click read shows a delta: the composer cleared, a
+// stop button appeared that was not there before, or the URL changed. A static
+// pathname match would pass on every follow-up turn (the conversation URL
+// already matches), so the delta between pre-send and post-send reads is the
+// proof. extraExpr is an optional per-site hook for additional evidence
+// (e.g. Claude's streaming indicator); empty means no site-specific hook.
+func confirmSendBlock(extraExpr string) string {
+	extraDecl := ""
+	extraCond := ""
+	if extraExpr != "" {
+		extraDecl = fmt.Sprintf("  const extra = %s;\n", extraExpr)
+		extraCond = " || extra"
+	}
 	return fmt.Sprintf(`  const before = (c.innerText || '').length;
-  send.click();
-  await new Promise(r => setTimeout(r, 350));
-  const cleared = (c.innerText || '').length < before;
-  const moved = %s;
-  const stopping = [...document.querySelectorAll('button')].some(
+  const stopBefore = [...document.querySelectorAll('button')].some(
     b => b.getBoundingClientRect().width > 0 &&
          (b.getAttribute('aria-label') || '').toLowerCase().startsWith('stop'));
-  if (moved || stopping || cleared) return JSON.stringify({ok: true});
-  return JSON.stringify({ok: false, why: 'the click did not take yet'});`, movedExpr)
+  const urlBefore = location.href;
+  send.click();
+  await new Promise(r => setTimeout(r, 350));
+  const cleared = before > 0 && (c.innerText || '').length < before;
+  const stopAfter = [...document.querySelectorAll('button')].some(
+    b => b.getBoundingClientRect().width > 0 &&
+         (b.getAttribute('aria-label') || '').toLowerCase().startsWith('stop'));
+  const newStop = stopAfter && !stopBefore;
+  const urlChanged = location.href !== urlBefore;
+%s  if (cleared || newStop || urlChanged%s) return JSON.stringify({ok: true});
+  return JSON.stringify({ok: false, why: 'the click did not take yet'});`, extraDecl, extraCond)
 }
 
 // stopByLabels builds a Stop script that finds the first visible button whose

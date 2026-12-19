@@ -231,33 +231,96 @@ func TestSampleScriptPayloadAndExports(t *testing.T) {
 }
 
 func TestSendScriptConfirmation(t *testing.T) {
-	asyncCases := []struct {
-		site      *Site
-		movedExpr string
-	}{
-		{Claude, `location.pathname !== '/new' && /^\/chat\//.test(location.pathname)`},
-		{Gemini, `/^\/app\/[0-9a-f-]{8,}/.test(location.pathname)`},
-		{Mistral, `/^\/work\/[0-9a-f-]{8,}/.test(location.pathname)`},
-	}
-	for _, tc := range asyncCases {
+	// Insight 74963e77: the post-click confirmation must be evidence-based,
+	// not a static pathname match. A pathname check is already true on any
+	// follow-up turn (you are already in /chat/...), so the send script
+	// returned ok:true even when the click did nothing. The fix captures
+	// pre-click state (composer text length, stop-button presence, URL) and
+	// passes only when a post-click read shows a delta.
+	asyncSites := []*Site{Claude, Gemini, Mistral}
+	for _, s := range asyncSites {
 		for _, tok := range []string{
 			"(async () => {",
 			"__COMPOSER__",
 			"setTimeout(r, 350)",
-			tc.movedExpr,
-			"if (moved || stopping || cleared) return JSON.stringify({ok: true});",
+			// Pre-click state capture:
+			"const before = (c.innerText || '').length;",
+			"const stopBefore =",
+			"const urlBefore = location.href;",
+			// Post-click delta evidence:
+			"const cleared = before > 0 && (c.innerText || '').length < before;",
+			"const newStop = stopAfter && !stopBefore;",
+			"const urlChanged = location.href !== urlBefore;",
+			// The confirmation condition uses deltas, not a static pathname:
+			"if (cleared || newStop || urlChanged",
 			"return JSON.stringify({ok: false, why: 'the click did not take yet'});",
 		} {
-			if !strings.Contains(tc.site.Send, tok) {
-				t.Errorf("%s.Send missing %q", tc.site.ID, tok)
+			if !strings.Contains(s.Send, tok) {
+				t.Errorf("%s.Send missing %q", s.ID, tok)
 			}
 		}
+		// The old static pathname match must NOT appear as a confirmation
+		// condition. These expressions are already true on follow-up turns.
+		for _, stale := range []string{
+			"const moved =",
+			"if (moved || stopping || cleared)",
+			"location.pathname !== '/new'",
+			`/^\/chat\//.test(location.pathname)`,
+			`/^\/app\/[0-9a-f-]{8,}/.test(location.pathname)`,
+			`/^\/work\/[0-9a-f-]{8,}/.test(location.pathname)`,
+		} {
+			if strings.Contains(s.Send, stale) {
+				t.Errorf("%s.Send still has static pathname check %q", s.ID, stale)
+			}
+		}
+	}
+	// Claude supplies a per-site hook: its streaming indicator is additional
+	// evidence the send took effect.
+	if !strings.Contains(Claude.Send, "data-is-streaming") {
+		t.Error("claude.Send must include its streaming indicator as per-site evidence")
 	}
 	if strings.Contains(ChatGPT.Send, "async") || strings.Contains(ChatGPT.Send, "setTimeout") {
 		t.Error("chatgpt.Send must stay synchronous without a 350ms wait")
 	}
 	if !strings.Contains(ChatGPT.Send, "=== 'Send'") {
 		t.Error("chatgpt.Send must match exact-case 'Send'")
+	}
+}
+
+// TestConfirmSendBlockEvidenceBased verifies the shared confirmSendBlock
+// generates pre/post delta checks, not a static pathname match. This is the
+// unit-level guard for insight 74963e77.
+func TestConfirmSendBlockEvidenceBased(t *testing.T) {
+	block := confirmSendBlock("")
+	for _, tok := range []string{
+		"const before = (c.innerText || '').length;",
+		"const stopBefore =",
+		"const urlBefore = location.href;",
+		"send.click();",
+		"setTimeout(r, 350)",
+		"const cleared = before > 0 && (c.innerText || '').length < before;",
+		"const stopAfter =",
+		"const newStop = stopAfter && !stopBefore;",
+		"const urlChanged = location.href !== urlBefore;",
+		"if (cleared || newStop || urlChanged) return JSON.stringify({ok: true});",
+		"return JSON.stringify({ok: false, why: 'the click did not take yet'});",
+	} {
+		if !strings.Contains(block, tok) {
+			t.Errorf("confirmSendBlock(\"\") missing %q", tok)
+		}
+	}
+	// No static pathname match:
+	if strings.Contains(block, "const moved =") || strings.Contains(block, "location.pathname") {
+		t.Error("confirmSendBlock(\"\") must not contain a static pathname check")
+	}
+
+	// With a per-site hook, the hook appears as additional evidence:
+	block2 := confirmSendBlock(`!!document.querySelector('[data-is-streaming="true"]')`)
+	if !strings.Contains(block2, `const extra = !!document.querySelector('[data-is-streaming="true"]');`) {
+		t.Error("confirmSendBlock with hook must declare the extra evidence")
+	}
+	if !strings.Contains(block2, "if (cleared || newStop || urlChanged || extra) return JSON.stringify({ok: true});") {
+		t.Error("confirmSendBlock with hook must include extra in the condition")
 	}
 }
 

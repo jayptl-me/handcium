@@ -22,7 +22,7 @@ var claudeSend = `(async () => {
       'button[data-testid="chat-input-send"], button[type="submit"]')]
     .filter(b => vis(b) && !b.disabled).pop();
   if (!send) return JSON.stringify({ok: false, why: 'no enabled send button yet'});
-` + confirmSendBlock(`location.pathname !== '/new' && /^\/chat\//.test(location.pathname)`) + `
+` + confirmSendBlock(`!!document.querySelector('[data-is-streaming="true"]')`) + `
 })()`
 
 var claudeStop = stopByLabels(false, "stop response", "stop")

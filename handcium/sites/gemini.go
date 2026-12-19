@@ -21,7 +21,7 @@ var geminiSend = `(async () => {
     .filter(b => vis(b) && !b.disabled &&
       /send/i.test(b.getAttribute('aria-label') || '')).pop();
   if (!send) return JSON.stringify({ok: false, why: 'no enabled send button yet'});
-` + confirmSendBlock(`/^\/app\/[0-9a-f-]{8,}/.test(location.pathname)`) + `
+` + confirmSendBlock("") + `
 })()`
 
 // Gemini's stop script answers ok whether or not a stop control was found,

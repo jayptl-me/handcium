@@ -19,7 +19,7 @@ var mistralSend = `(async () => {
   const send = [...(form || document).querySelectorAll('button[type="submit"]')]
     .filter(b => !b.disabled && b.getBoundingClientRect().width > 0).pop();
   if (!send) return JSON.stringify({ok: false, why: 'no enabled submit button yet'});
-` + confirmSendBlock(`/^\/work\/[0-9a-f-]{8,}/.test(location.pathname)`) + `
+` + confirmSendBlock("") + `
 })()`
 
 var mistralStop = stopByLabels(false, "stop generation", "stop", "cancel", "arrêter", "annuler")
