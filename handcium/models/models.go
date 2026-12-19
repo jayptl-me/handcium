@@ -160,11 +160,37 @@ func stripEffort(key string) string {
 	return key
 }
 
+// digitBounded reports whether a match ending at byte offset end inside the
+// normalized key k stops at a digit boundary: the next character must not be
+// a digit, so a longer version never reads as a shorter model ("Opus 5.6"
+// is not "Opus 5", "GPT-6.3" is not "GPT-6").
+func digitBounded(k string, end int) bool {
+	return end >= len(k) || k[end] < '0' || k[end] > '9'
+}
+
+// boundedIndex returns the offset of the first occurrence of n in k that
+// stops at a digit boundary, or -1 when every occurrence runs into a digit.
+func boundedIndex(k, n string) int {
+	for from := 0; from+len(n) <= len(k); {
+		i := strings.Index(k[from:], n)
+		if i < 0 {
+			return -1
+		}
+		i += from
+		if digitBounded(k, i+len(n)) {
+			return i
+		}
+		from = i + 1
+	}
+	return -1
+}
+
 // Match returns the catalog value a page label names, in fixed order:
 // exact name or value, effort-stripped exact (trigger labels carry the
 // effort), longest-name prefix (menu rows trail descriptions), then
-// longest-name containment (Gemini rows put the description first). An
-// unoffered name matches nothing.
+// longest-name containment (Gemini rows put the description first). Prefix
+// and containment stop at a digit boundary, so a longer version never reads
+// as a shorter model. An unoffered name matches nothing.
 func Match(label, site string) (string, bool) {
 	key := Normalize(label)
 	if key == "" {
@@ -196,7 +222,7 @@ func Match(label, site string) (string, bool) {
 	for _, e := range cat {
 		n := Normalize(e.Name)
 		for _, k := range keys {
-			if strings.HasPrefix(k, n) && len(n) > bestLen {
+			if strings.HasPrefix(k, n) && digitBounded(k, len(n)) && len(n) > bestLen {
 				bestValue, bestLen = e.Value, len(n)
 			}
 		}
@@ -207,7 +233,7 @@ func Match(label, site string) (string, bool) {
 	for _, e := range cat {
 		n := Normalize(e.Name)
 		for _, k := range keys {
-			if strings.Contains(k, n) && len(n) > bestLen {
+			if boundedIndex(k, n) >= 0 && len(n) > bestLen {
 				bestValue, bestLen = e.Value, len(n)
 			}
 		}

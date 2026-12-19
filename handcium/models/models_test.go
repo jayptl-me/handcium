@@ -59,6 +59,25 @@ func TestUnofferedMatchesNothing(t *testing.T) {
 	}
 }
 
+func mustNotMatch(t *testing.T, label, site string) {
+	t.Helper()
+	if got, ok := Match(label, site); ok {
+		t.Fatalf("match(%q,%q) = %q,true; want no match (digit boundary)", label, site, got)
+	}
+}
+
+// A longer version must never read as the shorter model: matching stops at
+// a digit boundary, so a version the catalog does not offer matches nothing
+// instead of stealing the stale shorter row (insight 7122cf09).
+func TestMatchStopsAtADigitBoundary(t *testing.T) {
+	mustNotMatch(t, "Opus 5.6", "claude") // not "opus-5"
+	mustNotMatch(t, "GPT-6.3", "chatgpt") // not "gpt-6"
+	mustNotMatch(t, "Opus 5.6 Locked unless Pro", "claude")
+	// The boundary stops digits only: a name followed by a word still matches.
+	mustMatch(t, "GPT-6 Luna top menu", "chatgpt", "gpt-6-luna")
+	mustMatch(t, "Opus 5 High", "claude", "opus-5")
+}
+
 // Free-tier names researched 2026-12-11 (handcium-harness research report):
 // ChatGPT Instant/Think are real free picker labels; Claude Sonnet 4.6 left
 // the selector on 8 Dec 2026; Gemini Neon is Pro+, Carbon Ultra-only, and

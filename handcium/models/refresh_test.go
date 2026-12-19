@@ -163,6 +163,37 @@ func TestMergeCatalogKeepsDefault(t *testing.T) {
 	}
 }
 
+// A new live row must survive the merge under its own name and slug value.
+// Boundary-less matching used to steal the stale static row's value, and the
+// dedupe then swapped the live row for that stale static entry
+// (refresh.go:782-784, insight 7122cf09).
+func TestMergeCatalogNewLiveRowSurvivesDedupe(t *testing.T) {
+	t.Setenv("HANDCIUM_MODELS_CACHE", filepath.Join(t.TempDir(), "models-cache.json"))
+	ReloadCache()
+
+	entries := ParseMenu("claude", []string{"Opus 5.6\nLocked unless Pro"})
+	if len(entries) != 1 {
+		t.Fatalf("parsed %d rows, want 1: %+v", len(entries), entries)
+	}
+	if entries[0].Value != "opus-5-6" || entries[0].Name != "Opus 5.6" {
+		t.Fatalf("new live row = %+v, want its own slug value opus-5-6", entries[0])
+	}
+
+	got := mergeCatalog("claude", ClaudeCatalog, SiteCache{Complete: true, Entries: CacheEntries(entries)})
+	survived := false
+	for _, e := range got {
+		if e.Value == "opus-5-6" && e.Name == "Opus 5.6" {
+			survived = true
+		}
+		if e.Value == "opus-5" && e.Name != "Opus 5" {
+			t.Fatalf("live row swapped for the stale static entry: %+v", e)
+		}
+	}
+	if !survived {
+		t.Fatalf("new live row did not survive the merge: %+v", got)
+	}
+}
+
 func TestCatalogServesCacheAndFallsBack(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "models-cache.json")
 	t.Setenv("HANDCIUM_MODELS_CACHE", path)
