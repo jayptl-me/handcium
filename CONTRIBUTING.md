@@ -4,7 +4,7 @@ Handcium is one Go binary plus a Dia browser extension. Thank you for helping. T
 
 ## Build
 
-You need Go 1.26 or newer and [bun](https://bun.sh) (tests for the extension only).
+You need Go 1.27.5 or newer and [bun](https://bun.sh) (tests for the extension only).
 
 ```bash
 go build -o handcium ./cmd/handcium
@@ -23,9 +23,7 @@ bun test tests/     # extension logic
 
 # outside-in MCP parity suite (fake extension) runs against the built binary
 go build -o bin/handcium ./cmd/handcium
-DIAMCP_BRIDGE_CMD="[\"$PWD/bin/handcium\",\"bridge\",\"serve\"]" \
-DIAMCP_SERVER_CMD="[\"$PWD/bin/handcium\",\"serve\"]" \
-bun test parity/
+HANDCIUM_BIN="$PWD/bin/handcium" bun test parity/
 ```
 
 CI runs exactly these on every pull request. A change is ready when all of them pass on your branch.
