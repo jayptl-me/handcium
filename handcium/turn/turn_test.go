@@ -125,6 +125,48 @@ func TestOpenLeasesExactlyOneWindowForTheClaim(t *testing.T) {
 	}
 }
 
+// Insight 023161b6: Open holds one of a helper's two leased window slots from
+// Claim onwards, so a tab left behind when ActivateTab or Boot fails costs that
+// helper half its capacity, and the nil Conversation leaves callers nothing to
+// close. Both stops must release the tab they claimed, and only that tab.
+func TestOpenReleasesTheClaimedTabWhenActivationFails(t *testing.T) {
+	claimed := &fakeTab{id: 31}
+	bystander := &fakeTab{id: 32}
+	drv := &fakeDriver{
+		ensureWinID: 5,
+		claimTabs:   []Tab{claimed, bystander},
+		activateErr: errors.New("activation unconfirmed"),
+	}
+	conv, err := Open(context.Background(), drv, testSite("", false, 0), "s1", false)
+	if conv != nil || err == nil {
+		t.Fatalf("conv=%v err=%v, want the activation stop", conv, err)
+	}
+	if len(drv.activated) != 1 || drv.activated[0] != 31 {
+		t.Fatalf("activated = %v, want [31]", drv.activated)
+	}
+	if !claimed.closed {
+		t.Fatal("the claimed tab was not released after ActivateTab failed")
+	}
+	if bystander.closed {
+		t.Fatal("Open released a tab it never claimed")
+	}
+	if left := drv.claimTabs; len(left) != 1 || left[0] != bystander {
+		t.Fatalf("claim queue = %v, want the bystander still unclaimed", left)
+	}
+}
+
+func TestOpenReleasesTheClaimedTabWhenBootFails(t *testing.T) {
+	tab := &fakeTab{id: 41, sampleErrs: []error{ErrTabClosed}}
+	drv := &fakeDriver{ensureWinID: 5, claimTabs: []Tab{tab}}
+	conv, err := Open(context.Background(), drv, testSite("", false, 0), "s2", true)
+	if conv != nil || !errors.Is(err, ErrTabClosed) {
+		t.Fatalf("conv=%v err=%v, want ErrTabClosed", conv, err)
+	}
+	if !tab.closed {
+		t.Fatal("the claimed tab was not released after Boot failed")
+	}
+}
+
 func pop(q []string, last string) (string, string) {
 	if len(q) == 0 {
 		return last, last
@@ -1037,6 +1079,7 @@ type fakeDriver struct {
 	claimTabs   []Tab
 	claimErrs   []error
 	claimWinIDs []int
+	activateErr error
 	activated   []int
 	attachTab   Tab
 	attachErr   error
@@ -1073,7 +1116,7 @@ func (d *fakeDriver) ActivateTab(_ context.Context, tabID int) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.activated = append(d.activated, tabID)
-	return nil
+	return d.activateErr
 }
 
 func (d *fakeDriver) Attach(_ context.Context, _ int) (Tab, error) {
@@ -1187,6 +1230,9 @@ func TestOpenLifecycle(t *testing.T) {
 	}
 	if len(drv.activated) != 1 || drv.activated[0] != 11 {
 		t.Fatalf("expected ActivateTab(11), got %v", drv.activated)
+	}
+	if tab.closed {
+		t.Fatal("a successful open must keep its claimed tab")
 	}
 
 	// EnsureWindow fails -> no fallback claim (Open returns the error).
