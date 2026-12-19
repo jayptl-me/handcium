@@ -182,7 +182,7 @@ func Page(tab Tab, site string) map[string]any {
 	raw, err := jsString(tab, script)
 	if err != nil {
 		return map[string]any{"ok": false, "label": "", "matched": nil,
-			"why": fmt.Sprintf("the page could not be read (%T)", err)}
+			"why": fmt.Sprintf("the page could not be read: %v", err)}
 	}
 	var state map[string]any
 	if err := json.Unmarshal([]byte(rawOrEmpty(raw)), &state); err != nil || state == nil {
@@ -445,7 +445,7 @@ func Switch(value string, tab Tab, site string) SwitchResult {
 		}
 		return nil
 	}(); err != nil && err != errNotOffered {
-		out.Why = fmt.Sprintf("the page could not be driven (%T)", err)
+		out.Why = fmt.Sprintf("the page could not be driven: %v", err)
 		dismiss(tab)
 	}
 	return out

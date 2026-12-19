@@ -691,6 +691,8 @@ type Options struct {
 // Result is one loop turn: outcome, text, rounds used, tools used.
 // Limit surfaces turn's throttled flag (Python's loop drops it; the agent
 // note exists for it, so Go wires it through on the passthrough returns).
+// Note carries turn's own remedy (bridge_unreadable) through the same
+// passthroughs, so the agent can show it instead of a generic line.
 type Result struct {
 	Outcome string
 	Text    string
@@ -699,6 +701,7 @@ type Result struct {
 	Used    []string
 	Source  string
 	Limit   bool
+	Note    string
 }
 
 func errTypeName(err error) string {
@@ -838,7 +841,7 @@ func Run(ctx context.Context, conv Conv, task string, opts Options) (Result, err
 		}
 		if result.Outcome != "completed" {
 			return Result{Outcome: result.Outcome, Text: result.Text, Seconds: result.Seconds,
-				Steps: index, Used: used, Source: result.Source, Limit: result.Limit}, nil
+				Steps: index, Used: used, Source: result.Source, Limit: result.Limit, Note: result.Note}, nil
 		}
 
 		reply := result.Text
@@ -1002,7 +1005,7 @@ func Run(ctx context.Context, conv Conv, task string, opts Options) (Result, err
 	}
 	if final.Outcome != "completed" {
 		return Result{Outcome: final.Outcome, Text: final.Text, Seconds: final.Seconds,
-			Steps: steps, Used: used, Source: final.Source, Limit: final.Limit}, nil
+			Steps: steps, Used: used, Source: final.Source, Limit: final.Limit, Note: final.Note}, nil
 	}
 	return Result{Outcome: "max_steps", Text: Answer(final.Text), Seconds: final.Seconds,
 		Steps: steps, Used: used, Source: final.Source, Limit: final.Limit}, nil

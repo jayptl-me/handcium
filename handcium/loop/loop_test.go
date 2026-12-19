@@ -593,6 +593,42 @@ func TestRunMaxStepsPreservesMetadata(t *testing.T) {
 	}
 }
 
+// The turn's own note (the bridge_unreadable remedy) must survive the loop's
+// passthrough returns; dropping it left the agent with no remedy to show
+// (insight de2f201a).
+func TestRunCarriesTheTurnsNote(t *testing.T) {
+	ctx, dir := testCtx(t)
+	if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte("hi\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	const note = " — the bridge port answered, but not in a readable form; another process may be holding the port"
+
+	// First Ask does not complete: the step-loop passthrough carries Note.
+	conv := &scriptedConv{turns: []scriptedReply{
+		{res: turn.Result{Outcome: "bridge_unreadable", Text: "halfway", Note: note, Source: "page", Seconds: 3}},
+	}}
+	res, err := Run(ctx, conv, "say hi", Options{Steps: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Outcome != "bridge_unreadable" || res.Note != note {
+		t.Fatalf("step-loop passthrough dropped the note: %+v", res)
+	}
+
+	// Final Ask after the steps run out: the last-chance passthrough carries Note.
+	convFinal := &scriptedConv{turns: []scriptedReply{
+		{res: turn.Result{Outcome: "completed", Text: `TOOL {"name": "read_file", "arguments": {"path": "a.txt"}}`, Source: "dom", Seconds: 1}},
+		{res: turn.Result{Outcome: "bridge_unreadable", Text: "halfway", Note: note, Source: "page", Seconds: 2}},
+	}}
+	res, err = Run(ctx, convFinal, "read a.txt", Options{Steps: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Outcome != "bridge_unreadable" || res.Note != note {
+		t.Fatalf("final-ask passthrough dropped the note: %+v", res)
+	}
+}
+
 func TestPlanEntriesNilAndCap(t *testing.T) {
 	// nil items in []any must be skipped instead of formatted as "<nil>".
 	entries := PlanEntries(map[string]any{

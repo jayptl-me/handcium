@@ -405,6 +405,22 @@ func (s *Server) prompt(rid json.RawMessage, params map[string]any) {
 			s.errorResp(rid, -32001, "The browser extension stopped answering. The session was kept.")
 		}
 		return
+	} else if result.Outcome == "bridge_unreadable" {
+		// The turn's note carries the remedy (another process may hold the
+		// bridge port); the generic branch would drop it.
+		remedy := strings.TrimSpace(result.Note)
+		remedy = strings.TrimSpace(strings.TrimPrefix(remedy, "—"))
+		if remedy == "" {
+			remedy = "the bridge port answered, but not in a readable form"
+		}
+		s.notice(sessionID, "The browser answered unreadably",
+			remedy+". The session and its tools were kept.", "warning")
+		if v2 {
+			finish("end_turn")
+		} else {
+			s.errorResp(rid, -32001, "The bridge port answered in a form the extension could not read. The session was kept.")
+		}
+		return
 	} else if result.Outcome == "asking" {
 		if sentText == "" {
 			s.say(sessionID, result.Text, messageID)

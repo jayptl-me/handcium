@@ -493,6 +493,36 @@ func TestSwitchSubmenuErrors(t *testing.T) {
 	})
 }
 
+// The why strings must carry the error's own text, not its Go type: a person
+// reading "(*errors.errorString)" learns nothing about what broke (insight de2f201a).
+func TestPageReadErrorPrintsTheErrorText(t *testing.T) {
+	tab := &switchScriptTab{pages: []jsReply{{err: errors.New("socket closed by peer")}}}
+	got := Page(tab, "chatgpt")
+	why, _ := got["why"].(string)
+	if !strings.Contains(why, "socket closed by peer") {
+		t.Fatalf("Page why = %q, want the error text", why)
+	}
+	if strings.Contains(why, "errorString") {
+		t.Fatalf("Page why prints the error's type, not its text: %q", why)
+	}
+}
+
+func TestSwitchDriveErrorPrintsTheErrorText(t *testing.T) {
+	stubSwitchSleep(t)
+	tab := &switchScriptTab{
+		pages:    []jsReply{pageJSON(true, "6.2 High", 40, 50)},
+		menus:    []jsReply{menuJSON(map[string]any{"text": "GPT-6.2", "x": 60, "y": 100})},
+		submenus: []jsReply{{err: errors.New("eval failed: target closed")}},
+	}
+	got := Switch("gpt-6-1-sol", tab, "chatgpt")
+	if !strings.Contains(got.Why, "eval failed: target closed") {
+		t.Fatalf("Switch why = %q, want the error text", got.Why)
+	}
+	if strings.Contains(got.Why, "errorString") {
+		t.Fatalf("Switch why prints the error's type, not its text: %q", got.Why)
+	}
+}
+
 func TestSwitchPostClickPageFailures(t *testing.T) {
 	t.Run("post-click js error clears stale page and reports why", func(t *testing.T) {
 		stubSwitchSleep(t)

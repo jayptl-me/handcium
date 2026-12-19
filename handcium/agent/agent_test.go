@@ -298,6 +298,48 @@ func TestPromptWithStubbedTurn(t *testing.T) {
 	}
 }
 
+// bridge_unreadable must get its own honest branch carrying the turn's note:
+// the generic branch dropped the remedy and finished as if nothing was known
+// (insight de2f201a).
+func TestPromptBridgeUnreadableKeepsTheRemedy(t *testing.T) {
+	srv, buf := stubServer(t)
+	srv.LoopRun = func(_ context.Context, _ loop.Conv, _ string, opts loop.Options) (loop.Result, error) {
+		return loop.Result{Outcome: "bridge_unreadable", Note: turn.SquatterNote, Text: "partial answer"}, nil
+	}
+	srv.HandleLine(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}}`)
+	srv.HandleLine(`{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp/proj"}}`)
+	msgs := decodeLines(t, buf)
+	sessionID := findID(msgs, 2).Result["sessionId"].(string)
+
+	promptLine, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0", "id": 5, "method": "session/prompt",
+		"params": map[string]any{
+			"sessionId": sessionID,
+			"prompt":    []any{map[string]any{"type": "text", "text": "<user_request>hi there</user_request>"}},
+		},
+	})
+	srv.HandleLine(string(promptLine))
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if strings.Contains(buf.String(), `"code":-32001`) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	out := buf.String()
+	if !strings.Contains(out, "another process may be holding the port") {
+		t.Fatalf("the turn's remedy note was dropped:\n%s", out)
+	}
+	if strings.Contains(out, "no answer read") {
+		t.Fatalf("bridge_unreadable fell to the generic branch:\n%s", out)
+	}
+	msgs = decodeLines(t, buf)
+	done := findID(msgs, 5)
+	if done == nil || done.Error == nil || done.Error["code"] != float64(-32001) {
+		t.Fatalf("prompt error response = %+v, want -32001", done)
+	}
+}
+
 func TestSetConfigOptionValidation(t *testing.T) {
 	srv, buf := stubServer(t)
 	srv.HandleLine(`{"jsonrpc":"2.0","id":1,"method":"session/set_config_option","params":{"sessionId":"sess_nope","configId":"mode","value":"read"}}`)
