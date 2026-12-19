@@ -508,6 +508,35 @@ func TestCompactHelper(t *testing.T) {
 			t.Fatalf("oldTab should remain open when the ack never completes")
 		}
 	})
+
+	t.Run("brief that never completes is refused before any open", func(t *testing.T) {
+		srv, _ := stubServer(t)
+		site := compactTestSite()
+		oldTab := &scriptTab{
+			id: 10,
+			records: []string{
+				`{"ok":false,"why":"empty"}`,
+				`{"ok":true,"status":"running","text":"partial","messageId":"m2"}`,
+			},
+		}
+		opened := false
+		srv.OpenConv = func(_ context.Context, _ string, _ string, _ map[string]float64) (*turn.Conversation, bool, error) {
+			opened = true
+			return nil, false, errors.New("no window")
+		}
+		oldConv := &turn.Conversation{Tab: oldTab, Site: site, Session: "sess_c8"}
+
+		ok, brief, why := srv.compact(context.Background(), "sess_c8", oldConv)
+		if ok || brief != "" || !strings.Contains(why, "the brief did not arrive (stalled)") {
+			t.Fatalf("compact = (%v, %q, %q), want the unfinished-brief refusal", ok, brief, why)
+		}
+		if opened {
+			t.Fatalf("compaction opened a new chat after a brief that never completed")
+		}
+		if oldTab.closed {
+			t.Fatalf("oldTab should remain open when the brief never completes")
+		}
+	})
 }
 
 type customErr struct{ msg string }
