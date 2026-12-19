@@ -446,6 +446,43 @@ func TestMainModes(t *testing.T) {
 	})
 }
 
+func TestScopedRefusalKeepsItsOwnSentence(t *testing.T) {
+	scoped := map[string]any{"type": "list_tabs", "agent": "one"}
+	posts := 0
+	answer := func(reply map[string]any) map[string]any {
+		return Call(func(string, map[string]any, time.Duration) map[string]any { posts++; return reply }, scoped, time.Second)
+	}
+
+	// A 403 origin refusal is written without a scopedProtocol, so the receipt
+	// check must not bury the reason the person needs.
+	res := answer(map[string]any{"ok": false, "error": "forbidden: untrusted Origin header"})
+	said := asString(res["error"])
+	if res["ok"] != false || res["code"] != "ERR_SCOPED_UNCONFIRMED" {
+		t.Fatalf("res = %v, want a refused scoped command", res)
+	}
+	if !strings.Contains(said, "untrusted Origin header") {
+		t.Fatalf("said = %q, want the origin refusal's own sentence", said)
+	}
+	if strings.Contains(said, "missing scoped command receipt") {
+		t.Fatalf("said = %q, the receipt line replaced the reason", said)
+	}
+
+	// A 409 reload refusal is the same shape and must read the same way.
+	res = answer(map[string]any{"ok": false, "error": "the browser is still running 2 command(s), so a reload now can leave it silent."})
+	if said := asString(res["error"]); !strings.Contains(said, "still running 2 command(s)") {
+		t.Fatalf("said = %q, want the reload refusal's own sentence", said)
+	}
+
+	// A reply with no sentence keeps the receipt refusal, and nothing replays.
+	res = answer(map[string]any{"ok": false})
+	if said := asString(res["error"]); !strings.Contains(said, "missing scoped command receipt") {
+		t.Fatalf("said = %q, want the receipt refusal when the reply says nothing", said)
+	}
+	if posts != 3 {
+		t.Fatalf("posts = %d, want exactly one post per call and no replay", posts)
+	}
+}
+
 func TestNamedCallCannotFallBackOrReportPartialCleanupAsSuccess(t *testing.T) {
 	calls := 0
 	post := func(path string, payload map[string]any, timeout time.Duration) map[string]any {

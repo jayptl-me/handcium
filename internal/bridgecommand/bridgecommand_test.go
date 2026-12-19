@@ -138,6 +138,30 @@ func TestTokenRefusalAddedOnce(t *testing.T) {
 	}
 }
 
+func TestUnconfirmedRefusalKeepsTheReason(t *testing.T) {
+	if got := UnconfirmedRefusal(map[string]any{"ok": false, "error": "forbidden: untrusted Origin header"}); got != "forbidden: untrusted Origin header; do not replay" {
+		t.Fatalf("origin refusal = %q", got)
+	}
+	if got := UnconfirmedRefusal(map[string]any{"ok": false, "code": "ERR_X", "error": "bridge exploded."}); got != "ERR_X: bridge exploded; do not replay" {
+		t.Fatalf("coded refusal = %q", got)
+	}
+	if got := UnconfirmedRefusal(map[string]any{"ok": false, "code": "ERR_X"}); got != "ERR_X; do not replay" {
+		t.Fatalf("code-only refusal = %q", got)
+	}
+	// Negative controls: a success, a reply with no verdict, and an empty
+	// reply must all stay silent so the caller keeps its missing-receipt text.
+	for _, reply := range []map[string]any{
+		{"ok": true, "error": "ignored"},
+		{"error": "no verdict"},
+		{},
+		nil,
+	} {
+		if got := UnconfirmedRefusal(reply); got != "" {
+			t.Fatalf("reply %v = %q, want no sentence", reply, got)
+		}
+	}
+}
+
 func TestCarriesReloadAndRefusal(t *testing.T) {
 	bare := map[string]any{"type": "reload_extension"}
 	if !CarriesReload(bare) {

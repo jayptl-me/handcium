@@ -117,6 +117,44 @@ func TestBridgeTransportErrorsAndTokenRefusal(t *testing.T) {
 		}
 	})
 
+	t.Run("HTTP 403 origin refusal surfaces its own sentence", func(t *testing.T) {
+		// The bridge writes a host or origin refusal without a scopedProtocol,
+		// so the status check must not replace its reason with the token repair.
+		mb := newMockBridge(t)
+		mb.onRequest(func(w http.ResponseWriter, r *http.Request, rec recordedRequest) {
+			w.WriteHeader(http.StatusForbidden)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "forbidden: untrusted Origin header"})
+		})
+		s := newTestServer(t, mb)
+
+		_, err := s.bridge(map[string]any{"type": "list_tabs"}, 5)
+		if err == nil || !strings.Contains(err.Error(), "untrusted Origin header") {
+			t.Fatalf("err = %v, want the origin refusal's own sentence", err)
+		}
+		if strings.Contains(err.Error(), "hold different tokens") {
+			t.Fatalf("err = %v, the token repair was pasted onto an origin refusal", err)
+		}
+	})
+
+	t.Run("HTTP 409 reload refusal surfaces its own sentence", func(t *testing.T) {
+		// A 409 refusal carries its reason in the body and no scopedProtocol,
+		// so the receipt check must not bury it under "missing receipt".
+		mb := newMockBridge(t)
+		mb.onRequest(func(w http.ResponseWriter, r *http.Request, rec recordedRequest) {
+			w.WriteHeader(http.StatusConflict)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "the browser is still running 2 command(s), so a reload now can leave it silent."})
+		})
+		s := newTestServer(t, mb)
+
+		_, err := s.bridge(map[string]any{"type": "list_tabs"}, 5)
+		if err == nil || !strings.Contains(err.Error(), "still running 2 command(s)") {
+			t.Fatalf("err = %v, want the reload refusal's own sentence", err)
+		}
+		if strings.Contains(err.Error(), "missing versioned bridge receipt") {
+			t.Fatalf("err = %v, the receipt line replaced the reason", err)
+		}
+	})
+
 	t.Run("HTTP 500 scoped error surfaces, empty 502 is missing receipt", func(t *testing.T) {
 		mb := newMockBridge(t)
 		mb.onRequest(func(w http.ResponseWriter, r *http.Request, rec recordedRequest) {

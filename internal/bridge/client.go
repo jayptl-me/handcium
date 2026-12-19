@@ -105,6 +105,12 @@ func Call(post Poster, cmd map[string]any, timeout time.Duration) map[string]any
 			"cmd": lease.ScopedCommand(cmd), "timeout": timeout.Seconds(),
 		}, timeout+10*time.Second)
 		if res["scopedProtocol"] != lease.ScopedProtocol {
+			// A bridge refusal (403 token/host/origin, 409 reload) is written
+			// without a scopedProtocol, so read its own sentence before the
+			// receipt check replaces the reason a person needs.
+			if said := bridgecommand.UnconfirmedRefusal(res); said != "" {
+				return map[string]any{"ok": false, "code": "ERR_SCOPED_UNCONFIRMED", "error": said}
+			}
 			return map[string]any{"ok": false, "code": "ERR_SCOPED_UNCONFIRMED",
 				"error": "missing scoped command receipt; do not replay"}
 		}
