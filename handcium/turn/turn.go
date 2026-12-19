@@ -38,8 +38,8 @@ const (
 	AsleepAfterS  = 20.0
 )
 
-// RecordAfter and RecordEvery are vars (not consts) so tests can shrink
-// the cadence; production keeps the measured values above.
+// RecordAfter, RecordEvery and heartbeatEvery are vars (not consts) so
+// tests can shrink the cadence; production keeps the values above.
 var (
 	RecordAfter        = time.Duration(RecordAfterS * float64(time.Second))
 	RecordEvery        = time.Duration(RecordEveryS * float64(time.Second))
@@ -51,6 +51,7 @@ var (
 	reloadPollEvery    = time.Second
 	asleepAfter        = time.Duration(AsleepAfterS * float64(time.Second))
 	bridgeHealthEvery  = time.Duration(BridgeHealthS * float64(time.Second))
+	heartbeatEvery     = 15 * time.Second
 )
 
 // FrozenMarker is Dia's refusal for page work on a parked tab. Every
@@ -766,6 +767,8 @@ func (c *Conversation) Wait(ctx context.Context, opts WaitOptions) (Result, erro
 	interval := sampleInterval(c)
 	tick := time.NewTicker(interval)
 	defer tick.Stop()
+	heartbeat := time.NewTicker(heartbeatEvery)
+	defer heartbeat.Stop()
 	limit := opts.LimitS
 	if limit <= 0 {
 		limit = 900
@@ -967,6 +970,19 @@ func (c *Conversation) Wait(ctx context.Context, opts WaitOptions) (Result, erro
 			c.tidy(ctx)
 			Stuck.GiveUp(c.Session, "the page went still with an empty answer")
 			return finish(Result{Outcome: "stalled", Text: "", URL: after.URL})
+		}
+		// A wait whose page has not moved still owes the client a sign of
+		// life: on the heartbeat cadence, report the elapsed seconds and
+		// the unchanged state. A repainting page speaks for itself on the
+		// text-change path, which this never touches.
+		if text == lastText {
+			select {
+			case <-heartbeat.C:
+				if progress != nil {
+					progress(fmt.Sprintf("still waiting: %.0fs elapsed, the page has not changed", elapsed()))
+				}
+			default:
+			}
 		}
 		lastText = text
 		select {

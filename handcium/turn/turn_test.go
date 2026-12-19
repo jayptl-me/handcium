@@ -376,6 +376,84 @@ func TestWaitUnstatedRecord(t *testing.T) {
 	}
 }
 
+func TestWaitSilentWaitHeartbeats(t *testing.T) {
+	fastCadence(t)
+	old := heartbeatEvery
+	heartbeatEvery = 15 * time.Millisecond
+	t.Cleanup(func() { heartbeatEvery = old })
+
+	// The model thinks silently: the page never paints and the record
+	// never answers. The client must still see a sign of life.
+	tab := &fakeTab{
+		samples: []string{`{"composer":true,"stop":false,"assistants":1,"url":"https://example.com/c/abc12345","text":""}`},
+	}
+	conv := &Conversation{Tab: tab, Site: testSite("", false, 45)}
+	var mu sync.Mutex
+	var seen []string
+	_, err := conv.Wait(context.Background(), WaitOptions{
+		LimitS: 0.25,
+		Progress: func(s string) {
+			mu.Lock()
+			seen = append(seen, s)
+			mu.Unlock()
+		},
+		Base: Record{OK: false},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seen) == 0 {
+		t.Fatal("a silent wait produced zero progress calls; the ACP client sees nothing")
+	}
+	for _, s := range seen {
+		if !strings.Contains(s, "elapsed") || !strings.Contains(s, "has not changed") {
+			t.Fatalf("progress %q is not a heartbeat line", s)
+		}
+	}
+}
+
+func TestWaitRepaintingPageStaysOnTheTextPath(t *testing.T) {
+	fastCadence(t)
+	old := heartbeatEvery
+	heartbeatEvery = 5 * time.Millisecond
+	t.Cleanup(func() { heartbeatEvery = old })
+
+	// The page repaints every sample: the text-change path speaks and
+	// the heartbeat stays quiet, so no status line mixes into the answer.
+	samples := make([]string, 0, 64)
+	for i := 0; i < 64; i++ {
+		samples = append(samples, `{"composer":true,"stop":false,"assistants":1,"url":"https://example.com/c/abc12345","text":"w`+strings.Repeat("o", i+1)+`"}`)
+	}
+	tab := &fakeTab{samples: samples}
+	conv := &Conversation{Tab: tab, Site: testSite("", false, 45)}
+	var mu sync.Mutex
+	var seen []string
+	_, err := conv.Wait(context.Background(), WaitOptions{
+		LimitS: 0.2,
+		Progress: func(s string) {
+			mu.Lock()
+			seen = append(seen, s)
+			mu.Unlock()
+		},
+		Base: Record{OK: false},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seen) == 0 {
+		t.Fatal("a repainting page produced no progress calls")
+	}
+	for _, s := range seen {
+		if strings.Contains(s, "elapsed") {
+			t.Fatalf("heartbeat line %q leaked into an actively repainting page", s)
+		}
+	}
+}
+
 func TestLandedFlat(t *testing.T) {
 	if !Landed("FROM T3 — hi\n\nthere", "FROM T3 — hi\n\n\nthere friend", 24) {
 		t.Fatal("newline run should still count as landed")
