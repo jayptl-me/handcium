@@ -792,7 +792,7 @@ func (s *Server) pagesText() (string, error) {
 	}
 	body := strings.Join(lines, "\n")
 	if body == "" {
-		body = "(none)"
+		body = "(none; open one with new_page)"
 	}
 	return "## Pages\n" + body, nil
 }

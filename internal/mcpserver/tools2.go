@@ -606,7 +606,7 @@ func (s *Server) listConsole(in consoleListIn) (string, error) {
 	s.consoleIDs[pid] = entries
 	window, start, total := filterAndPaginate(entries, "level", in.Types, in.PageSize, in.PageIdx)
 	if total == 0 {
-		return "## Console messages\n(none)", nil
+		return "## Console messages\n(none; reload or interact with the page to capture messages)", nil
 	}
 	var header string
 	if len(window) == 0 {

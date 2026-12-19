@@ -349,7 +349,8 @@ func (s *Server) closePage(pageID int64) (string, error) {
 	}
 	tabID, has := pages[pageID]
 	if !has {
-		return "", fmt.Errorf("unknown pageId %d", pageID)
+		return "", fmt.Errorf("unknown pageId %d: that page is closed or was never opened. "+
+			"Call list_pages for the current ids", pageID)
 	}
 	if _, err := s.call(map[string]any{"type": "close_tab", "tabId": tabID}, 20); err != nil {
 		return "", err

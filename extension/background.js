@@ -60,7 +60,7 @@ const BRIDGE = 'http://127.0.0.1:9777';
 const OUR_ORIGIN = chrome.runtime.getURL('');
 const SHELL_URL = chrome.runtime.getURL('shell.html');
 // Local bridge secret: read from bridge-token.txt beside this file, which is gitignored
-// and written by tools/rotate-token.py. A missing or empty file leaves the token blank and
+// and written by handcium rotate-token --apply. A missing or empty file leaves the token blank and
 // the bridge refuses every call, which is the safe way to be wrong. Read lazily on first
 // use: a module service worker refuses top-level await, and Dia then will not start it.
 let tokenP = null;

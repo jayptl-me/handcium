@@ -20,8 +20,8 @@ func TestPageLifecycleTools(t *testing.T) {
 		cs := newTestMCPClient(t, s)
 
 		empty := callToolText(t, cs, "list_pages", nil)
-		if !strings.Contains(empty, "(none)") {
-			t.Fatalf("empty list_pages = %q, want (none)", empty)
+		if !strings.Contains(empty, "(none; open one with new_page)") {
+			t.Fatalf("empty list_pages = %q, want the new_page next step", empty)
 		}
 
 		mb.setTabs(
@@ -79,8 +79,9 @@ func TestPageLifecycleTools(t *testing.T) {
 		if len(closeCmds) != 1 || intVal(closeCmds[0]["tabId"]) != 202 {
 			t.Fatalf("close_tab commands = %v, want tabId=202", closeCmds)
 		}
-		if errText := callToolError(t, cs, "close_page", map[string]any{"pageId": 99}); !strings.Contains(errText, "unknown pageId 99") {
-			t.Fatalf("close_page(99) err = %q, want unknown pageId 99", errText)
+		if errText := callToolError(t, cs, "close_page", map[string]any{"pageId": 99}); !strings.Contains(errText, "unknown pageId 99") ||
+			!strings.Contains(errText, "Call list_pages") {
+			t.Fatalf("close_page(99) err = %q, want unknown pageId 99 with the list_pages next step", errText)
 		}
 	})
 
