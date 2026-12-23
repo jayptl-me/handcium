@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -34,12 +35,31 @@ func (fakeTab) Eval(_ context.Context, script string) (string, error) {
 	}
 }
 
-func stubServer(t *testing.T) (*Server, *bytes.Buffer) {
+// ACP prompts write asynchronously. Keep the test's reader synchronized
+// with the writer instead of polling an unprotected bytes.Buffer.
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func stubServer(t *testing.T) (*Server, *lockedBuffer) {
 	t.Helper()
 	dir := t.TempDir()
 	t.Setenv("HANDCIUM_STATE_PATH", filepath.Join(dir, "state.json"))
 	t.Setenv("HANDCIUM_RECEIPTS_DIR", filepath.Join(dir, "receipts"))
-	var buf bytes.Buffer
+	var buf lockedBuffer
 	srv := NewServer(&buf)
 	srv.StatePath = filepath.Join(dir, "state.json")
 	srv.Catalog = func(site string) []Model {
@@ -92,7 +112,7 @@ type rpcMsg struct {
 	Params map[string]any `json:"params"`
 }
 
-func decodeLines(t *testing.T, buf *bytes.Buffer) []rpcMsg {
+func decodeLines(t *testing.T, buf interface{ String() string }) []rpcMsg {
 	t.Helper()
 	out := []rpcMsg{}
 	for _, line := range strings.Split(strings.TrimSpace(buf.String()), "\n") {
