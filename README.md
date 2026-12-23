@@ -1,37 +1,36 @@
 # HANDCIUM
 
-**Drive the Dia browser you already have open, and talk to web AI chats through it.**
+**Browser automation and web-chat agent tooling for your existing Chromium-based browser session.**
 
 One Go binary, three faces:
 
 - an **MCP server** (`handcium serve`) that lets any
   agent read pages, click, type, and inspect network and console traffic in your live
-  Dia tabs, with your logins and your session;
-- a **local bridge** (`handcium bridge serve`) between that server and the Dia
+  browser tabs, with your existing session;
+- a **local bridge** (`handcium bridge serve`) between that server and the browser
   extension, on `127.0.0.1:9777`, token-guarded;
 - **HANDCIUM the agent** (`handcium agent`), an ACP server for T3 Code that drives web
-  chats (ChatGPT, Claude, Mistral Vibe Work, Gemini) in Dia tabs and answers in T3,
+  chats (ChatGPT, Claude, Mistral Vibe Work, Gemini) in browser tabs and answers in T3,
   with per-site model pickers and honest switch reporting.
 
-HANDCIUM (Jay's pick) covers the whole product: the binary, the MCP server, and
-the Dia extension are all named Handcium.
+Handcium includes the binary, MCP server, browser extension, and ACP agent.
 
 ```
 your agent ──MCP──► handcium serve ──HTTP+token──► bridge (127.0.0.1:9777)
                                                       │
-                                    Dia extension (loaded unpacked, yours to load once)
+                                    Handcium extension (loaded unpacked, yours to load once)
                                                       │
-                                              chrome.debugger ──► your Dia tab
+                                              chrome.debugger ──► your browser tab
 ```
 
-The browser is never launched or restarted. Dia stays exactly as it is.
+The browser is never launched or restarted by the extension-based bridge.
 
 ## Requirements
 
 | | |
 |---|---|
 | System | macOS, Windows, or Linux |
-| Browser | Dia 1.56 or newer, already open, with the extension loaded |
+| Browser | A Chromium-based browser supporting the required Manifest V3 and debugger APIs, already open with the extension loaded. Individual browsers require validation. |
 | Go | 1.26 or newer, only to build |
 | Agent | any MCP client (OpenCode/T3, Codex, Claude Code, Hermes, Cursor, Zed, …), or T3 Code for the ACP face |
 
@@ -46,7 +45,7 @@ go build -o handcium ./cmd/handcium
 Load `extension/` unpacked once at `chrome://extensions` (Developer mode). The bridge
 token lives in `.bridge-token` next to the binary's repo; read it, never print it.
 `./handcium setup` wires that up and registers the `dia` entry in every harness it
-finds; `./handcium register --list` shows what it would do, `--check` verifies, and
+finds (the legacy `dia` key is retained for compatibility); `./handcium register --list` shows what it would do, `--check` verifies, and
 `./handcium selftest` runs the 18-point health check.
 
 One MCP entry per harness, nothing else to configure:
@@ -61,9 +60,9 @@ One MCP entry per harness, nothing else to configure:
 
 Tool names, `pageId` routing, and `uid` element references follow chrome-devtools-mcp:
 start with `list_pages`, then `take_snapshot` to get uids. Page calls focus the tab,
-because Dia freezes background tabs. Claim a page with `dia_claim`; call
+because some browsers freeze background tabs. Claim a page with `dia_claim`; call
 `dia_close_session` when finished. Name your tab on every command that is about a tab:
-Dia runs more than one extension service worker, and an unnamed command is driven by
+Browsers may run more than one extension service worker, and an unnamed command is driven by
 whichever worker touched a tab last. Open your own tab, never assume "page 1".
 
 ## HANDCIUM in T3 Code
@@ -107,7 +106,7 @@ contract is the ACP session/new catalogs themselves.
 - `internal/plainenglish/` — "click the Continue button" resolved without a model in the common case
 - `internal/setuptools/` — setup, registration, token rotation, selftest
 - `handcium/` — the agent: `agent` (ACP), `turn`, `loop`, `sites`, `models`, `tabdriver`, `hands`, `core`
-- `extension/` — the Dia extension (JavaScript, loaded unpacked)
+- `extension/` — the Handcium browser extension (JavaScript, loaded unpacked)
 
 ## Development
 
@@ -117,9 +116,8 @@ go test ./...
 ```
 
 Tests are offline by design: fakes stand in for the bridge, the extension, and the web
-pages. Live Dia behaviour is proved by driving real tabs sparingly and deleting the
-probe chats afterwards.
+pages. Live browser behavior must be verified on each claimed browser using controlled test tabs; remove only test artifacts created by verification.
 
 ## Licence
 
-MIT. Author: Joshua Chew Jay Han. Repo: https://github.com/jayptl-me/handcium
+Handcium is maintained by Jay Patel. Licensed under MIT; inherited copyright and license notices are preserved in [LICENSE](LICENSE).
