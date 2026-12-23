@@ -173,8 +173,12 @@ async function useTools() {
       await use('resize_page', { width: 390, height: 844 });
       const small = await js('() => innerWidth');
       await use('resize_page', {});
-      await rest(500);
-      const after = await js('() => innerWidth');
+      // Some browsers redraw a background tab only now and then.
+      let after = await js('() => innerWidth');
+      for (const until = Date.now() + 6000; after !== before && Date.now() < until;) {
+        await rest(250);
+        after = await js('() => innerWidth');
+      }
       return (small === 390 && after === before) || { before, small, after };
     });
     await check('dark mode', async () => { await use('emulate', { colorScheme: 'dark' }); return await js('() => matchMedia("(prefers-color-scheme: dark)").matches'); });
