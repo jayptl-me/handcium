@@ -1,0 +1,80 @@
+// HANDCIUM: one binary for the browser bridge, the MCP server, and the setup tools.
+//
+//	handcium serve          MCP server over stdio
+//	handcium bridge serve   local bridge on 127.0.0.1:9777
+//	handcium setup|register|rotate-token|selftest
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"syscall"
+
+	"github.com/jayptl-me/handcium/internal/bridge"
+	"github.com/jayptl-me/handcium/internal/lease"
+	"github.com/jayptl-me/handcium/internal/mcpserver"
+	"github.com/jayptl-me/handcium/internal/setuptools"
+)
+
+var subcommands = map[string]bool{
+	"serve": true, "bridge": true,
+	"setup": true, "register": true, "rotate-token": true, "selftest": true,
+}
+
+func main() {
+	os.Exit(run(os.Args))
+}
+
+var runMCPServer = mcpserver.Run
+
+const usageFmt = "usage: %s [serve|bridge|setup|register|rotate-token|selftest]\n"
+
+func run(argv []string) int {
+	if len(argv) == 0 {
+		fmt.Fprintf(os.Stderr, usageFmt, "handcium")
+		return 2
+	}
+	prog := filepath.Base(argv[0])
+	prog = strings.TrimSuffix(prog, ".exe")
+	args := argv[1:]
+	cmd := ""
+	if len(args) > 0 && subcommands[args[0]] {
+		cmd = args[0]
+		args = args[1:]
+	} else if len(args) == 0 && prog == "handcium" {
+		cmd = "serve"
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	defer lease.RunExit()
+	switch cmd {
+	case "serve":
+		if err := runMCPServer(ctx); err != nil && !errors.Is(err, context.Canceled) {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		return 0
+	case "bridge":
+		if err := bridge.Serve(ctx, args); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		return 0
+	case "setup":
+		return setuptools.RunSetup(args)
+	case "register":
+		return setuptools.RunRegister(args)
+	case "rotate-token":
+		return setuptools.RunRotateToken(args)
+	case "selftest":
+		return setuptools.RunSelftest(args)
+	default:
+		fmt.Fprintf(os.Stderr, usageFmt, prog)
+		return 2
+	}
+}

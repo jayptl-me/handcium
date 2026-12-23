@@ -1,0 +1,78 @@
+{
+  "summary": {
+    "HIGH": 3,
+    "MEDIUM": 14
+  },
+  "entries": [
+    {
+      "severity": "HIGH",
+      "rule_id": "G118",
+      "file": "internal/bridge/bridge.go",
+      "details": "Goroutine uses context.Background/TODO while request-scoped context is available",
+      "count": 1
+    },
+    {
+      "severity": "HIGH",
+      "rule_id": "G703",
+      "file": "internal/setuptools/register.go",
+      "details": "Path traversal via taint analysis: os.WriteFile",
+      "count": 1
+    },
+    {
+      "severity": "HIGH",
+      "rule_id": "G703",
+      "file": "internal/setuptools/rotate.go",
+      "details": "Path traversal via taint analysis: os.WriteFile",
+      "count": 1
+    },
+    {
+      "severity": "MEDIUM",
+      "rule_id": "G204",
+      "file": "internal/mcpserver/server.go",
+      "details": "Subprocess launched with variable",
+      "count": 2
+    },
+    {
+      "severity": "MEDIUM",
+      "rule_id": "G301",
+      "file": "internal/setuptools/rotate.go",
+      "details": "Expect directory permissions to be 0750 or less",
+      "count": 1
+    },
+    {
+      "severity": "MEDIUM",
+      "rule_id": "G302",
+      "file": "internal/setuptools/rotate.go",
+      "details": "Expect file permissions to be 0600 or less",
+      "count": 1
+    },
+    {
+      "severity": "MEDIUM",
+      "rule_id": "G304",
+      "file": "internal/setuptools/register.go",
+      "details": "Potential file inclusion via variable",
+      "count": 4
+    },
+    {
+      "severity": "MEDIUM",
+      "rule_id": "G304",
+      "file": "internal/setuptools/rotate.go",
+      "details": "Potential file inclusion via variable",
+      "count": 2
+    },
+    {
+      "severity": "MEDIUM",
+      "rule_id": "G304",
+      "file": "internal/setuptools/setup.go",
+      "details": "Potential file inclusion via variable",
+      "count": 3
+    },
+    {
+      "severity": "MEDIUM",
+      "rule_id": "G306",
+      "file": "internal/bridge/client.go",
+      "details": "Expect WriteFile permissions to be 0600 or less",
+      "count": 1
+    }
+  ]
+}

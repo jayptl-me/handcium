@@ -1,0 +1,34 @@
+{
+  "manifest_version": 3,
+  "name": "Handcium",
+  "version": "0.2.0",
+  "description": "Drive the browser you already have open: read pages, click, type, and talk to web AI chats through it.",
+  "permissions": [
+    "debugger",
+    "tabs",
+    "alarms",
+    "storage",
+    "offscreen",
+    "scripting"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1:9777/*",
+    "https://*/*",
+    "http://*/*"
+  ],
+  "optional_host_permissions": [
+    "http://127.0.0.1/*",
+    "http://localhost/*"
+  ],
+  "options_ui": {
+    "page": "options.html",
+    "open_in_tab": true
+  },
+  "action": {
+    "default_title": "Handcium"
+  },
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  }
+}

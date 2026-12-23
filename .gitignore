@@ -1,0 +1,22 @@
+# Secrets: created on this computer, never committed
+.bridge-token
+extension/bridge-token.txt
+.env*
+
+# Built files and releases
+/bin/
+/dist/
+/handcium
+/handcium.exe
+
+# Run output
+*.log
+*.jsonl
+*.sarif
+
+# Local tools and notes
+.DS_Store
+.idea
+.vscode
+/pm/
+/research/

@@ -1,0 +1,22 @@
+# Changelog
+
+## Unreleased
+
+Preparing the first downloadable release.
+
+- Agents load a much smaller tool list and get shorter page snapshots. `take_snapshot`
+  can search a page, limit its length or return only what changed.
+- Network, console, drag, dialog, emulation, resize, CSS and upload tools work again, on an
+  agent's own tabs only. `evaluate_script` accepts page elements again.
+- Only tools that work are listed. `HANDCIUM_ALL_TOOLS=1` lists the rest.
+- Works with any Chromium browser and with several browser profiles at once.
+- The bridge starts when an agent needs it and stops when nobody does.
+- The self-test closes the window it opened, in every browser.
+- A page that is slow to answer no longer makes opening a tab fail.
+- Setup recognises an unpacked release and ignores unrelated Go projects.
+- The bridge refuses redirects, so its token cannot be passed on.
+- `HANDCIUM_BROWSER` also accepts Vivaldi, Opera and Ardia.
+- The extension is tested in real browsers on Linux, macOS and Windows every week.
+- Checks run on Linux, macOS and Windows, and releases come with SHA-256 checksums.
+
+Older `dia` names in settings and commands still work.
