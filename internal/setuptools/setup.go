@@ -13,7 +13,7 @@ import (
 	"github.com/jayptl-me/handcium/internal/sysutil"
 )
 
-const setupTotal = 4
+const setupTotal = 5
 
 func say(c Config, n int, text string) {
 	fmt.Fprintf(c.Out, "[%d/%d] %s\n", n, setupTotal, text)
@@ -85,6 +85,58 @@ func TokenStep(c Config, dry bool) bool {
 		return false
 	}
 	return true
+}
+
+// ProfileStep shows the stored profile, adopts one from an existing entry when
+// nothing is stored, or stores the --profile value. With dry set it never
+// writes the stored file or any config.
+func ProfileStep(c Config, dry bool, name string, setName bool) (string, bool) {
+	c = c.withDefaults()
+	if setName {
+		clean, err := cleanProfileName(name)
+		if err != nil {
+			say(c, 3, "profile       FAILED: "+err.Error())
+			return "", false
+		}
+		if dry {
+			say(c, 3, fmt.Sprintf("profile       %s (would store at %s; --check changes nothing)", clean, profilePath(c)))
+			return clean, true
+		}
+		if err := writeStoredProfile(c, clean); err != nil {
+			say(c, 3, "profile       FAILED to store it: "+err.Error())
+			return "", false
+		}
+		say(c, 3, fmt.Sprintf("profile       %s (stored at %s)", clean, profilePath(c)))
+		return clean, true
+	}
+	cur, err := storedProfile(c)
+	if err != nil {
+		say(c, 3, "profile       FAILED to read it: "+err.Error())
+		return "", false
+	}
+	if cur != "" {
+		say(c, 3, fmt.Sprintf("profile       %s (stored at %s)", cur, profilePath(c)))
+		return cur, true
+	}
+	val, key, where := findExistingProfile(c)
+	if val != "" {
+		rel := where
+		if r, rerr := filepath.Rel(c.Home, where); rerr == nil {
+			rel = r
+		}
+		if dry {
+			say(c, 3, fmt.Sprintf("profile       %s (adopted from %s %s; --check changes nothing)", val, key, rel))
+			return val, true
+		}
+		if err := writeStoredProfile(c, val); err != nil {
+			say(c, 3, "profile       FAILED to store the adopted value: "+err.Error())
+			return "", false
+		}
+		say(c, 3, fmt.Sprintf("profile       %s (adopted from %s %s and stored at %s)", val, key, rel, profilePath(c)))
+		return val, true
+	}
+	say(c, 3, fmt.Sprintf("profile       none stored (set it with: %s setup --profile <name>)", c.Binary))
+	return "", true
 }
 
 func parseForFormat(text, format string) (any, error) {
@@ -656,6 +708,13 @@ func setupReplace(c Config, h Harness) (string, string, string, error) {
 			"be identified, so nothing was written; edit that entry by hand")
 	}
 	newText := old[:start] + body + old[end:]
+	if c.Profile != "" {
+		updated, uerr := updateEntryProfileText(h, newText, c.Profile)
+		if uerr != nil {
+			return path, old, "", uerr
+		}
+		newText = updated
+	}
 	if err := Validate(h.Format, newText); err != nil {
 		return path, old, "", err
 	}
@@ -671,6 +730,7 @@ type RegisterResult struct {
 	FoundAny     bool
 	Skipped      []string
 	AlreadyWired int
+	Drift        int
 }
 
 // SetupRegister writes the dia entry into every proved harness found here.
@@ -679,6 +739,10 @@ type RegisterResult struct {
 // but one already holding the right entry counts as wired.
 func SetupRegister(c Config, dry, replace bool) RegisterResult {
 	c = c.withDefaults()
+	if c.Profile == "" {
+		c.Profile = effectiveProfile(c)
+	}
+	profile := c.Profile
 	var found []Harness
 	for _, h := range Harnesses(c) {
 		if _, ok := Find(c, h); ok {
@@ -686,7 +750,7 @@ func SetupRegister(c Config, dry, replace bool) RegisterResult {
 		}
 	}
 	if len(found) == 0 {
-		say(c, 3, "harness       none found on this machine - add one by hand, `register --list` shows the shapes")
+		say(c, 4, "harness       none found on this machine - add one by hand, `register --list` shows the shapes")
 		return RegisterResult{}
 	}
 	res := RegisterResult{FoundAny: true}
@@ -699,6 +763,52 @@ func SetupRegister(c Config, dry, replace bool) RegisterResult {
 		var entry map[string]any
 		if path != "" {
 			entry = entryAt(path, h.Format, h.Parent)
+		}
+		if entry != nil && pointsHere(c, entry) {
+			if profile != "" {
+				if why, drifted := profileDrift(h, entry, profile); drifted {
+					if dry {
+						res.Drift++
+						got, has := entryProfile(h, entry)
+						if !has || strings.TrimSpace(got) == "" {
+							res.Names = append(res.Names, h.Key+" (profile missing)")
+						} else {
+							res.Names = append(res.Names, fmt.Sprintf("%s (profile %q, want %q)", h.Key, got, profile))
+						}
+						fmt.Fprintf(c.Out, "              %s: %s\n", h.Key, why)
+						continue
+					}
+					data, rerr := os.ReadFile(path)
+					if rerr != nil {
+						res.Refused++
+						res.Names = append(res.Names, h.Key+" (refused)")
+						fmt.Fprintf(c.Out, "              %s: %s\n", h.Key, rerr)
+						continue
+					}
+					updated, uerr := updateEntryProfileText(h, string(data), profile)
+					if uerr == nil {
+						uerr = Validate(h.Format, updated)
+					}
+					if uerr != nil {
+						res.Refused++
+						res.Names = append(res.Names, h.Key+" (refused)")
+						fmt.Fprintf(c.Out, "              %s: %s\n", h.Key, uerr)
+						continue
+					}
+					if updated != string(data) {
+						if _, werr := WriteWithBackup(c, path, updated); werr != nil {
+							res.Refused++
+							res.Names = append(res.Names, h.Key+" (refused)")
+							fmt.Fprintf(c.Out, "              %s: %s\n", h.Key, werr)
+							continue
+						}
+						res.Written++
+						res.Names = append(res.Names, h.Key+" (profile set)")
+						fmt.Fprintf(c.Out, "              %s: %s -> set %s=%q\n", h.Key, strings.TrimSuffix(why, " (want \""+profile+"\")"), profileEnvVar, profile)
+						continue
+					}
+				}
+			}
 		}
 		if !h.Proved {
 			if entry != nil && pointsHere(c, entry) {
@@ -777,7 +887,7 @@ func SetupRegister(c Config, dry, replace bool) RegisterResult {
 	if len(res.Names) > 0 {
 		names = strings.Join(res.Names, ", ")
 	}
-	say(c, 3, "harness       "+names)
+	say(c, 4, "harness       "+names)
 	return res
 }
 
@@ -790,12 +900,12 @@ func orNotRunYet(note string) string {
 
 func bridgeState(c Config, dry bool) {
 	if dry {
-		say(c, 4, "bridge        would report health")
+		say(c, 5, "bridge        would report health")
 		return
 	}
 	health, err := fetchHealth(c)
 	if err != nil {
-		say(c, 4, fmt.Sprintf("bridge        not running yet (it starts on first tool call, or: %s bridge serve)", c.Binary))
+		say(c, 5, fmt.Sprintf("bridge        not running yet (it starts on first tool call, or: %s bridge serve)", c.Binary))
 		return
 	}
 	when := "no poll since start"
@@ -806,7 +916,7 @@ func bridgeState(c Config, dry bool) {
 	if pollers, _ := sysutil.AsFloat(health["pollers"]); pollers == 0 {
 		state = fmt.Sprintf("parked (%s)", when)
 	}
-	say(c, 4, fmt.Sprintf("bridge        up, extension %s", state))
+	say(c, 5, fmt.Sprintf("bridge        up, extension %s", state))
 }
 
 func humanStep(c Config) {
@@ -821,7 +931,7 @@ func humanStep(c Config) {
 	fmt.Fprintln(c.Out, "If you made the token just now and the extension was already loaded, press Reload on its card.")
 }
 
-const setupUsage = `usage: setup [--check] [--replace]`
+const setupUsage = `usage: setup [--check] [--replace] [--profile <name>]`
 
 // SetupMain is the setup CLI: every scriptable step, then the one click
 // that is left. Exit 0 when every config is correct, 1 when hands are
@@ -832,6 +942,7 @@ func SetupMain(args []string, c Config) int {
 	fs.SetOutput(c.Err)
 	check := fs.Bool("check", false, "say what would happen; change nothing")
 	replace := fs.Bool("replace", false, "repoint a dia entry that names another checkout (never done without this)")
+	profileFlag := fs.String("profile", "", "the browser profile label to store and write into every entry")
 	fs.Usage = func() { fmt.Fprintln(c.Out, setupUsage) }
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -839,6 +950,12 @@ func SetupMain(args []string, c Config) int {
 		}
 		return 2
 	}
+	profileSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "profile" {
+			profileSet = true
+		}
+	})
 	fmt.Fprintf(c.Out, "repo %s\nbinary under test %s\n\n", c.Root, c.Binary)
 	if !binaryStep(c, *check) {
 		return 1
@@ -846,6 +963,11 @@ func SetupMain(args []string, c Config) int {
 	if !TokenStep(c, *check) {
 		return 1
 	}
+	profile, ok := ProfileStep(c, *check, *profileFlag, profileSet)
+	if !ok {
+		return 1
+	}
+	c.Profile = profile
 	res := SetupRegister(c, *check, *replace)
 	bridgeState(c, *check)
 	if !res.FoundAny {
@@ -870,7 +992,7 @@ func SetupMain(args []string, c Config) int {
 		fmt.Fprintf(c.Out, "        write one anyway: %s register --write %s --force-unproved\n", c.Binary, res.Skipped[0])
 		return 0
 	}
-	if res.Refused == 0 && res.Mismatched == 0 {
+	if res.Refused == 0 && res.Mismatched == 0 && !(*check && res.Drift > 0) {
 		humanStep(c)
 	}
 	if res.Refused > 0 {
@@ -890,6 +1012,9 @@ func SetupMain(args []string, c Config) int {
 	result := fmt.Sprintf("ok, %d harness entry(ies) written", res.Written)
 	if *check {
 		result = "checked only, nothing changed"
+		if res.Drift > 0 {
+			result = fmt.Sprintf("checked only, nothing changed - %d profile drift(s) found", res.Drift)
+		}
 	}
 	fmt.Fprintf(c.Out, "\nRESULT: %s\n", result)
 	return 0

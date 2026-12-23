@@ -35,6 +35,8 @@ type Config struct {
 	Err       io.Writer
 
 	ArchiveDir     string // rotate-token archive; default ~/.local/state/handcium/retired-tokens
+	Profile        string // effective HANDCIUM_TARGET_PROFILE; empty means none
+	ProfileFile    string // stored profile; default ~/.local/state/handcium/profile
 	Now            func() time.Time
 	Verify         func(Config) []string
 	Health         func() (map[string]any, error)
@@ -220,33 +222,65 @@ type Harness struct {
 	Paths  []string // relative to Home
 	Format string
 	Parent []string
+	EnvKey string // "environment" where the app reads env there; default "env"
 	Proved bool
 	Note   string
 	build  func(Config) map[string]any
 }
 
+func profileEnv(c Config) map[string]any {
+	if c.Profile == "" {
+		return nil
+	}
+	return map[string]any{profileEnvVar: c.Profile}
+}
+
 func blockStdio(c Config) map[string]any {
-	return map[string]any{"type": "stdio", "command": c.Binary, "args": []any{"serve"}}
+	b := map[string]any{"type": "stdio", "command": c.Binary, "args": []any{"serve"}}
+	if env := profileEnv(c); env != nil {
+		b["env"] = env
+	}
+	return b
 }
 
 func blockLocal(c Config) map[string]any {
-	return map[string]any{"type": "local", "command": []any{c.Binary, "serve"}}
+	b := map[string]any{"type": "local", "command": []any{c.Binary, "serve"}}
+	if env := profileEnv(c); env != nil {
+		b["environment"] = env
+	}
+	return b
 }
 
 func blockCodex(c Config) map[string]any {
-	return map[string]any{"command": c.Binary, "args": []any{"serve"}}
+	b := map[string]any{"command": c.Binary, "args": []any{"serve"}}
+	if env := profileEnv(c); env != nil {
+		b["env"] = env
+	}
+	return b
 }
 
 func blockZed(c Config) map[string]any {
-	return map[string]any{"command": map[string]any{"path": c.Binary, "args": []any{"serve"}}}
+	b := map[string]any{"command": map[string]any{"path": c.Binary, "args": []any{"serve"}}}
+	if env := profileEnv(c); env != nil {
+		b["env"] = env
+	}
+	return b
 }
 
 func blockGrok(c Config) map[string]any {
-	return map[string]any{"command": c.Binary, "args": []any{"serve"}, "enabled": true}
+	b := map[string]any{"command": c.Binary, "args": []any{"serve"}, "enabled": true}
+	if env := profileEnv(c); env != nil {
+		b["env"] = env
+	}
+	return b
 }
 
 func blockKiro(c Config) map[string]any {
-	return map[string]any{"command": c.Binary, "args": []any{"serve"}, "timeout": 90000}
+	b := map[string]any{"command": c.Binary, "args": []any{"serve"}, "timeout": 90000}
+	if env := profileEnv(c); env != nil {
+		b["env"] = env
+	}
+	return b
 }
 
 // Harnesses is the register table, in the Python file's order.
@@ -254,9 +288,9 @@ func Harnesses(c Config) []Harness {
 	j := func(parts ...string) string { return filepath.Join(parts...) }
 	return []Harness{
 		{Key: "opencode", Paths: []string{j(".config", "opencode", "opencode.jsonc")},
-			Format: "jsonc", Parent: []string{"mcp", "servers"}, Proved: true, build: blockLocal},
+			Format: "jsonc", Parent: []string{"mcp", "servers"}, EnvKey: "environment", Proved: true, build: blockLocal},
 		{Key: "kilo", Paths: []string{j(".config", "kilo", "kilo.jsonc")},
-			Format: "jsonc", Parent: []string{"mcp"}, Proved: true, build: blockLocal},
+			Format: "jsonc", Parent: []string{"mcp"}, EnvKey: "environment", Proved: true, build: blockLocal},
 		{Key: "codex", Paths: []string{j(".codex", "config.toml")},
 			Format: "toml", Parent: []string{"mcp_servers"}, Proved: true, build: blockCodex},
 		{Key: "claude", Paths: []string{".claude.json"},
@@ -681,16 +715,31 @@ func SpliceTOML(text, key string, block map[string]any, array bool, now time.Tim
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
-	var scalars, lists strings.Builder
+	var scalars, lists, subtables strings.Builder
 	for _, k := range keys {
 		v := block[k]
-		if _, isList := v.([]any); isList {
+		switch val := v.(type) {
+		case []any:
 			fmt.Fprintf(&lists, "%s = %s\n", k, marshalNoEscape(v))
-		} else {
+		case map[string]any:
+			if array {
+				fmt.Fprintf(&subtables, "\n[mcp_servers.%s]\n", k)
+				subKeys := make([]string, 0, len(val))
+				for sk := range val {
+					subKeys = append(subKeys, sk)
+				}
+				sort.Strings(subKeys)
+				for _, sk := range subKeys {
+					fmt.Fprintf(&subtables, "%s = %s\n", sk, marshalNoEscape(val[sk]))
+				}
+			} else {
+				fmt.Fprintf(&scalars, "%s = %s\n", k, tomlInlineValue(val))
+			}
+		default:
 			fmt.Fprintf(&scalars, "%s = %s\n", k, marshalNoEscape(v))
 		}
 	}
-	return strings.TrimRight(text, "\n") + "\n" + head + scalars.String() + lists.String()
+	return strings.TrimRight(text, "\n") + "\n" + head + scalars.String() + lists.String() + subtables.String()
 }
 
 // A harness config holds one relay entry. Older versions wrote the legacy name;
@@ -814,6 +863,9 @@ type configWritePlanOptions struct {
 
 func planConfigWrite(c Config, h Harness, opts configWritePlanOptions) (path, old, newText string, err error) {
 	c = c.withDefaults()
+	if c.Profile == "" {
+		c.Profile = effectiveProfile(c)
+	}
 	path, ok := Find(c, h)
 	if !ok {
 		if opts.includeAbsPathsInMissing {
