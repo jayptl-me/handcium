@@ -32,7 +32,7 @@ with tempfile.TemporaryDirectory(prefix="handcium-package-") as scratch:
     exe = bundle / ("handcium.exe" if args.os == "windows" else "handcium")
     env = dict(os.environ, GOOS=args.os, GOARCH=args.arch, CGO_ENABLED="0")
     subprocess.run(
-        ["go", "build", "-trimpath", "-o", str(exe), "./cmd/handcium"],
+        ["go", "build", "-buildvcs=false", "-trimpath", "-o", str(exe), "./cmd/handcium"],
         cwd=ROOT, env=env, check=True
     )
     for filename in ("LICENSE", "README.md", "SECURITY.md", "CHANGELOG.md", "CONTRIBUTING.md"):
