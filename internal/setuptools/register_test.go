@@ -687,12 +687,12 @@ func withExecAndCwd(t *testing.T, exe, cwd string) {
 
 func TestFindRepoRootPrioritizesExeAndVerifiesModule(t *testing.T) {
 	t.Run("exe checkout beats cwd checkout and untrusted cwd", func(t *testing.T) {
-		exeRepo := t.TempDir()
+		exeRepo := realTempDir(t)
 		writeFile(t, filepath.Join(exeRepo, "go.mod"), "module github.com/jayptl-me/handcium\n")
 		exePath := filepath.Join(exeRepo, "bin", "handcium")
 		writeFile(t, exePath, "#!/bin/sh\n")
 
-		cwdRepo := t.TempDir()
+		cwdRepo := realTempDir(t)
 		writeFile(t, filepath.Join(cwdRepo, "go.mod"), "module github.com/jayptl-me/handcium\n")
 
 		withExecAndCwd(t, exePath, cwdRepo)
@@ -702,11 +702,11 @@ func TestFindRepoRootPrioritizesExeAndVerifiesModule(t *testing.T) {
 	})
 
 	t.Run("untrusted go repo in cwd is ignored", func(t *testing.T) {
-		exeDir := t.TempDir()
+		exeDir := realTempDir(t)
 		exePath := filepath.Join(exeDir, "handcium")
 		writeFile(t, exePath, "#!/bin/sh\n")
 
-		untrusted := t.TempDir()
+		untrusted := realTempDir(t)
 		writeFile(t, filepath.Join(untrusted, "go.mod"), "module example.com/untrusted\n")
 
 		withExecAndCwd(t, exePath, untrusted)
@@ -718,11 +718,11 @@ func TestFindRepoRootPrioritizesExeAndVerifiesModule(t *testing.T) {
 	})
 
 	t.Run("falls back to verified cwd checkout during go run", func(t *testing.T) {
-		goRunDir := t.TempDir()
+		goRunDir := realTempDir(t)
 		exePath := filepath.Join(goRunDir, "handcium")
 		writeFile(t, exePath, "#!/bin/sh\n")
 
-		checkout := t.TempDir()
+		checkout := realTempDir(t)
 		writeFile(t, filepath.Join(checkout, "go.mod"), "// comment\nmodule github.com/jayptl-me/handcium // inline\n")
 		sub := filepath.Join(checkout, "cmd", "handcium")
 		if err := os.MkdirAll(sub, 0o755); err != nil {
@@ -736,18 +736,18 @@ func TestFindRepoRootPrioritizesExeAndVerifiesModule(t *testing.T) {
 	})
 
 	t.Run("resolves symlinked executable before walking up", func(t *testing.T) {
-		checkout := t.TempDir()
+		checkout := realTempDir(t)
 		writeFile(t, filepath.Join(checkout, "go.mod"), "module github.com/jayptl-me/handcium\n")
 		realExe := filepath.Join(checkout, "handcium")
 		writeFile(t, realExe, "#!/bin/sh\n")
 
-		linkDir := t.TempDir()
+		linkDir := realTempDir(t)
 		linkExe := filepath.Join(linkDir, "handcium")
 		if err := os.Symlink(realExe, linkExe); err != nil {
 			t.Fatal(err)
 		}
 
-		untrusted := t.TempDir()
+		untrusted := realTempDir(t)
 		writeFile(t, filepath.Join(untrusted, "go.mod"), "module example.com/other\n")
 
 		withExecAndCwd(t, linkExe, untrusted)
@@ -758,11 +758,11 @@ func TestFindRepoRootPrioritizesExeAndVerifiesModule(t *testing.T) {
 }
 
 func TestPickBinaryAndVerifyRequireHandciumModule(t *testing.T) {
-	realExeDir := t.TempDir()
+	realExeDir := realTempDir(t)
 	realExe := filepath.Join(realExeDir, "handcium")
 	writeFile(t, realExe, "#!/bin/sh\n")
 
-	untrusted := t.TempDir()
+	untrusted := realTempDir(t)
 	writeFile(t, filepath.Join(untrusted, "go.mod"), "module example.com/other\n")
 	planted := filepath.Join(untrusted, "handcium")
 	writeFile(t, planted, "#!/bin/sh\n")
@@ -778,13 +778,13 @@ func TestPickBinaryAndVerifyRequireHandciumModule(t *testing.T) {
 		t.Fatalf("Verify(untrusted) passed, want module verification failure")
 	}
 
-	legacyOnly := t.TempDir()
+	legacyOnly := realTempDir(t)
 	writeFile(t, filepath.Join(legacyOnly, "mcp_server.py"), "# legacy\n")
 	if probs := Verify(Config{Root: legacyOnly, Binary: realExe}); len(probs) == 0 {
 		t.Fatalf("Verify(legacyOnly without verified go.mod) passed, want failure")
 	}
 
-	verified := t.TempDir()
+	verified := realTempDir(t)
 	writeFile(t, filepath.Join(verified, "go.mod"), "module github.com/jayptl-me/handcium\n")
 	verifiedBin := filepath.Join(verified, "handcium")
 	writeFile(t, verifiedBin, "#!/bin/sh\n")
@@ -1054,4 +1054,15 @@ func TestReleaseBundleIsAnInstallRoot(t *testing.T) {
 	if _, ok := walkUpHandciumRoot(other); ok {
 		t.Fatal("another extension's folder treated as Handcium")
 	}
+}
+
+// realTempDir is t.TempDir without links or short names. macOS and Windows hand
+// out a second name for the same folder, and the code under test returns the real one.
+func realTempDir(t *testing.T) string {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dir
 }

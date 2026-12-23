@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -652,11 +653,11 @@ func TestSelftestNoDiaAccountsForEveryCheck(t *testing.T) {
 	code, stop := SelftestRun(cfg)
 	out := outText(cfg)
 	if code == 0 {
-		t.Fatal("a run without Dia must exit non-zero")
+		t.Fatal("a run without the extension must exit non-zero")
 	}
 	assertAccounted(t, out)
-	if n := strings.Count(out, "cannot run without Dia"); n != 18 {
-		t.Fatalf("every check names Dia, got %d:\n%s", n, out)
+	if n := strings.Count(out, "cannot run without the extension"); n != 18 {
+		t.Fatalf("every check says why, got %d:\n%s", n, out)
 	}
 	if strings.Contains(out, "[FAIL]") {
 		t.Fatalf("a missing extension is not a broken check:\n%s", out)
@@ -892,7 +893,7 @@ func TestSelftestScreenshotWritten(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stat screenshot dir: %v", err)
 	}
-	if perm := dirInfo.Mode().Perm(); perm != 0o700 {
+	if perm := dirInfo.Mode().Perm(); perm != 0o700 && runtime.GOOS != "windows" {
 		t.Fatalf("screenshot dir perm = %o, want 0700", perm)
 	}
 	info, err := os.Stat(cfg.ScreenshotPath)

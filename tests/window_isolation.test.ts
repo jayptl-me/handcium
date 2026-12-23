@@ -25,6 +25,7 @@ import * as tabStateOps from "../extension/tab-state.js";
 import * as tabOwnershipOps from "../extension/tab-ownership-guard.js";
 import * as cdpGuardOps from "../extension/cdp-guard.js";
 import * as urlGuardOps from "../extension/url-guard.js";
+import * as dialogOps from "../extension/dialog-watch.js";
 
 const source = readFileSync(new URL("../extension/background.js", import.meta.url), "utf8");
 const boundary = source.indexOf("// ---------- staying connected");
@@ -106,7 +107,7 @@ async function fixture() {
     const bridgeLoop = { active: false }, keepAwake = { running: false };
     ;({ run, dispatchPolled, ownedReady, ownedTabs, ownedWindows, owners, windowOwners, attached, lastTabFor })
   `, { chrome, navigator: { userAgent: "fixture" }, Map, Set, ...ownerOps, ...leaseOps, ...pageOps, resolveCommandTab,
-    URL, TextEncoder, ...limitOps, batchRefusal, domActBatchRefusal, ...tabStateOps, ...cdpGuardOps, ...tabOwnershipOps, ...urlGuardOps });
+    URL, TextEncoder, ...limitOps, batchRefusal, domActBatchRefusal, ...tabStateOps, ...cdpGuardOps, ...tabOwnershipOps, ...urlGuardOps, ...dialogOps });
   await state.ownedReady;
 
   let sequence = 0;

@@ -100,6 +100,9 @@ const RECORDERS = {
   'Page.javascriptDialogOpening'(st, { type, message, defaultPrompt, url }) {
     st.lastDialog = { type, message, defaultPrompt: defaultPrompt || '', url };
   },
+  'Page.javascriptDialogClosed'(st) {
+    st.lastDialog = null;
+  },
   'Input.dragIntercepted'(st, { data }) {
     st.lastDrag = data;
   },

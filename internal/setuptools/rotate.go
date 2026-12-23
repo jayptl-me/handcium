@@ -95,7 +95,7 @@ func rotateToken(c Config) error {
 		}
 		fmt.Fprintf(c.Out, "wrote %s (0600)\n", rel)
 	}
-	fmt.Fprintln(c.Out, "next: restart the bridge so it re-reads .bridge-token, then reload the Dia extension")
+	fmt.Fprintln(c.Out, "next: restart the bridge so it re-reads .bridge-token, then reload the Handcium extension")
 	return nil
 }
 

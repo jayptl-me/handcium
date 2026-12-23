@@ -43,11 +43,13 @@ const browser = spawn(browserPath, [
   '--headless=new',
   ...(process.platform === 'linux' ? ['--no-sandbox', '--disable-dev-shm-usage'] : []),
   'about:blank',
-], { stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'] });
+], { stdio: ['ignore', 'ignore', 'pipe', 'pipe', 'pipe'] });
+let complaints = '';
+browser.stderr.setEncoding('utf8').on('data', (chunk) => { complaints = (complaints + chunk).slice(-3000); });
 browser.on('error', (e) => finish(1, `could not start: ${e.message}`));
 
 let closing = false;
-browser.on('exit', (code) => { if (!closing) finish(1, `the browser closed early (${code})`); });
+browser.on('exit', (code, signal) => { if (!closing) finish(1, `the browser closed early (${signal || code})\n${complaints}`); });
 
 const waiting = new Map();
 let partial = '';
@@ -178,11 +180,13 @@ async function useTools() {
     await check('dark mode', async () => { await use('emulate', { colorScheme: 'dark' }); return await js('() => matchMedia("(prefers-color-scheme: dark)").matches'); });
     await check('file upload', async () => { await use('upload_file', { uid: await uid('Upload'), filePath: 'note.txt' }); return await js('() => document.querySelector("input").files[0]?.name === "note.txt"'); });
     await check('dialog', async () => {
-      const click = use('click', { uid: await uid('Ask') }).catch(() => {});
-      await rest(1500);
-      const answered = use('handle_dialog', { action: 'dismiss' });
-      await click;
-      await answered;
+      const started = Date.now();
+      const clicked = await use('click', { uid: await uid('Ask') });
+      if (!clicked.includes('Sure?')) return clicked;
+      const blocked = await use('take_snapshot').catch((e) => e.message);
+      if (!blocked.includes('handle_dialog')) return blocked;
+      await use('handle_dialog', { action: 'dismiss' });
+      if (Date.now() - started > 15_000) return 'too slow';
       return await js('() => document.title === "answer false"');
     });
     await use('close_session');

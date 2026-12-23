@@ -967,7 +967,7 @@ func TestDefaultTokenPath(t *testing.T) {
 	t.Setenv("DIA_BRIDGE_TOKEN_PATH", "")
 
 	t.Run("env override wins", func(t *testing.T) {
-		custom := filepath.Join(t.TempDir(), "custom-token")
+		custom := filepath.Join(realTempDir(t), "custom-token")
 		t.Setenv("DIA_BRIDGE_TOKEN_PATH", custom)
 		if got := DefaultTokenPath(); got != custom {
 			t.Fatalf("DefaultTokenPath() = %q, want %q", got, custom)
@@ -975,7 +975,7 @@ func TestDefaultTokenPath(t *testing.T) {
 	})
 
 	t.Run("executable path wins over cwd token", func(t *testing.T) {
-		exeRoot := t.TempDir()
+		exeRoot := realTempDir(t)
 		exeTok := filepath.Join(exeRoot, ".bridge-token")
 		if err := os.WriteFile(exeTok, []byte("exe-tok\n"), 0o600); err != nil {
 			t.Fatal(err)
@@ -988,7 +988,7 @@ func TestDefaultTokenPath(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		cwdRoot := t.TempDir()
+		cwdRoot := realTempDir(t)
 		if err := os.WriteFile(filepath.Join(cwdRoot, "go.mod"), []byte("module github.com/jayptl-me/handcium\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
@@ -1003,13 +1003,13 @@ func TestDefaultTokenPath(t *testing.T) {
 	})
 
 	t.Run("planted token in untrusted repo is ignored and falls back to exe dir", func(t *testing.T) {
-		exeDir := t.TempDir()
+		exeDir := realTempDir(t)
 		exePath := filepath.Join(exeDir, "handcium")
 		if err := os.WriteFile(exePath, []byte("#!/bin/sh\n"), 0o755); err != nil {
 			t.Fatal(err)
 		}
 
-		untrusted := t.TempDir()
+		untrusted := realTempDir(t)
 		if err := os.WriteFile(filepath.Join(untrusted, "go.mod"), []byte("module example.com/evil\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
@@ -1025,13 +1025,13 @@ func TestDefaultTokenPath(t *testing.T) {
 	})
 
 	t.Run("verified handcium checkout cwd fallback works during go run", func(t *testing.T) {
-		goRunDir := t.TempDir()
+		goRunDir := realTempDir(t)
 		exePath := filepath.Join(goRunDir, "handcium")
 		if err := os.WriteFile(exePath, []byte("#!/bin/sh\n"), 0o755); err != nil {
 			t.Fatal(err)
 		}
 
-		checkout := t.TempDir()
+		checkout := realTempDir(t)
 		if err := os.WriteFile(filepath.Join(checkout, "go.mod"), []byte("module github.com/jayptl-me/handcium\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
@@ -1051,13 +1051,13 @@ func TestDefaultTokenPath(t *testing.T) {
 	})
 
 	t.Run("token above verified checkout root is not matched via cwd fallback", func(t *testing.T) {
-		goRunDir := t.TempDir()
+		goRunDir := realTempDir(t)
 		exePath := filepath.Join(goRunDir, "handcium")
 		if err := os.WriteFile(exePath, []byte("#!/bin/sh\n"), 0o755); err != nil {
 			t.Fatal(err)
 		}
 
-		parent := t.TempDir()
+		parent := realTempDir(t)
 		if err := os.WriteFile(filepath.Join(parent, ".bridge-token"), []byte("outer-tok\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -1077,7 +1077,7 @@ func TestDefaultTokenPath(t *testing.T) {
 	})
 
 	t.Run("symlinked executable locates token in target checkout", func(t *testing.T) {
-		checkout := t.TempDir()
+		checkout := realTempDir(t)
 		tok := filepath.Join(checkout, ".bridge-token")
 		if err := os.WriteFile(tok, []byte("real-tok\n"), 0o600); err != nil {
 			t.Fatal(err)
@@ -1086,13 +1086,13 @@ func TestDefaultTokenPath(t *testing.T) {
 		if err := os.WriteFile(realExe, []byte("#!/bin/sh\n"), 0o755); err != nil {
 			t.Fatal(err)
 		}
-		linkDir := t.TempDir()
+		linkDir := realTempDir(t)
 		linkExe := filepath.Join(linkDir, "handcium")
 		if err := os.Symlink(realExe, linkExe); err != nil {
 			t.Fatal(err)
 		}
 
-		untrusted := t.TempDir()
+		untrusted := realTempDir(t)
 		if err := os.WriteFile(filepath.Join(untrusted, ".bridge-token"), []byte("planted\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -1462,4 +1462,15 @@ func TestDefaultTokenPathHonoursTheNewNames(t *testing.T) {
 	if got := DefaultTokenPath(); got != newPath {
 		t.Fatalf("DefaultTokenPath with only HANDCIUM_BRIDGE_TOKEN_PATH = %q, want %q", got, newPath)
 	}
+}
+
+// realTempDir is t.TempDir without links or short names. macOS and Windows hand
+// out a second name for the same folder, and the code under test returns the real one.
+func realTempDir(t *testing.T) string {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dir
 }

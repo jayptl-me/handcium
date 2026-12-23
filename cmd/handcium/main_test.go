@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -100,6 +101,9 @@ func TestRunEmptyArgvAndUsage(t *testing.T) {
 }
 
 func TestRunServeCancelsOnSignalsAndReleasesOnce(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows has no way to send a signal to a process")
+	}
 	for _, tc := range []struct {
 		name string
 		sig  os.Signal

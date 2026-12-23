@@ -13,6 +13,8 @@ Preparing the first downloadable release.
 - The bridge starts when an agent needs it and stops when nobody does.
 - The self-test closes the window it opened, in every browser.
 - A page that is slow to answer no longer makes opening a tab fail.
+- A click that opens a dialog returns at once and says so, instead of waiting 30 seconds.
+- Drags finish in browsers that slow down background tabs.
 - Setup recognises an unpacked release and ignores unrelated Go projects.
 - The bridge refuses redirects, so its token cannot be passed on.
 - `HANDCIUM_BROWSER` also accepts Vivaldi, Opera and Ardia.

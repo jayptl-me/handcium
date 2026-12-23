@@ -55,7 +55,7 @@ case "$(uname -s)" in
     case $browser in
       chrome) path=$(first "$files/Google/Chrome/Application/chrome.exe") ;;
       edge) path=$(first "$files86/Microsoft/Edge/Application/msedge.exe") ;;
-      brave) path=$(first "$files/BraveSoftware/Brave-Browser/Application/brave.exe") ;;
+      brave) path=$(first "$files/BraveSoftware/Brave-Browser/Application/brave.exe" "$LOCALAPPDATA/BraveSoftware/Brave-Browser/Application/brave.exe") ;;
       vivaldi) path=$(first "$files/Vivaldi/Application/vivaldi.exe" "$LOCALAPPDATA/Vivaldi/Application/vivaldi.exe") ;;
       opera) path=$(first "$files/Opera/opera.exe" "$LOCALAPPDATA/Programs/Opera/opera.exe") ;;
     esac

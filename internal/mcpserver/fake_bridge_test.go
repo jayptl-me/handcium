@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -366,7 +367,7 @@ func newTestServer(t *testing.T, mb *mockBridge) *Server {
 	}
 	s := New()
 	s.bridgeURL = mb.URL
-	s.fileRoot = t.TempDir()
+	s.fileRoot = realTempDir(t)
 	s.spawnBridge = func() {}
 	s.startWait = 300 * time.Millisecond
 	return s
@@ -433,4 +434,15 @@ func callToolError(t *testing.T, cs *mcp.ClientSession, name string, args map[st
 		return tc.Text
 	}
 	return ""
+}
+
+// realTempDir is t.TempDir without links or short names. macOS and Windows hand
+// out a second name for the same folder, and the code under test returns the real one.
+func realTempDir(t *testing.T) string {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dir
 }

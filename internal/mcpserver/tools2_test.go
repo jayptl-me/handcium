@@ -543,3 +543,24 @@ func TestRegisteredTools2MCPHandlers(t *testing.T) {
 		}
 	})
 }
+
+func TestClickThatOpensADialogSaysSo(t *testing.T) {
+	mb := newMockBridge(t)
+	s := newTestServer(t, mb)
+	cs := newTestMCPClient(t, s)
+	callToolText(t, cs, "take_snapshot", map[string]any{"pageId": 1})
+	mb.onCmd("uid_click", func(cmd map[string]any) map[string]any {
+		return map[string]any{"ok": true, "result": map[string]any{
+			"tabId": cmd["tabId"], "backendNodeId": cmd["backendNodeId"], "snapshotId": cmd["snapshotId"], "ownerVerified": true,
+			"clicked": true, "dialog": map[string]any{"type": "confirm", "message": "Sure?"},
+		}}
+	})
+	before := len(mb.cmdsOfType("snapshot"))
+	out := callToolText(t, cs, "click", map[string]any{"pageId": 1, "uid": "1_1", "includeSnapshot": true})
+	if !strings.Contains(out, `confirm: "Sure?"`) || !strings.Contains(out, "handle_dialog") {
+		t.Fatalf("click = %q, want the dialog and how to answer it", out)
+	}
+	if after := len(mb.cmdsOfType("snapshot")); after != before {
+		t.Fatal("asked a frozen page for a snapshot")
+	}
+}

@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -530,7 +531,7 @@ func TestTomlSpanEdgeCases(t *testing.T) {
 		if err != nil {
 			t.Fatalf("setupReplace failed: %v", err)
 		}
-		if !strings.Contains(newText, cfg.Binary) || !strings.Contains(newText, `"serve"`) || !strings.Contains(newText, `[other]`) {
+		if !strings.Contains(newText, strconv.Quote(cfg.Binary)) || !strings.Contains(newText, `"serve"`) || !strings.Contains(newText, `[other]`) {
 			t.Fatalf("unexpected replaced TOML:\n%s", newText)
 		}
 	})

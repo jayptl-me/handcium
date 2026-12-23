@@ -14,6 +14,7 @@ import * as tabStateOps from "../extension/tab-state.js";
 import * as tabOwnershipOps from "../extension/tab-ownership-guard.js";
 import * as cdpGuardOps from "../extension/cdp-guard.js";
 import * as urlGuardOps from "../extension/url-guard.js";
+import * as dialogOps from "../extension/dialog-watch.js";
 
 const source = readFileSync(new URL("../extension/background.js", import.meta.url), "utf8");
 const boundary = source.indexOf("// ---------- staying connected");
@@ -123,7 +124,7 @@ async function fixture(initial: [number, string][] = [[1, "A"], [2, "B"]]) {
     ;({ run, dispatchPolled, ownedReady, ownedTabs, ownedWindows, owners, windowOwners, attached, lastTabFor,
         current: () => attachedTabId, select: id => { attachedTabId = lastTabId = id; } })
   `, { chrome, navigator: { userAgent: "fixture" }, Map, Set, ...ownerOps, ...leaseOps, ...pageOps, resolveCommandTab,
-    URL, TextEncoder, setTimeout, ...limitOps, batchRefusal, domActBatchRefusal, ...tabStateOps, ...cdpGuardOps, ...tabOwnershipOps, ...urlGuardOps });
+    URL, TextEncoder, setTimeout, ...limitOps, batchRefusal, domActBatchRefusal, ...tabStateOps, ...cdpGuardOps, ...tabOwnershipOps, ...urlGuardOps, ...dialogOps });
   await state.ownedReady;
   state.ownedWindows.add(7);
   for (const [id, agent] of initial) {
@@ -404,6 +405,31 @@ test("request, console and dialog history stays with the tab and agent that own 
   for (const type of ["network", "console", "dialog"]) expect((await send({ ...tabA, tabId: 2, type })).ok).toBe(false);
   expect(f.calls).toEqual(["Network.getResponseBody:1", "Page.handleJavaScriptDialog:1"]);
 });
+
+test("a click that opens a dialog returns at once, and the page takes only an answer until then", async () => {
+  const f = await imageFixture();
+  const shown = await f.dispatch("snapshot", { max: 2 });
+  f.responses.set("Runtime.callFunctionOn", () => {
+    setTimeout(() => f.event({ tabId: 1 }, "Page.javascriptDialogOpening", { type: "confirm", message: "Sure?", url: "https://x.test/" }), 5);
+    return new Promise(() => {});
+  });
+  const click = await f.dispatch("uid_click", { snapshotId: shown.id, backendNodeId: 23 });
+  expect(click.result).toMatchObject({ tabId: 1, ownerVerified: true, clicked: true, dialog: { type: "confirm", message: "Sure?" } });
+  expect((await f.dispatch("snapshot", { max: 2 })).error).toContain("handle_dialog");
+  expect((await f.dispatch("dialog", { accept: false })).result).toMatchObject({ handled: true });
+  expect((await f.dispatch("snapshot", { max: 2 })).ok).toBe(true);
+});
+
+test("a drag takes fewer steps in a browser that answers slowly", async () => {
+  const f = await imageFixture();
+  const both = await f.dispatch("snapshot", { max: 2 });
+  f.responses.set("Input.dispatchMouseEvent", () => new Promise((done) => setTimeout(() => done({}), 400)));
+  expect((await f.dispatch("uid_drag", { snapshotId: both.id, backendNodeId: 23, toNodeId: 24 })).ok).toBe(true);
+  const moves = f.debuggerCalls.filter((c: any) => c.params.type === "mouseMoved");
+  expect(moves.length).toBeLessThan(9);
+  const last = f.debuggerCalls.find((c: any) => c.params.type === "mouseReleased")!;
+  expect([moves.at(-1)!.params.x, moves.at(-1)!.params.y]).toEqual([last.params.x, last.params.y]);
+}, 15_000);
 
 test("a drag drops on the named element and always lets go of the mouse", async () => {
   const f = await imageFixture();

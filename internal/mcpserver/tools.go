@@ -604,6 +604,10 @@ func (s *Server) click(in clickIn) (string, error) {
 		return "", err
 	}
 	fields, _ := res.(map[string]any)
+	if d, _ := fields["dialog"].(map[string]any); d != nil && fields["clicked"] == true {
+		// The page is frozen until the dialog is answered, so there is no snapshot to add.
+		return fmt.Sprintf("clicked uid=%s; the page opened a dialog (%v: %q). Answer it with handle_dialog", in.UID, d["type"], strAny(d["message"])), nil
+	}
 	clicks := 1
 	if in.DblClick {
 		clicks = 2

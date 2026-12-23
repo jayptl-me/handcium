@@ -339,8 +339,8 @@ func extensionLine(res map[string]any) string {
 	if errText == "" {
 		errText = "no error given"
 	}
-	return "no Dia extension is answering (" + sysutil.TruncateRunes(errText, 120) +
-		") - load it in Dia at chrome://extensions, Developer mode, Load unpacked, choose the " +
+	return "the Handcium extension is not answering (" + sysutil.TruncateRunes(errText, 120) +
+		") - open chrome://extensions in your browser, turn on Developer mode, click Load unpacked, choose the " +
 		"extension folder, then run this again"
 }
 
@@ -511,7 +511,7 @@ func runChecks(c Config, results *[]rowState) (stop *CannotRun) {
 	res := call(map[string]any{"type": "status"}, 20*time.Second)
 	if !sysutil.StrictBool(res["ok"]) {
 		if noExtension(res) {
-			panic(&CannotRun{Line: extensionLine(res), Reason: "without Dia"})
+			panic(&CannotRun{Line: extensionLine(res), Reason: "without the extension"})
 		}
 		panic(&CannotRun{Line: scopedFailureLine(res), Reason: "while the bridge refuses status"})
 	}

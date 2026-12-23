@@ -38,6 +38,7 @@ import { loadClaimedWindows, planAgentWindow, planWindowReuse, releaseWindow } f
 import { adoptUnattributed, forgetTab, ownsLiveTab, recordOwner, RECOVERED_OWNER, requireCleanupAgent, tabsForRelease, unattributedFor } from './owners.js';
 import { resolveCommandTab } from './command-tab.js';
 import { attachRefusal, domReadRefusal, SENSITIVE_AUTOCOMPLETE_TOKENS } from './tab-ownership-guard.js';
+import { createDialogWatch } from './dialog-watch.js';
 import { isAttachableTabUrl, isListableTabUrl, tabAddress, validateWebUrl } from './url-guard.js';
 import {
   cdpMethodRefusal,
@@ -184,6 +185,7 @@ function saveOwned() {
 // attached sessions cannot read or clear each other's network, console,
 // dialog, drag, init-script, or mock-rule state.
 const tabStates = new Map(); // tabId -> {net, consoleLog, mockRules, lastDialog, lastDrag, initScripts}
+const dialogWatch = createDialogWatch((tabId) => tabStates.get(tabId)?.lastDialog);
 let screencast = null;       // {frames: [{ts, data}], format, quality, maxWidth}
 let videoActive = false;     // frames go to the offscreen muxer instead of the caller
 
@@ -370,6 +372,7 @@ chrome.debugger.onEvent.addListener(({ tabId } = {}, method, params) => {
     'Runtime.executionContextsCleared'].includes(method)) scopedSnapshots.delete(tabId);
   try {
     if (recordDebuggerEvent(tabStates, tabId, method, params)) {
+      if (method === 'Page.javascriptDialogOpening') dialogWatch.opened(tabId);
       return;
     }
     if (method === 'Page.screencastFrame') {
@@ -815,7 +818,8 @@ async function run(cmd) {
   const sendTo = !verifyOwner ? send : (method, params = {}) => {
     if (cmd[SCOPED_WORK]?.done) throw new Error('scoped request expired');
     if (!owns(cmd.agent, cmd.tabId) || !attached.has(cmd.tabId)) throw new Error('lost scoped attachment');
-    return chrome.debugger.sendCommand({ tabId: cmd.tabId }, method, params);
+    const run = () => chrome.debugger.sendCommand({ tabId: cmd.tabId }, method, params);
+    return method === 'Page.handleJavaScriptDialog' ? run() : dialogWatch.run(cmd.tabId, run);
   };
   if (cmd.type === 'navigate' || cmd.type === 'tab_go' || (cmd.type === 'cdp' && cmd.method === 'Page.reload')) {
     scopedSnapshots.delete(cmd.tabId);
@@ -2317,7 +2321,14 @@ async function scopedClick(cmd, sendTo) {
         }
         return times;
       }`,
+    }).catch((e) => {
+      if (e?.dialog) return e;
+      throw e;
     });
+    if (reply.dialog) {
+      const { type, message } = reply.dialog;
+      return { tabId, ownerVerified: true, backendNodeId, snapshotId, clicked: true, dialog: { type, message: message.slice(0, 200) } };
+    }
     if (reply.exceptionDetails || reply.result?.value !== clicks || !owns(cmd.agent, tabId) || !attached.has(tabId)) {
       throw new Error('click not fully confirmed; inspect the page before any further action');
     }
@@ -2455,14 +2466,18 @@ async function scopedDrag(cmd, sendTo) {
   const mouse = (type, p, buttons) => ({ type, ...p, buttons,
     ...(type === 'mouseMoved' && !buttons ? {} : { button: 'left' }), ...(type === 'mouseMoved' ? {} : { clickCount: 1 }) });
   const cleanUp = (method, params) => (owns(cmd.agent, tabId) && attached.has(tabId)
-    ? chrome.debugger.sendCommand({ tabId }, method, params) : Promise.reject(new Error('lost scoped attachment')));
+    ? dialogWatch.run(tabId, () => chrome.debugger.sendCommand({ tabId }, method, params)) : Promise.reject(new Error('lost scoped attachment')));
   let released = false;
   await sendTo('Input.setInterceptDrags', { enabled: true });
   try {
     await sendTo('Input.dispatchMouseEvent', mouse('mouseMoved', from, 0));
     await sendTo('Input.dispatchMouseEvent', mouse('mousePressed', from, 1));
     const steps = 12;
+    const started = Date.now();
     for (let i = 1; i <= steps && !st.lastDrag; i++) {
+      // Some browsers answer a background tab about once a second. Go straight to the
+      // last step there, so the drag ends well inside its time limit.
+      if (i > 2 && Date.now() - started > 1500) i = steps;
       const at = { x: from.x + ((to.x - from.x) * i) / steps, y: from.y + ((to.y - from.y) * i) / steps };
       await sendTo('Input.dispatchMouseEvent', mouse('mouseMoved', at, 1));
       await new Promise((r) => setTimeout(r, 16));
