@@ -15,6 +15,7 @@ Preparing the first downloadable release.
 - A page that is slow to answer no longer makes opening a tab fail.
 - A click that opens a dialog returns at once and says so, instead of waiting 30 seconds.
 - Drags finish in browsers that slow down background tabs.
+- A resized page goes back to its own size in a hidden tab too.
 - Setup recognises an unpacked release and ignores unrelated Go projects.
 - The bridge refuses redirects, so its token cannot be passed on.
 - `HANDCIUM_BROWSER` also accepts Vivaldi, Opera and Ardia.

@@ -454,6 +454,19 @@ test("a drag drops on the named element and always lets go of the mouse", async 
   ]);
 });
 
+test("a hidden tab stays awake until it has its own size back", async () => {
+  const f = await imageFixture();
+  const sizes = ["390x844", "390x844", "390x844", "740x481"];
+  f.responses.set("Runtime.evaluate", () => ({ result: { value: sizes.length > 1 ? sizes.shift() : sizes[0] } }));
+  f.debuggerCalls.length = 0;
+  expect((await f.dispatch("cdp", { method: "Emulation.clearDeviceMetricsOverride" })).ok).toBe(true);
+  expect(sizes).toEqual(["740x481"]);
+  const calls = f.debuggerCalls.map((c: any) => c.params.enabled ?? c.method);
+  expect(calls[0]).toBe(true);
+  expect(calls.at(-1)).toBe(false);
+  expect(calls.indexOf("Emulation.clearDeviceMetricsOverride")).toBe(2);
+});
+
 test("a script gets only elements from the current snapshot", async () => {
   const f = await imageFixture();
   const op = { snapshotId: f.uid.snapshotId, expression: "(el, n) => el.id + n", args: [{ node: 23 }, { value: 2 }] };

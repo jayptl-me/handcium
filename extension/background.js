@@ -654,6 +654,19 @@ async function whileAwake(tabId, work) {
   }
 }
 
+// A hidden tab ignores the end of a size override until it is shown again, so keep it awake
+// until the page has its own size back.
+function restoreSize(tabId, sendTo) {
+  const pause = (ms) => new Promise((done) => setTimeout(done, ms));
+  const size = () => Promise.race([evaluate('innerWidth + "x" + innerHeight', false, sendTo), pause(500)]).catch(() => {});
+  return whileAwake(tabId, async () => {
+    const before = await size();
+    const result = await sendTo('Emulation.clearDeviceMetricsOverride', {});
+    for (const until = Date.now() + 2000; Date.now() < until && await size() === before;) await pause(50);
+    return result;
+  });
+}
+
 async function perform(how, target, cmd) {
   const node = target.backendNodeId;
   if (how === 'focus') {
@@ -1388,6 +1401,7 @@ async function run(cmd) {
     case 'cdp': {
       const refusal = cdpMethodRefusal(cmd.method);
       if (refusal) throw new Error(refusal);
+      if (cmd.method === 'Emulation.clearDeviceMetricsOverride') return { result: await restoreSize(cmd.tabId ?? currentTab(), sendTo) };
       return { result: await sendTo(cmd.method, cmd.params || {}) };
     }
 
@@ -1641,7 +1655,7 @@ async function run(cmd) {
     case 'env': {
       const out = {};
       if (cmd.reset) {
-        await send('Emulation.clearDeviceMetricsOverride');
+        await restoreSize(currentTab(), send);
         await send('Emulation.setEmulatedMedia', { features: [] });
         return { reset: true };
       }

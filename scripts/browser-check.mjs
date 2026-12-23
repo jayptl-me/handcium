@@ -141,6 +141,19 @@ async function useTools() {
     const find = (label) => text.split('\n').find((l) => l.includes(label))?.match(/\d+_\d+/)?.[0];
     return { fromUid: find(a), toUid: find(b) };
   };
+  const resizeAndRestore = async () => {
+    const before = await js('() => innerWidth');
+    await use('resize_page', { width: 390, height: 844 });
+    const small = await js('() => innerWidth');
+    await use('resize_page', {});
+    // Some browsers redraw a background tab only now and then.
+    let after = await js('() => innerWidth');
+    for (const until = Date.now() + 6000; after !== before && Date.now() < until;) {
+      await rest(250);
+      after = await js('() => innerWidth');
+    }
+    return (small === 390 && after === before) || { before, small, after, seen: await js('() => document.visibilityState') };
+  };
   let passed = 0;
   let total = 0;
   const check = async (name, work) => {
@@ -168,25 +181,14 @@ async function useTools() {
     await check('CSS rules', async () => (await use('get_css_styles', { uid: await uid('From') })).includes('.box'));
     await check('drag with the mouse', async () => { await use('drag', await pair('From', 'To')); return await js('() => window.dropped === 1'); });
     await check('drag and drop', async () => { await use('drag', await pair('Card', 'Tray')); return await js('() => document.querySelector("[aria-label=Tray]").dataset.got === "card"'); });
-    await check('resize and restore', async () => {
-      const before = await js('() => innerWidth');
-      await use('resize_page', { width: 390, height: 844 });
-      const small = await js('() => innerWidth');
-      await use('resize_page', {});
-      // Some browsers redraw a background tab only now and then.
-      let after = await js('() => innerWidth');
-      for (const until = Date.now() + 6000; after !== before && Date.now() < until;) {
-        await rest(250);
-        after = await js('() => innerWidth');
-      }
-      return (small === 390 && after === before) || { before, small, after };
-    });
+    await check('resize and restore', resizeAndRestore);
     await check('dark mode', async () => { await use('emulate', { colorScheme: 'dark' }); return await js('() => matchMedia("(prefers-color-scheme: dark)").matches'); });
     await check('file upload', async () => { await use('upload_file', { uid: await uid('Upload'), filePath: 'note.txt' }); return await js('() => document.querySelector("input").files[0]?.name === "note.txt"'); });
+    await use('new_page', { url: `http://127.0.0.1:${site.address().port}/` });
+    await use('select_page', { pageId: 2, bringToFront: true });
+    await use('select_page', { pageId: 1 });
+    await check('resize in a hidden tab', resizeAndRestore);
     await check('mouse in a hidden tab', async () => {
-      await use('new_page', { url: `http://127.0.0.1:${site.address().port}/` });
-      await use('select_page', { pageId: 2, bringToFront: true });
-      await use('select_page', { pageId: 1 });
       const seen = await js('() => { window.dropped = window.held = 0; return document.visibilityState; }');
       const started = Date.now();
       await use('hover', { uid: await uid('From') });
