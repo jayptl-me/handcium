@@ -241,6 +241,14 @@ func blockZed(c Config) map[string]any {
 	return map[string]any{"command": map[string]any{"path": c.Binary, "args": []any{"serve"}}}
 }
 
+func blockGrok(c Config) map[string]any {
+	return map[string]any{"command": c.Binary, "args": []any{"serve"}, "enabled": true}
+}
+
+func blockKiro(c Config) map[string]any {
+	return map[string]any{"command": c.Binary, "args": []any{"serve"}, "timeout": 90000}
+}
+
 // Harnesses is the register table, in the Python file's order.
 func Harnesses(c Config) []Harness {
 	j := func(parts ...string) string { return filepath.Join(parts...) }
@@ -255,9 +263,19 @@ func Harnesses(c Config) []Harness {
 			Format: "json", Parent: []string{"mcpServers"}, Proved: true, build: blockStdio,
 			Note: "Claude Code; the file is large and one line - spliced, never re-serialised"},
 		{Key: "antigravity", Paths: []string{j(".gemini", "config", "mcp_config.json"),
-			j(".gemini", "antigravity", "mcp_config.json")},
+			j(".gemini", "antigravity", "mcp_config.json"),
+			j(".gemini", "antigravity-ide", "mcp_config.json")},
 			Format: "json", Parent: []string{"mcpServers"}, Proved: true, build: blockStdio,
 			Note: "the central file is the documented one; the app copy is written too"},
+		{Key: "grok", Paths: []string{j(".grok", "config.toml")},
+			Format: "toml", Parent: []string{"mcp_servers"}, Proved: true, build: blockGrok,
+			Note: "read from this Mac's ~/.grok/config.toml on 2026-12-24"},
+		{Key: "gemini-cli", Paths: []string{j(".gemini", "settings.json")},
+			Format: "json", Parent: []string{"mcpServers"}, Proved: true, build: blockCodex,
+			Note: "read from this Mac's ~/.gemini/settings.json on 2026-12-24"},
+		{Key: "kiro", Paths: []string{j(".kiro", "settings", "mcp.json")},
+			Format: "json", Parent: []string{"mcpServers"}, Proved: true, build: blockKiro,
+			Note: "read from this Mac's ~/.kiro/settings/mcp.json on 2026-12-24"},
 		{Key: "hermes", Paths: nil, Format: "cli", Parent: []string{}, Proved: true,
 			Note: "delegate: `hermes mcp add dia --command <binary> --args serve` asks which tools to enable"},
 		{Key: "zed", Paths: []string{j(".config", "zed", "settings.json")},

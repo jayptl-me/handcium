@@ -298,6 +298,9 @@ func TestOtherHarnessPathsUnchanged(t *testing.T) {
 		"codex":          {"mcp_servers"},
 		"claude":         {"mcpServers"},
 		"antigravity":    {"mcpServers"},
+		"grok":           {"mcp_servers"},
+		"gemini-cli":     {"mcpServers"},
+		"kiro":           {"mcpServers"},
 		"hermes":         {},
 		"zed":            {"context_servers"},
 		"vibe":           {"mcp_servers"},
@@ -319,6 +322,112 @@ func TestOtherHarnessPathsUnchanged(t *testing.T) {
 	}
 	if len(Harnesses(cfg)) != len(want) {
 		t.Fatalf("harness count changed: %d", len(Harnesses(cfg)))
+	}
+}
+
+func TestNewHarnessesShapeFreshWriteAndKeepOther(t *testing.T) {
+	cfg, _, _ := testConfig(t)
+	antigravity, ok := harnessByKey(cfg, "antigravity")
+	if !ok {
+		t.Fatal("antigravity missing from Harnesses()")
+	}
+	antigravityIde := filepath.Join(".gemini", "antigravity-ide", "mcp_config.json")
+	foundPath := false
+	for _, p := range antigravity.Paths {
+		if p == antigravityIde {
+			foundPath = true
+		}
+	}
+	if !foundPath {
+		t.Fatalf("antigravity paths %v do not include %s", antigravity.Paths, antigravityIde)
+	}
+
+	cases := []struct {
+		key     string
+		rel     string
+		format  string
+		parent  []string
+		initial string
+	}{
+		{
+			key:    "grok",
+			rel:    filepath.Join(".grok", "config.toml"),
+			format: "toml",
+			parent: []string{"mcp_servers"},
+			initial: "[cli]\ntheme = \"dark\"\n\n[mcp_servers.other]\n" +
+				"command = \"/bin/other\"\nargs = [\"/x/other\"]\n",
+		},
+		{
+			key:     "gemini-cli",
+			rel:     filepath.Join(".gemini", "settings.json"),
+			format:  "json",
+			parent:  []string{"mcpServers"},
+			initial: `{"theme":"dark","mcpServers":{"other":{"command":"/bin/other","args":["/x/other"]}}}`,
+		},
+		{
+			key:     "kiro",
+			rel:     filepath.Join(".kiro", "settings", "mcp.json"),
+			format:  "json",
+			parent:  []string{"mcpServers"},
+			initial: `{"theme":"dark","mcpServers":{"other":{"command":"/bin/other","args":["/x/other"],"timeout":1234}}}`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.key, func(t *testing.T) {
+			cfg, _, home := testConfig(t)
+			h, ok := harnessByKey(cfg, tc.key)
+			if !ok {
+				t.Fatalf("%s missing from Harnesses()", tc.key)
+			}
+			if h.Format != tc.format {
+				t.Errorf("%s format = %q, want %q", tc.key, h.Format, tc.format)
+			}
+			if len(h.Paths) != 1 || h.Paths[0] != tc.rel {
+				t.Errorf("%s paths = %v, want [%s]", tc.key, h.Paths, tc.rel)
+			}
+			if strings.Join(h.Parent, "\x00") != strings.Join(tc.parent, "\x00") {
+				t.Errorf("%s parent = %v, want %v", tc.key, h.Parent, tc.parent)
+			}
+			if h.Note == "" {
+				t.Errorf("%s has no source note", tc.key)
+			}
+			path := filepath.Join(home, tc.rel)
+			writeFile(t, path, tc.initial)
+			if rc := Write(cfg, []string{tc.key}, false, false); rc != 0 {
+				t.Fatalf("%s write rc=%d out=%s", tc.key, rc, cfg.Out.(*bytes.Buffer).String())
+			}
+			doc, err := parseForFormat(mustRead(t, path), h.Format)
+			if err != nil {
+				t.Fatalf("%s output does not parse: %v", tc.key, err)
+			}
+			root, ok := doc.(map[string]any)
+			if !ok {
+				t.Fatalf("%s root is not an object", tc.key)
+			}
+			servers, ok := root[h.Parent[0]].(map[string]any)
+			if !ok {
+				t.Fatalf("%s parent %s missing: %s", tc.key, h.Parent[0], mustRead(t, path))
+			}
+			entry, ok := servers["handcium"].(map[string]any)
+			if !ok || !pointsHere(cfg, entry) {
+				t.Fatalf("%s handcium entry = %#v", tc.key, servers["handcium"])
+			}
+			other, ok := servers["other"].(map[string]any)
+			if !ok || other["command"] != "/bin/other" {
+				t.Fatalf("%s existing other entry did not survive: %#v", tc.key, servers["other"])
+			}
+			if tc.key == "grok" && entry["enabled"] != true {
+				t.Fatalf("grok entry must carry enabled = true: %#v", entry)
+			}
+			if tc.key == "kiro" && entry["timeout"] != float64(90000) {
+				t.Fatalf("kiro entry must carry timeout 90000: %#v", entry)
+			}
+			if tc.key == "gemini-cli" {
+				if _, has := entry["type"]; has {
+					t.Fatalf("gemini-cli entry must match the real file (no type): %#v", entry)
+				}
+			}
+		})
 	}
 }
 

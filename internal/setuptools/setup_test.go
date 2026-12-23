@@ -855,6 +855,111 @@ func TestTOMLSpanReadsEitherName(t *testing.T) {
 	})
 }
 
+func TestSetupNewHarnessesMismatchAndReplace(t *testing.T) {
+	cases := []struct {
+		key     string
+		rel     string
+		format  string
+		initial string
+	}{
+		{
+			key:    "grok",
+			rel:    filepath.Join(".grok", "config.toml"),
+			format: "toml",
+			initial: "[cli]\ntheme = \"dark\"\n\n[mcp_servers.other]\ncommand = \"/bin/other\"\nargs = [\"/x/other\"]\n\n" +
+				"[mcp_servers.handcium]\ncommand = \"/old/clone/handcium\"\nargs = [\"serve\"]\nenabled = true\n",
+		},
+		{
+			key:     "gemini-cli",
+			rel:     filepath.Join(".gemini", "settings.json"),
+			format:  "json",
+			initial: `{"theme":"dark","mcpServers":{"other":{"command":"/bin/other","args":["/x/other"]},"handcium":{"command":"/old/clone/handcium","args":["serve"]}}}`,
+		},
+		{
+			key:     "kiro",
+			rel:     filepath.Join(".kiro", "settings", "mcp.json"),
+			format:  "json",
+			initial: `{"theme":"dark","mcpServers":{"other":{"command":"/bin/other","args":["/x/other"],"timeout":1234},"handcium":{"command":"/old/clone/handcium","args":["serve"],"timeout":90000}}}`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.key, func(t *testing.T) {
+			cfg, _, home := setupCfg(t)
+			path := filepath.Join(home, tc.rel)
+			writeFile(t, path, tc.initial)
+			if rc := SetupMain(nil, cfg); rc != 1 {
+				t.Fatalf("%s mismatched: exit %d, want 1\n%s", tc.key, rc, outText(cfg))
+			}
+			out := outText(cfg)
+			if !strings.Contains(out, "already, but it points at /old/clone/handcium") {
+				t.Fatalf("%s must say where it points:\n%s", tc.key, out)
+			}
+			if !strings.Contains(out, "setup --replace") {
+				t.Fatalf("%s must name the replace command:\n%s", tc.key, out)
+			}
+			if got := mustRead(t, path); got != tc.initial {
+				t.Fatalf("%s must be byte-identical without --replace:\n%s", tc.key, got)
+			}
+			if b := backupsOf(path); len(b) != 0 {
+				t.Fatalf("%s no backup without --replace, got %v", tc.key, b)
+			}
+			if strings.Contains(out, "RESULT: ok") {
+				t.Fatalf("%s must not read as success:\n%s", tc.key, out)
+			}
+
+			cfg = resetOut(cfg)
+			if rc := SetupMain([]string{"--replace"}, cfg); rc != 0 {
+				t.Fatalf("%s --replace: exit %d\n%s", tc.key, rc, outText(cfg))
+			}
+			doc, err := parseForFormat(mustRead(t, path), tc.format)
+			if err != nil {
+				t.Fatalf("%s replaced output does not parse: %v", tc.key, err)
+			}
+			root, ok := doc.(map[string]any)
+			if !ok {
+				t.Fatalf("%s root is not an object", tc.key)
+			}
+			servers, ok := root["mcpServers"].(map[string]any)
+			if !ok {
+				servers, ok = root["mcp_servers"].(map[string]any)
+			}
+			if !ok {
+				t.Fatalf("%s parent missing after replace: %s", tc.key, mustRead(t, path))
+			}
+			entry, ok := servers["handcium"].(map[string]any)
+			if !ok || !pointsHereDot(cfg, entry) {
+				t.Fatalf("%s --replace must repoint the entry: %#v", tc.key, servers["handcium"])
+			}
+			other, ok := servers["other"].(map[string]any)
+			if !ok || other["command"] != "/bin/other" {
+				t.Fatalf("%s --replace must keep the other entry: %#v", tc.key, servers["other"])
+			}
+			if tc.key == "grok" && entry["enabled"] != true {
+				t.Fatalf("grok --replace must keep enabled = true: %#v", entry)
+			}
+			if tc.key == "kiro" && entry["timeout"] != float64(90000) {
+				t.Fatalf("kiro --replace must keep timeout 90000: %#v", entry)
+			}
+			baks := backupsOf(path)
+			if len(baks) != 1 || !strings.Contains(mustRead(t, baks[0]), "/old/clone/handcium") {
+				t.Fatalf("%s --replace must leave one backup with the old entry, got %v", tc.key, baks)
+			}
+			replaced := mustRead(t, path)
+
+			cfg = resetOut(cfg)
+			if rc := SetupMain([]string{"--replace"}, cfg); rc != 0 {
+				t.Fatalf("%s --replace twice: exit %d\n%s", tc.key, rc, outText(cfg))
+			}
+			if got := mustRead(t, path); got != replaced {
+				t.Fatalf("%s --replace twice must not change the file", tc.key)
+			}
+			if b := backupsOf(path); len(b) != 1 {
+				t.Fatalf("%s --replace twice must not write a second backup, got %v", tc.key, b)
+			}
+		})
+	}
+}
+
 func TestSetupReplaceReadsEitherName(t *testing.T) {
 	t.Run("json entry named handcium", func(t *testing.T) {
 		cfg, _, home := setupCfg(t)
