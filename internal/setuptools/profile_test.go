@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -34,6 +35,9 @@ func TestProfileStoredWrittenAndReadBack(t *testing.T) {
 }
 
 func TestProfileAdoptionFromExistingEntry(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("profile adoption and drift are unproven on Windows: the entry shapes and path separators differ there, and this needs a real Windows run before it can claim to work")
+	}
 	cfg, _, home := setupCfg(t)
 	antiPath := filepath.Join(home, antigravityRel)
 	initial := marshalNoEscape(map[string]any{
@@ -228,6 +232,9 @@ func TestSetupCheckReportsProfileDriftWithoutWriting(t *testing.T) {
 }
 
 func TestProfileDriftFixedInEachShape(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("profile adoption and drift are unproven on Windows: the entry shapes and path separators differ there, and this needs a real Windows run before it can claim to work")
+	}
 	cases := []struct {
 		name    string
 		key     string

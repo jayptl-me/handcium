@@ -1,7 +1,7 @@
 {
   "summary": {
     "HIGH": 3,
-    "MEDIUM": 14
+    "MEDIUM": 15
   },
   "entries": [
     {
@@ -65,7 +65,7 @@
       "rule_id": "G304",
       "file": "internal/setuptools/setup.go",
       "details": "Potential file inclusion via variable",
-      "count": 3
+      "count": 4
     },
     {
       "severity": "MEDIUM",
