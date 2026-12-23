@@ -147,4 +147,11 @@ func RotateMain(args []string, c Config) int {
 }
 
 // RunRotateToken is the cmd/handcium entry point for `rotate-token`.
-func RunRotateToken(args []string) int { return RotateMain(args, Config{}) }
+func RunRotateToken(args []string) int {
+	root := findRepoRoot()
+	if !isInstallRoot(root) {
+		fmt.Fprintln(os.Stderr, "Handcium installation not found: keep the binary and extension together")
+		return 1
+	}
+	return RotateMain(args, Config{Root: root})
+}

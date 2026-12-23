@@ -171,3 +171,11 @@ func TestServersFromEnvShapes(t *testing.T) {
 		t.Fatalf("args = %v", servers[0].Args)
 	}
 }
+
+func TestServerEnvDoesNotInheritHostSecrets(t *testing.T) {
+	env := serverEnv([]string{"PATH=/safe", "HOME=/home", "OPENAI_API_KEY=dummy", "DIA_BRIDGE_TOKEN=dummy", "DATABASE_URL=dummy", "UNRECOGNIZED=dummy"}, map[string]string{"PATH": "/explicit", "SERVER_API_KEY": "explicit"})
+	got := strings.Join(env, "\n")
+	if got != "HOME=/home\nPATH=/explicit\nSERVER_API_KEY=explicit" {
+		t.Fatalf("unexpected test environment: %q", got)
+	}
+}

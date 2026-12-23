@@ -41,7 +41,7 @@ func TokenState(c Config) string {
 }
 
 func binaryStep(c Config, dry bool) bool {
-	if fileExists(c.Binary) {
+	if info, err := os.Stat(c.Binary); err == nil && info.Mode().IsRegular() {
 		say(c, 1, fmt.Sprintf("binary          already there: %s", c.Binary))
 		return true
 	}
@@ -732,4 +732,11 @@ func SetupMain(args []string, c Config) int {
 }
 
 // RunSetup is the cmd/handcium entry point for `setup`.
-func RunSetup(args []string) int { return SetupMain(args, Config{}) }
+func RunSetup(args []string) int {
+	root := findRepoRoot()
+	if !isInstallRoot(root) {
+		fmt.Fprintln(os.Stderr, "Handcium installation not found: keep the binary and extension together")
+		return 1
+	}
+	return SetupMain(args, Config{Root: root})
+}

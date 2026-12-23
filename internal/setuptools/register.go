@@ -41,16 +41,17 @@ type Config struct {
 	ScreenshotPath string
 }
 
-// findRepoRoot walks up from the cwd (then the executable's directory)
-// to the checkout root, marked by go.mod.
+// findRepoRoot prefers the running binary's installation over an unrelated
+// project in the current working directory. Both source checkouts and
+// extracted release bundles contain the Handcium extension manifest.
 func findRepoRoot() string {
-	if cwd, err := os.Getwd(); err == nil {
-		if root, ok := walkUpDir(cwd, "go.mod"); ok {
+	if exe, err := os.Executable(); err == nil {
+		if root, ok := walkUpInstall(filepath.Dir(exe)); ok {
 			return root
 		}
 	}
-	if exe, err := os.Executable(); err == nil {
-		if root, ok := walkUpDir(filepath.Dir(exe), "go.mod"); ok {
+	if cwd, err := os.Getwd(); err == nil {
+		if root, ok := walkUpInstall(cwd); ok {
 			return root
 		}
 	}
@@ -61,13 +62,24 @@ func findRepoRoot() string {
 	return abs
 }
 
-func walkUpDir(start, name string) (string, bool) {
-	dir := start
-	if abs, err := filepath.Abs(dir); err == nil {
-		dir = abs
+func isInstallRoot(dir string) bool {
+	data, err := os.ReadFile(filepath.Join(dir, "extension", "manifest.json"))
+	if err != nil {
+		return false
+	}
+	var manifest struct {
+		Name string `json:"name"`
+	}
+	return json.Unmarshal(data, &manifest) == nil && manifest.Name == "Handcium"
+}
+
+func walkUpInstall(start string) (string, bool) {
+	dir, err := filepath.Abs(start)
+	if err != nil {
+		return "", false
 	}
 	for {
-		if fileExists(filepath.Join(dir, name)) {
+		if isInstallRoot(dir) {
 			return dir, true
 		}
 		parent := filepath.Dir(dir)
@@ -657,8 +669,8 @@ func Verify(c Config) []string {
 	}
 	var problems []string
 	marker := filepath.Join(c.Root, "go.mod")
-	if !fileExists(marker) && !fileExists(filepath.Join(c.Root, "mcp_server.py")) {
-		problems = append(problems, fmt.Sprintf("%s is missing - this is not a dia-mcp checkout", marker))
+	if !isInstallRoot(c.Root) && !fileExists(marker) && !fileExists(filepath.Join(c.Root, "mcp_server.py")) {
+		problems = append(problems, fmt.Sprintf("%s is missing - this is not a Handcium installation", marker))
 	}
 	if !fileExists(c.Binary) {
 		problems = append(problems, fmt.Sprintf("the binary %s is missing", c.Binary))

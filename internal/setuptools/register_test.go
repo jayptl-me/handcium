@@ -330,3 +330,22 @@ func TestMaskRedactsSecretsKeepsKeys(t *testing.T) {
 		t.Fatalf("mask must keep keys and plain values readable: %s", out)
 	}
 }
+
+func TestWalkUpInstallIgnoresUnrelatedGoModule(t *testing.T) {
+	root := t.TempDir()
+	unrelated := filepath.Join(root, "other")
+	writeFile(t, filepath.Join(unrelated, "go.mod"), "module unrelated\n")
+	if _, ok := walkUpInstall(unrelated); ok {
+		t.Fatal("unrelated Go module treated as Handcium")
+	}
+	bundle := filepath.Join(root, "bundle")
+	writeFile(t, filepath.Join(bundle, "extension", "manifest.json"), `{"name":"Handcium"}`)
+	nested := filepath.Join(bundle, "bin")
+	if err := os.MkdirAll(nested, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	got, ok := walkUpInstall(nested)
+	if !ok || got != bundle {
+		t.Fatalf("bundle root = %q, %v; want %q", got, ok, bundle)
+	}
+}

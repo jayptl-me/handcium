@@ -24,3 +24,6 @@ extension/bridge-token.txt
 research/
 pm/
 HARDENING-PROOF.md
+
+# Release bundles
+dist/

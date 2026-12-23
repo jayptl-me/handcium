@@ -34,19 +34,39 @@ The browser is never launched or restarted by the extension-based bridge.
 | Go | 1.26 or newer, only to build |
 | Agent | any MCP client (OpenCode/T3, Codex, Claude Code, Hermes, Cursor, Zed, …), or T3 Code for the ACP face |
 
-## Build and run
+## Quick start
 
-```bash
-go build -o handcium ./cmd/handcium
-./handcium bridge serve   # leave running; the extension polls it
-./handcium serve          # the MCP server on stdio (what harnesses start)
+If downloading a release bundle, verify the accompanying SHA-256 checksum,
+extract the whole folder, and run its executable from that folder. Use
+`./handcium` (Windows: `.\handcium.exe`) in place of `./bin/handcium` in the
+steps below. Keep the extension and executable together; the token files
+are created locally, never distributed.
+
+Build from a checkout using Go 1.26 or later:
+
+```sh
+mkdir -p bin
+go build -o bin/handcium ./cmd/handcium
+./bin/handcium setup --check
+./bin/handcium rotate-token --apply
+./bin/handcium bridge serve
 ```
 
-Load `extension/` unpacked once at `chrome://extensions` (Developer mode). The bridge
-token lives in `.bridge-token` next to the binary's repo; read it, never print it.
-`./handcium setup` wires that up and registers the `dia` entry in every harness it
-finds (the legacy `dia` key is retained for compatibility); `./handcium register --list` shows what it would do, `--check` verifies, and
-`./handcium selftest` runs the 18-point health check.
+On Windows use PowerShell, create `bin`, build with `-o bin/handcium.exe`,
+and invoke `.\bin\handcium.exe`. Keep the bridge running.
+
+1. In a separate browser profile for testing, open the extensions page
+   (`chrome://extensions` in Chrome), enable Developer mode and load the
+   checkout's `extension/` folder as an unpacked extension.
+2. Run `./bin/handcium register --list` to see detected clients. Use
+   `register --check` to inspect existing configuration and `setup --check`
+   before choosing to run `setup`, which can modify multiple harness configs.
+3. Register the MCP server using the absolute binary path below. Verify the
+   bridge with `register --doctor` and `selftest`, then use a test tab.
+
+The token is generated locally into `.bridge-token` and
+`extension/bridge-token.txt`. Never print, commit or share either file.
+If you rotate the token, restart the bridge and reload the extension.
 
 One MCP entry per harness, nothing else to configure:
 
@@ -98,6 +118,14 @@ contract is the ACP session/new catalogs themselves.
 | `handcium rotate-token` | rotate the bridge token on both copies |
 | `handcium selftest` | 18-point health check |
 
+## Release validation
+
+[CI](https://github.com/jayptl-me/handcium/actions) tests Go on Linux, macOS,
+and Windows and runs the extension fixture tests. Successful CI builds
+produce OS/architecture-specific zip bundles and SHA-256 checksums.
+A bundle is not a published stable release. See the [changelog](CHANGELOG.md)
+and test with a dedicated browser profile before using a real session.
+
 ## Layout
 
 - `cmd/handcium/` — the one binary and its wiring adapters
@@ -108,11 +136,23 @@ contract is the ACP session/new catalogs themselves.
 - `handcium/` — the agent: `agent` (ACP), `turn`, `loop`, `sites`, `models`, `tabdriver`, `hands`, `core`
 - `extension/` — the Handcium browser extension (JavaScript, loaded unpacked)
 
+## Security and support
+
+Handcium can control real browser sessions and inspect sensitive page data.
+Only connect trusted agents and use a dedicated profile for testing. Review
+file access, messages, uploads and other side effects before authorizing them.
+The bridge is designed for local loopback use; do not expose it as a remote service.
+See [SECURITY.md](SECURITY.md) for the trust boundary and reporting guidance.
+
+Use [Issues](https://github.com/jayptl-me/handcium/issues) for reproducible bugs
+and feature requests. Contributions are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md).
+
 ## Development
 
 ```bash
 go vet ./...
 go test ./...
+bun test tests/
 ```
 
 Tests are offline by design: fakes stand in for the bridge, the extension, and the web

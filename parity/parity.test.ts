@@ -38,7 +38,7 @@ describe("bridge HTTP (spec 2)", () => {
     expect(bare.json.ok).toBe(false);
     expect(bare.json.error).toContain("missing or bad x-bridge-token");
     expect(bare.json.error).toContain("hold different tokens");
-    expect(bare.json.error).toContain("rotate-token.py --apply");
+    expect(bare.json.error).toContain("handcium rotate-token --apply");
     expect((await r.raw("/request", { method: "POST", token: "0".repeat(48), body: "{}" })).status).toBe(403);
     expect((await r.raw("/ack", { method: "POST", token: null, body: "{}" })).status).toBe(403);
     expect((await r.raw("/result", { method: "POST", token: null, body: "{}" })).status).toBe(403);

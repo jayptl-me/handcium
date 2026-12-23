@@ -1,8 +1,8 @@
 // Package mcpclient is an MCP-over-stdio client: start a server, handshake,
 // list its tools, call one. Port of dia-agent/mcp.py.
 //
-// Client half only, deliberately not wired into any turn loop: the
-// permission story comes first. Calls are serialised, one in flight.
+// Calls are serialised, one in flight. External tools are wired by the
+// agent; the subprocess receives only platform essentials and explicit configuration.
 package mcpclient
 
 import (
@@ -59,22 +59,45 @@ func NewServer(name, command string, args []string, env map[string]string, timeo
 
 func (s *Server) running() bool { return s.cmd != nil }
 
+// serverEnv does not inherit arbitrary credentials from the parent. Explicit
+// per-server configuration is the only way to pass additional variables.
+func serverEnv(parent []string, explicit map[string]string) []string {
+	allowed := map[string]bool{
+		"PATH": true, "HOME": true, "USERPROFILE": true, "SYSTEMROOT": true,
+		"WINDIR": true, "COMSPEC": true, "PATHEXT": true, "TMPDIR": true,
+		"TEMP": true, "TMP": true, "LANG": true, "LC_ALL": true, "LC_CTYPE": true,
+		"APPDATA": true, "LOCALAPPDATA": true, "XDG_CONFIG_HOME": true,
+		"XDG_CACHE_HOME": true, "XDG_DATA_HOME": true,
+	}
+	values := map[string]string{}
+	for _, entry := range parent {
+		key, value, ok := strings.Cut(entry, "=")
+		if ok && allowed[strings.ToUpper(key)] {
+			values[key] = value
+		}
+	}
+	for key, value := range explicit {
+		values[key] = value
+	}
+	keys := make([]string, 0, len(values))
+	for key := range values {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	env := make([]string, 0, len(keys))
+	for _, key := range keys {
+		env = append(env, key+"="+values[key])
+	}
+	return env
+}
+
 // Start launches the server and handshakes. Idempotent.
 func (s *Server) Start() error {
 	if s.running() {
 		return nil
 	}
 	cmd := exec.Command(s.Command, s.Args...)
-	env := os.Environ()
-	keys := make([]string, 0, len(s.Env))
-	for k := range s.Env {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	for _, k := range keys {
-		env = append(env, k+"="+s.Env[k])
-	}
-	cmd.Env = env
+	cmd.Env = serverEnv(os.Environ(), s.Env)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return &Error{Msg: fmt.Sprintf("%s: cannot start %q: %v", s.Name, s.Command, err)}

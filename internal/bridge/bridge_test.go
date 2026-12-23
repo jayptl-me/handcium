@@ -387,7 +387,7 @@ func TestWrongTokenBodyCarriesTheRepair(t *testing.T) {
 	}
 	said := asString(m["error"])
 	if code != 403 || !strings.Contains(said, "hold different tokens") ||
-		!strings.Contains(said, "tools/rotate-token.py --apply") || !strings.Contains(said, "Reload") {
+		!strings.Contains(said, "handcium rotate-token --apply") || !strings.Contains(said, "Reload") {
 		t.Fatalf("code=%d error=%q", code, said)
 	}
 	if strings.Contains(said, testToken) || strings.Contains(said, "wrong-token") {
@@ -467,7 +467,7 @@ func TestMissingTokenFailsClosed(t *testing.T) {
 	path := t.TempDir() + "/.bridge-token"
 	if _, err := New(Config{TokenPath: path}); err == nil {
 		t.Fatal("missing token must refuse to start")
-	} else if !strings.Contains(err.Error(), "tools/rotate-token.py --apply") {
+	} else if !strings.Contains(err.Error(), "handcium rotate-token --apply") {
 		t.Fatalf("err = %v", err)
 	}
 }

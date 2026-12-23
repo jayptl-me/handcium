@@ -90,7 +90,14 @@ func BridgeURLRefusal(rawURL string) string { return URLRefusal(rawURL) }
 // Client returns an HTTP client with no proxy at all, so http_proxy and
 // friends can never be handed a request carrying the bridge token.
 func Client() *http.Client {
-	return &http.Client{Transport: &http.Transport{Proxy: nil}}
+	return &http.Client{
+		Transport: &http.Transport{Proxy: nil},
+		// A redirected request can forward our custom token header to another
+		// endpoint. The bridge has no legitimate redirects.
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 }
 
 // BridgeOpener mirrors the Python name bridge_opener.
@@ -213,7 +220,7 @@ func PollDiagnosis(health map[string]any) string {
 	}
 	return fmt.Sprintf("the extension is polling with a token the bridge refuses "+
 		"(%d poll(s), last %.0fs ago), so either its extension/bridge-token.txt is "+
-		"out of date, or Dia is not running. If Dia is open, run tools/rotate-token.py --apply "+
+		"out of date, or Dia is not running. If Dia is open, run handcium rotate-token --apply "+
 		"(it writes both sides), then Reload the extension in chrome://extensions.", refused, ago)
 }
 
@@ -269,7 +276,7 @@ func sortByLeaseAge(agents []string, leases map[string]float64) {
 // TokenRepair is the one repair sentence every surface shows on a token
 // refusal, so the MCP server, the CLI and the extension cannot drift apart.
 const TokenRepair = "The bridge and the extension hold different tokens: write both copies with " +
-	".venv/bin/python tools/rotate-token.py --apply, then Reload the extension in " +
+	"handcium rotate-token --apply, then Reload the extension in " +
 	"chrome://extensions; a bridge started before the token changed needs a restart."
 
 // TokenRefusal returns said with the repair appended once. Idempotent.

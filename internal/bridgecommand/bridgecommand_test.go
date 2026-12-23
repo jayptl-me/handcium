@@ -239,3 +239,33 @@ func TestClientIgnoresProxyAndCarriesToken(t *testing.T) {
 		t.Fatal("client transport must have Proxy nil")
 	}
 }
+
+func TestClientDoesNotFollowRedirect(t *testing.T) {
+	hits := make(chan string, 1)
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits <- r.Header.Get(TokenHeader)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer target.Close()
+	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL, http.StatusTemporaryRedirect)
+	}))
+	defer source.Close()
+	req, err := NewRequestWithToken("POST", source.URL, strings.NewReader("{}"), "test-token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusTemporaryRedirect {
+		t.Fatalf("redirect followed: status %d", resp.StatusCode)
+	}
+	select {
+	case <-hits:
+		t.Fatal("redirect target was contacted")
+	default:
+	}
+}
