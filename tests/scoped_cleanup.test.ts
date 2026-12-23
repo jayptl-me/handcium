@@ -449,7 +449,9 @@ test("a drag drops on the named element and always lets go of the mouse", async 
   f.hooks.afterSend = () => { if (mouse().length > 3 && !moves++) throw new Error("page went away"); };
   expect((await f.dispatch("uid_drag", { ...op, snapshotId: again.id })).ok).toBe(false);
   expect(mouse().at(-1)).toBe("mouseReleased");
-  expect(f.debuggerCalls.at(-1)).toMatchObject({ method: "Input.setInterceptDrags", params: { enabled: false } });
+  expect(f.debuggerCalls.slice(-2).map((c: any) => [c.method, c.params])).toEqual([
+    ["Input.setInterceptDrags", { enabled: false }], ["Emulation.setFocusEmulationEnabled", { enabled: false }],
+  ]);
 });
 
 test("a script gets only elements from the current snapshot", async () => {

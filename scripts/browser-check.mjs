@@ -179,6 +179,19 @@ async function useTools() {
     });
     await check('dark mode', async () => { await use('emulate', { colorScheme: 'dark' }); return await js('() => matchMedia("(prefers-color-scheme: dark)").matches'); });
     await check('file upload', async () => { await use('upload_file', { uid: await uid('Upload'), filePath: 'note.txt' }); return await js('() => document.querySelector("input").files[0]?.name === "note.txt"'); });
+    await check('mouse in a hidden tab', async () => {
+      await use('new_page', { url: `http://127.0.0.1:${site.address().port}/` });
+      await use('select_page', { pageId: 2, bringToFront: true });
+      await use('select_page', { pageId: 1 });
+      const seen = await js('() => { window.dropped = window.held = 0; return document.visibilityState; }');
+      const started = Date.now();
+      await use('hover', { uid: await uid('From') });
+      await use('drag', await pair('From', 'To'));
+      const seconds = (Date.now() - started) / 1000;
+      const dropped = await js('() => window.dropped === 1');
+      await use('close_page', { pageId: 2 });
+      return (dropped && seconds < 8) || { seen, seconds, dropped };
+    });
     await check('dialog', async () => {
       const started = Date.now();
       const clicked = await use('click', { uid: await uid('Ask') });

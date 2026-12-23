@@ -643,11 +643,10 @@ func runChecks(c Config, results *[]rowState) (stop *CannotRun) {
 	res = defaultCall(map[string]any{"type": "eval",
 		"expression": "document.getElementById('handcium-check-out').textContent"})
 	val := resultValue(res)
-	appendOK("click+fill roundtrip", res, pythonStr(val))
-	if val != "clicked:hello from the agent" {
-		fmt.Fprintln(c.Out, "        unexpected roundtrip value")
-		(*results)[len(*results)-1] = rowFail
+	if sysutil.StrictBool(res["ok"]) && val != "clicked:hello from the agent" {
+		res = map[string]any{"ok": false, "error": "the page did not get the text and the click"}
 	}
+	appendOK("click+fill roundtrip", res, pythonStr(val))
 
 	res = defaultCall(map[string]any{"type": "eval",
 		"expression": "document.getElementById('handcium-check-test').remove(); true"})

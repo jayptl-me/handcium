@@ -638,6 +638,22 @@ async function callOnNode(backendNodeId, fn, args = []) {
   return r.result?.value;
 }
 
+// Browsers answer mouse input in a hidden tab only after a five second timeout per event, and
+// agents work in hidden tabs most of the time. This makes one tab act as if it were in front
+// while the work runs. It changes nothing on screen and does not touch the user's focus.
+async function whileAwake(tabId, work) {
+  const wake = (enabled) => Promise.race([
+    chrome.debugger.sendCommand({ tabId }, 'Emulation.setFocusEmulationEnabled', { enabled }),
+    new Promise((done) => setTimeout(done, 1000)),
+  ]).catch(() => {}); // an older browser without it still works, only slower
+  await wake(true);
+  try {
+    return await work();
+  } finally {
+    if (attached.has(tabId)) await wake(false);
+  }
+}
+
 async function perform(how, target, cmd) {
   const node = target.backendNodeId;
   if (how === 'focus') {
@@ -1420,10 +1436,10 @@ async function run(cmd) {
       return scopedFill(cmd, sendTo);
 
     case 'uid_hover':
-      return scopedHover(cmd, sendTo);
+      return whileAwake(cmd.tabId, () => scopedHover(cmd, sendTo));
 
     case 'uid_drag':
-      return scopedDrag(cmd, sendTo);
+      return whileAwake(cmd.tabId, () => scopedDrag(cmd, sendTo));
 
     case 'uid_eval':
       return scopedEval(cmd, sendTo);
@@ -1569,7 +1585,7 @@ async function run(cmd) {
     // input instead of el.click(), so hover-dependent UI and shadow DOM behave.
     case 'click': {
       const target = await resolveTarget({ selector: cmd.selector, ref: cmd.ref, name: cmd.name, role: cmd.role });
-      const r = await perform(cmd.how || 'click', target, cmd);
+      const r = await whileAwake(currentTab(), () => perform(cmd.how || 'click', target, cmd));
       return { clicked: r, target };
     }
 
