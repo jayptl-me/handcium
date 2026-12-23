@@ -1,0 +1,45 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+# CodeRabbit settings for this repository.
+language: en-US
+tone_instructions: "Be calm, plain and brief. Lead with real bugs, security holes and data loss, with the fix. No praise, jokes or emojis."
+reviews:
+  profile: chill
+  poem: false
+  in_progress_fortune: false
+  sequence_diagrams: false
+  suggested_labels: false
+  suggested_reviewers: false
+  auto_review:
+    enabled: true
+    drafts: false
+    # The default branch is always included; this adds the branch the work lands on.
+    base_branches:
+      - "^dj/features$"
+    auto_pause_after_reviewed_commits: 2
+  path_filters:
+    # lock files
+    - "!**/*.lock"
+    - "!**/package-lock.json"
+    - "!**/pnpm-lock.yaml"
+    - "!**/bun.lockb"
+    - "!**/go.sum"
+    # generated and built
+    - "!**/*.g.dart"
+    - "!**/*.freezed.dart"
+    - "!**/*.mocks.dart"
+    - "!**/*.pb.go"
+    - "!**/*.gen.*"
+    - "!**/generated/**"
+    - "!**/dist/**"
+    - "!**/build/**"
+    - "!**/*.min.js"
+    - "!**/*.min.css"
+    - "!**/*.map"
+    - "!**/*.snap"
+    # pictures, sound, video, fonts
+    - "!**/*.{png,jpg,jpeg,gif,webp,avif,ico,svg,pdf,mp4,mov,webm,mp3,wav,ttf,otf,woff,woff2}"
+    # documents
+    - "!**/*.{md,mdx,txt,rst}"
+    - "!**/docs/**"
+chat:
+  art: false
