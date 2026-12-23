@@ -123,7 +123,10 @@ contract is the ACP session/new catalogs themselves.
 [CI](https://github.com/jayptl-me/handcium/actions) tests Go on Linux, macOS,
 and Windows and runs the extension fixture tests. Successful CI builds
 produce OS/architecture-specific zip bundles and SHA-256 checksums.
-A bundle is not a published stable release. See the [changelog](CHANGELOG.md)
+A bundle is not a published stable release. After the maintainer verifies the
+release gates and tags a main-branch commit with the manifest version, the
+release workflow repeats CI and prepares a draft with six checksummed archives.
+Publication is a separate manual step. See the [changelog](CHANGELOG.md)
 and test with a dedicated browser profile before using a real session.
 
 ## Layout
