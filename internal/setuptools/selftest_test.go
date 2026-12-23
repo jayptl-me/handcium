@@ -900,7 +900,7 @@ func TestSelftestScreenshotWritten(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stat screenshot: %v", err)
 	}
-	if perm := info.Mode().Perm(); perm != 0o600 {
+	if perm := info.Mode().Perm(); perm != 0o600 && runtime.GOOS != "windows" {
 		t.Fatalf("screenshot perm = %o, want 0600", perm)
 	}
 }

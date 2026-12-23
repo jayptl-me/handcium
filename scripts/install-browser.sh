@@ -37,6 +37,8 @@ case "$(uname -s)" in
       opera)
         apt_install opera-stable https://deb.opera.com/archive.key \
           'https://deb.opera.com/opera-stable/ stable non-free'
+        # Opera stops at startup without the desktop settings list this package brings.
+        sudo apt-get install -y -qq --no-install-recommends gsettings-desktop-schemas >/dev/null
         path=$(first "$(readlink -f "$(command -v opera)")") ;;
     esac ;;
   Darwin)
