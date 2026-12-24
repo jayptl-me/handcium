@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 )
@@ -34,10 +33,24 @@ func TestProfileStoredWrittenAndReadBack(t *testing.T) {
 	}
 }
 
-func TestProfileAdoptionFromExistingEntry(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("profile adoption and drift are unproven on Windows: the entry shapes and path separators differ there, and this needs a real Windows run before it can claim to work")
+// embeddedPath renders a path for embedding inside a config file, escaped the
+// way the writer escapes it, so a Windows path with backslashes lands intact
+// instead of producing an entry that no longer points at the binary.
+func embeddedPath(format, path string) string {
+	switch format {
+	case "toml", "toml-array":
+		path = strings.ReplaceAll(path, `\`, `\\`)
+		return strings.ReplaceAll(path, `"`, `\"`)
+	default:
+		b, err := json.Marshal(path)
+		if err != nil {
+			return path
+		}
+		return string(b[1 : len(b)-1])
 	}
+}
+
+func TestProfileAdoptionFromExistingEntry(t *testing.T) {
 	cfg, _, home := setupCfg(t)
 	antiPath := filepath.Join(home, antigravityRel)
 	initial := marshalNoEscape(map[string]any{
@@ -66,7 +79,14 @@ func TestProfileAdoptionFromExistingEntry(t *testing.T) {
 	// --check adopts for display but writes nothing, not even the stored file.
 	cfg2, _, home2 := setupCfg(t)
 	anti2 := filepath.Join(home2, antigravityRel)
-	writeFile(t, anti2, strings.ReplaceAll(initial, cfg.Binary, cfg2.Binary))
+	initial2 := marshalNoEscape(map[string]any{
+		"mcpServers": map[string]any{"handcium": map[string]any{
+			"command": cfg2.Binary,
+			"args":    []any{"serve"},
+			"env":     map[string]any{profileEnvVar: "Personal"},
+		}},
+	})
+	writeFile(t, anti2, initial2)
 	if rc := SetupMain([]string{"--check"}, cfg2); rc != 0 {
 		t.Fatalf("--check adopt: exit %d\n%s", rc, outText(cfg2))
 	}
@@ -232,9 +252,6 @@ func TestSetupCheckReportsProfileDriftWithoutWriting(t *testing.T) {
 }
 
 func TestProfileDriftFixedInEachShape(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("profile adoption and drift are unproven on Windows: the entry shapes and path separators differ there, and this needs a real Windows run before it can claim to work")
-	}
 	cases := []struct {
 		name    string
 		key     string
@@ -280,7 +297,7 @@ func TestProfileDriftFixedInEachShape(t *testing.T) {
 				t.Fatal(err)
 			}
 			path := filepath.Join(home, tc.rel)
-			writeFile(t, path, strings.ReplaceAll(tc.initial, "/old", cfg.Binary))
+			writeFile(t, path, strings.ReplaceAll(tc.initial, "/old", embeddedPath(tc.format, cfg.Binary)))
 			if rc := SetupMain(nil, cfg); rc != 0 {
 				t.Fatalf("%s setup: exit %d\n%s", tc.name, rc, outText(cfg))
 			}
