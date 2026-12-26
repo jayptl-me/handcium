@@ -587,6 +587,7 @@ test("overlapping A/B actions keep distinct tabs and B finishes after A exits", 
   expect(a.windowId).not.toBe(b.windowId);
   expect(f.createdWindows).toHaveLength(2);
   expect(f.createdWindows.every((o: any) => o.focused === false)).toBe(true);
+  expect(f.createdWindows.every((o: any) => o.state === 'minimized' && o.width == null)).toBe(true);
   async function view(agent: string) {
     const tabs = await request(agent, "list_tabs");
     return tabs.map((t: { tabId: number; url: string }) => [t.tabId, t.url]);

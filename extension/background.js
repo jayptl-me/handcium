@@ -73,6 +73,9 @@ refreshIdentity();
 // Our own pages, so a window holding one of them can be told from a person's window.
 const OUR_ORIGIN = chrome.runtime.getURL('');
 const SHELL_URL = chrome.runtime.getURL('shell.html');
+// A helper's window goes straight to the Dock: an unfocused window still lands on the
+// screen of whoever is working. Browsers refuse a size together with this state.
+const QUIET_WINDOW = { state: 'minimized' };
 // Local bridge secret: read from bridge-token.txt beside this file, which is gitignored
 // and written by handcium rotate-token --apply. A missing or empty file leaves the token blank and
 // the bridge refuses every call, which is the safe way to be wrong. Read lazily on first
@@ -983,8 +986,7 @@ async function run(cmd) {
           const win = await chrome.windows.create({
             url: targetUrl,
             focused: false,
-            width: 1100,
-            height: 800,
+            ...QUIET_WINDOW,
           });
           ownedWindows.add(win.id);
           windowOwners.set(win.id, cmd.agent);
@@ -1000,8 +1002,7 @@ async function run(cmd) {
       const win = await chrome.windows.create({
         url: targetUrl,
         focused: false,
-        width: 1100,
-        height: 800,
+        ...QUIET_WINDOW,
       });
       ownedWindows.add(win.id);
       const tab = (win.tabs && win.tabs[0]) || null;
@@ -1037,8 +1038,7 @@ async function run(cmd) {
           const win = await chrome.windows.create({
             url: targetUrl,
             focused: false,
-            width: cmd.width || 1100,
-            height: cmd.height || 800,
+            ...QUIET_WINDOW,
           });
           const tab = (win.tabs && win.tabs[0]) || null;
           ownedWindows.add(win.id);
@@ -1284,8 +1284,7 @@ async function run(cmd) {
           windowOwners.delete(id);
         }
         if (windowId == null) {
-          const win = await chrome.windows.create({ url: SHELL_URL, focused: false,
-                                                    width: 1100, height: 800 });
+          const win = await chrome.windows.create({ url: SHELL_URL, focused: false, ...QUIET_WINDOW });
           ownedWindows.add(win.id);
           windowId = win.id;
           const placeholder = (win.tabs && win.tabs[0]) || null;

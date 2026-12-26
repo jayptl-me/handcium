@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Helper windows open in the Dock instead of on the screen you are working on.
 Preparing the first downloadable release.
 
 - Agents load a much smaller tool list and get shorter page snapshots. `take_snapshot`
