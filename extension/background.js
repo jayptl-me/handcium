@@ -1158,6 +1158,7 @@ async function run(cmd) {
         }));
         return {
           windowId: w.id,
+          state: w.state,
           focused: !!w.focused,
           tabCount: tabs.length,
           ours: ownedWindows.has(w.id),
