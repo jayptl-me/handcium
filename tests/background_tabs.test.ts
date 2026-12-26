@@ -27,7 +27,7 @@ const A = "aaaaaaaaaaaa", B = "bbbbbbbbbbbb", C = "cccccccccccc";
 const PERSON = 5, READING = 11, OTHER = 12;
 const protocol = "handcium.scoped.v1";
 
-function browser({ minimizes = false, stored = {} as Record<string, unknown>, open = true } = {}) {
+function browser({ minimizes = false, swaps = false, freezes = false, stored = {} as Record<string, unknown>, open = true } = {}) {
   const wins = new Map<number, any>();
   const tabs = new Map<number, any>();
   const store: Record<string, any> = { ...stored };
@@ -74,10 +74,11 @@ function browser({ minimizes = false, stored = {} as Record<string, unknown>, op
       query: async (q: any = {}) => [...tabs.values()].filter((t) => q.windowId == null || t.windowId === q.windowId).map((t) => ({ ...t })),
       create: async (opts: any) => {
         log.push("tab in " + opts.windowId + (opts.active ? " in front" : ""));
-        return { ...addTab(opts) };
+        return { ...addTab({ ...opts, frozen: freezes }) };
       },
       get: async (id: number) => { if (!tabs.has(id)) throw new Error("missing tab"); return { ...tabs.get(id) }; },
       update: async (id: number, change: any) => { await null; if (change.active) { log.push("front:" + id); front(id); } return { ...tabs.get(id) }; },
+      reload: async (id: number) => { log.push("reload:" + id); tabs.get(id).frozen = false; },
       remove: async (id: number) => { log.push("close:" + id); tabs.delete(id); fire("removed", id); },
     },
     windows: {
@@ -85,8 +86,10 @@ function browser({ minimizes = false, stored = {} as Record<string, unknown>, op
         log.push("window");
         const id = next++;
         wins.set(id, { id, type: "normal", state: minimizes ? opts.state : "normal", focused: false, incognito: false });
-        addTab({ windowId: id, url: opts.url, active: true });
-        return view(wins.get(id));
+        const born = addTab({ windowId: id, url: opts.url, active: true });
+        const answer = view(wins.get(id));
+        if (swaps) { tabs.delete(born.id); addTab({ windowId: id, url: opts.url, active: true }); }
+        return answer;
       },
       get: async (id: number) => { if (!wins.has(id)) throw new Error("no window"); return view(wins.get(id)); },
       getAll: async () => [...wins.values()].map(view),
@@ -171,6 +174,24 @@ test("an unknown browser is asked once: the window it shows is closed at once an
   expect(b.store.canMinimize).toBe(false);
   expect((await (await b.worker()).open(B)).ok).toBe(true);
   expect(b.log.filter((l) => l === "window")).toHaveLength(1);
+});
+
+test("the test window goes too when the browser swaps its first tab", async () => {
+  const b = browser({ swaps: true });
+  expect((await (await b.worker()).open(A)).result.windowId).toBe(PERSON);
+  expect([...b.wins.keys()]).toEqual([PERSON]);
+});
+
+test("a hidden tab is kept awake, and one born frozen is woken before the helper gets it", async () => {
+  for (const freezes of [false, true]) {
+    const b = browser({ ...cannot, freezes });
+    const w = await b.worker();
+    const id = (await w.open(A)).result.tabId;
+    expect(b.log).toContain("Page.addScriptToEvaluateOnNewDocument:" + id);
+    expect(b.log.includes("reload:" + id)).toBe(freezes);
+    expect((await w.ask(A, "eval", { tabId: id, requireOwner: true, expression: "1" })).ok).toBe(true);
+    expect(b.log.filter((l) => /front|focus|window/.test(l))).toEqual([]);
+  }
 });
 
 test("where the Dock works, helpers keep their own window there", async () => {

@@ -250,7 +250,8 @@ async function openDockWindow(url) {
   if (canMinimize) return win;
   const now = await chrome.windows.get(win.id, { populate: true }).catch(() => null);
   const first = win.tabs?.[0]?.id;
-  if (now?.tabs?.length === 1 && now.tabs[0].id === first) await chrome.windows.remove(win.id).catch(() => {});
+  // Some browsers replace the first tab while the window opens, so its page counts as well.
+  if (now?.tabs?.length === 1 && (now.tabs[0].id === first || now.tabs[0].url === url)) await chrome.windows.remove(win.id).catch(() => {});
   else if (first != null) await chrome.tabs.remove(first).catch(() => {});
   return null;
 }
@@ -265,6 +266,18 @@ async function borrowWindow(agent) {
   }
   if (agent) guests.set(agent, id);
   return { windowId: id, reused: true, background: true };
+}
+
+// Browsers freeze a tab nobody looks at, some from the first second. A held web lock prevents it.
+const HOLD = "navigator.locks?.request('handcium-' + Math.random(), () => new Promise(() => {})).catch(() => {}); 0";
+async function keepAwakeHidden(tabId) {
+  const pause = (ms) => new Promise((done) => setTimeout(done, ms));
+  const call = (method, params) => Promise.race([
+    chrome.debugger.sendCommand({ tabId }, method, params), pause(2000)]).catch(() => {});
+  await call('Page.addScriptToEvaluateOnNewDocument', { source: HOLD });
+  if (!(await chrome.tabs.get(tabId)).frozen) return call('Runtime.evaluate', { expression: HOLD });
+  await chrome.tabs.reload(tabId);
+  for (const until = Date.now() + 8000; Date.now() < until && (await chrome.tabs.get(tabId)).frozen;) await pause(100);
 }
 
 // A tab of ours in somebody else's window is never brought to the front.
@@ -1079,6 +1092,7 @@ async function run(cmd) {
         }
         throw e;
       });
+      if (guest) await keepAwakeHidden(tab.id);
       if (cmd.requireOwner) {
         const live = await chrome.tabs.get(tab.id);
         if (live?.id !== tab.id || live.windowId !== cmd.windowId || (!guest && !ownedWindows.has(cmd.windowId))
