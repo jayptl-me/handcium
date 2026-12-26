@@ -7,6 +7,7 @@ import * as ownerOps from "../extension/owners.js";
 import * as leaseOps from "../extension/window-lease.js";
 import * as pageOps from "../extension/page-kind.js";
 import * as limitOps from "../extension/run-limits.js";
+import * as helperOps from "../extension/helper-tabs.js";
 import { resolveCommandTab } from "../extension/command-tab.js";
 import { batchRefusal } from "../extension/whatsapp-guard.js";
 import { domActBatchRefusal } from "../extension/dom-act-guard.js";
@@ -72,7 +73,7 @@ async function fixture(initial: [number, string][] = [[1, "A"], [2, "B"]]) {
       },
     },
     tabs: {
-      onRemoved: event, query: async () => [...ids].map(liveTab),
+      onRemoved: event, onUpdated: event, onActivated: event, onCreated: event, query: async () => [...ids].map(liveTab),
       create: async ({ windowId, url }: {windowId: number; url: string}) => {
         calls.push("create:" + windowId);
         if (windowId !== 7 && !createdWindowIds.has(windowId)) throw new Error("not a managed window");
@@ -101,7 +102,7 @@ async function fixture(initial: [number, string][] = [[1, "A"], [2, "B"]]) {
         ids.add(tabId);
         tabWindow.set(tabId, id);
         urls.set(tabId, String(opts.url || ""));
-        return { id, focused: opts.focused === true, tabs: [liveTab(tabId)] };
+        return { id, state: opts.state, focused: opts.focused === true, tabs: [liveTab(tabId)] };
       },
       get: async (id: number) => {
         check("get-window");
@@ -123,7 +124,7 @@ async function fixture(initial: [number, string][] = [[1, "A"], [2, "B"]]) {
     const bridgeLoop = { active: false }, keepAwake = { running: false };
     ;({ run, dispatchPolled, ownedReady, ownedTabs, ownedWindows, owners, windowOwners, attached, lastTabFor,
         current: () => attachedTabId, select: id => { attachedTabId = lastTabId = id; } })
-  `, { chrome, navigator: { userAgent: "fixture" }, Map, Set, ...ownerOps, ...leaseOps, ...pageOps, resolveCommandTab,
+  `, { chrome, navigator: { userAgent: "fixture" }, Map, Set, ...ownerOps, ...leaseOps, ...pageOps, ...helperOps, resolveCommandTab,
     URL, TextEncoder, setTimeout, ...limitOps, batchRefusal, domActBatchRefusal, ...tabStateOps, ...cdpGuardOps, ...tabOwnershipOps, ...urlGuardOps, ...dialogOps });
   await state.ownedReady;
   state.ownedWindows.add(7);

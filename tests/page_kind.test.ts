@@ -132,7 +132,7 @@ test("the sweep is wired to the predicate, not to a copy of the old regex", () =
   expect(src).toContain("if ((now[0] && (now[0].url || '')) !== o.url) continue;");
   // A stored tab id that no longer exists is dropped before it is trusted - through
   // `forgetTab`, so the owner map learns it too (pagehands P2, 4 Dec 2026).
-  expect(src).toContain("const live = new Set((await chrome.tabs.query({})).map((t) => t.id));");
+  expect(src).toContain("const live = new Set(tabs.map((t) => t.id));");
   expect(src).toContain("if (!live.has(id)) forgetTab(ownedTabs, owners, id);");
   // The start-page half is read from the URL (page-kind.js); `browser` remains in status diagnostics.
   expect(src).toContain("isClosableOrphan(u, OUR_ORIGIN)");
@@ -140,10 +140,10 @@ test("the sweep is wired to the predicate, not to a copy of the old regex", () =
   // Windows are born with our shell page, not about:blank, so a crash leaves evidence.
   expect(src).toContain("const SHELL_URL = chrome.runtime.getURL('shell.html');");
   // 3 validated targetUrl sites (covering claim, unscoped + scoped ensure_window, unscoped + scoped new_window)
-  // plus create_tab => 6 `url: targetUrl,` sites total.
+  // plus create_tab and the one forced new_window => 3 `url: targetUrl,` sites total; the rest go through openDockWindow.
   expect(src.match(/cmd\.url \? validateWebUrl\(cmd\.url, '[^']+'\) : SHELL_URL/g)?.length).toBe(3);
-  expect(src.match(/url: targetUrl,/g)?.length).toBe(6);
-  expect(src).toContain("url: SHELL_URL, focused: false,");
+  expect(src.match(/url: targetUrl,/g)?.length).toBe(3);
+  expect(src).toContain("openDockWindow(SHELL_URL)");
   // The one inline web regex that used to define "empty" is gone from the tidy path.
   expect(src).not.toMatch(/const empty = tabs\.every\(\(t\) => \{\s*const u = t\.url/);
   // P9 (4 Dec 2026): the owned-window sweep asks the pure decision instead of keeping its own

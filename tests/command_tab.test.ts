@@ -152,7 +152,7 @@ test("create_tab is tab-agnostic: the caller that makes the tab need not already
 test("wiring: create_tab records the creator as owner and as its last named tab", () => {
   const block = caseBlock("create_tab");
   // Owned, or the tab is unattributed and no release closes it.
-  expect(block).toContain("recordOwner(owners, tab.id, cmd.agent)");
+  expect(block).toContain("adoptTab(tab.id, cmd.agent");
   // Its next unnamed command is then this tab, the same rule `claim` follows.
   expect(block).toContain("lastTabFor.set(cmd.agent, tab.id)");
 });

@@ -197,7 +197,7 @@ test("wiring: background.js imports tab-ownership-guard and bumps BUILD", () => 
   expect(BACKGROUND).not.toContain("const BUILD = '2026-12-06-create-tab-agnostic'");
   expect(BACKGROUND).not.toContain("const BUILD = '2026-12-15-window-lease-v1'");
   expect(BACKGROUND).not.toContain("const BUILD = '2026-12-15-cookie-scope-cdp-allowlist'");
-  expect(BACKGROUND).toContain("const BUILD = '2026-12-15-tab-ownership-redaction'");
+  expect(BACKGROUND).toContain("const BUILD = '2026-12-27-background-tabs'");
 });
 
 test("wiring: attach() enforces ownership before chrome.debugger.attach", () => {

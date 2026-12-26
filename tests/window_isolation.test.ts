@@ -18,6 +18,7 @@ import * as ownerOps from "../extension/owners.js";
 import * as leaseOps from "../extension/window-lease.js";
 import * as pageOps from "../extension/page-kind.js";
 import * as limitOps from "../extension/run-limits.js";
+import * as helperOps from "../extension/helper-tabs.js";
 import { resolveCommandTab } from "../extension/command-tab.js";
 import { batchRefusal } from "../extension/whatsapp-guard.js";
 import { domActBatchRefusal } from "../extension/dom-act-guard.js";
@@ -62,7 +63,7 @@ async function fixture() {
       detach: async () => {},
     },
     tabs: {
-      onRemoved: event,
+      onRemoved: event, onUpdated: event, onActivated: event, onCreated: event,
       query: async (q: { windowId?: number } = {}) =>
         [...tabs.values()].filter((t) => q.windowId == null || t.windowId === q.windowId).map((t) => ({ ...t })),
       create: async (opts: { windowId: number; url?: string; active?: boolean }) => {
@@ -87,7 +88,7 @@ async function fixture() {
         wins.set(id, win);
         const tab: FakeTab = { id: nextTab++, windowId: id, url: String(opts.url || "") };
         tabs.set(tab.id, tab);
-        return { id, focused: win.focused, tabs: [{ ...tab }] };
+        return { id, state: opts.state, focused: win.focused, tabs: [{ ...tab }] };
       },
       get: async (id: number) => {
         const w = wins.get(id);
@@ -106,8 +107,8 @@ async function fixture() {
     const WORKER_STARTED_AT = Date.now(), wakeReason = "fixture", wakingSince = WORKER_STARTED_AT;
     const bridgeLoop = { active: false }, keepAwake = { running: false };
     ;({ run, dispatchPolled, ownedReady, ownedTabs, ownedWindows, owners, windowOwners, attached, lastTabFor })
-  `, { chrome, navigator: { userAgent: "fixture" }, Map, Set, ...ownerOps, ...leaseOps, ...pageOps, resolveCommandTab,
-    URL, TextEncoder, ...limitOps, batchRefusal, domActBatchRefusal, ...tabStateOps, ...cdpGuardOps, ...tabOwnershipOps, ...urlGuardOps, ...dialogOps });
+  `, { chrome, navigator: { userAgent: "fixture" }, Map, Set, ...ownerOps, ...leaseOps, ...pageOps, ...helperOps, resolveCommandTab,
+    URL, TextEncoder, setTimeout, clearTimeout, ...limitOps, batchRefusal, domActBatchRefusal, ...tabStateOps, ...cdpGuardOps, ...tabOwnershipOps, ...urlGuardOps, ...dialogOps });
   await state.ownedReady;
 
   let sequence = 0;

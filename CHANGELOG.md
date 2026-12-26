@@ -3,6 +3,12 @@
 ## Unreleased
 
 - Helper windows open in the Dock instead of on the screen you are working on.
+- Browsers that show such a window anyway (Ardia does) get a background tab in a window you already
+  have open: never in front, never focused, never a new window.
+- Reloading the extension no longer takes an agent's tab away from it. A tab whose agent is gone is
+  closed after fifteen minutes, unless someone is looking at it.
+- A pop-up opened by an agent's hidden page belongs to that agent, and your own tab comes back.
+- Opening a tab that fails no longer leaves the tab behind.
 Preparing the first downloadable release.
 
 - Agents load a much smaller tool list and get shorter page snapshots. `take_snapshot`

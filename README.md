@@ -16,7 +16,8 @@ Most browser tools start a blank browser that is signed in to nothing. Handcium 
 own, so an agent can read a page behind a login, fill in a form or test the site you are
 building.
 
-- **Your tabs stay yours.** Each agent gets its own window and closes only what it opened.
+- **Your tabs stay yours.** Each agent works in its own window in the Dock or taskbar. A browser
+  that can't keep one there gets a background tab instead. Agents close only what they opened.
 - **Several agents at once.** They share one browser without touching each other's tabs.
 - **Several profiles.** Label them `Work` and `Personal`, and tell each agent which to use.
 - **Small on tokens.** Agents can search a page or ask only for what changed since last time.

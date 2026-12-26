@@ -46,7 +46,7 @@ function claimInto(
   tabId: number,
   agent: string,
 ) {
-  expect(caseBlock("claim")).toContain("recordOwner(");
+  expect(caseBlock("claim")).toContain("adoptTab(");
   ownedTabs.add(tabId);
   recordOwner(owners, tabId, agent);
 }
@@ -173,7 +173,7 @@ test("the legacy path reports nothing: it closes every owned tab already", () =>
 });
 
 test("wiring: claim records an owner, release asks tabsForRelease and forgets the tab", () => {
-  expect(caseBlock("claim")).toContain("recordOwner(");
+  expect(caseBlock("claim")).toContain("adoptTab(");
   expect(caseBlock("release")).toContain("tabsForRelease(");
   // pagehands P2: the removal goes through forgetTab, which drops the union entry AND the
   // owner in one call. A bare `dropOwner(` alone would leave the union holding the tab.
@@ -205,7 +205,7 @@ test("no bare ownedTabs.delete( anywhere in extension/*.js outside owners.js", (
 
 test("wiring: ensure_window records the tab it makes and leases the window to this agent only", () => {
   const block = caseBlock("ensure_window");
-  expect(block).toContain("recordOwner(");
+  expect(block).toContain("adoptTab(");
   // P2 (15 Dec 2026): a scoped ensure records the ephemeral window lease for
   // the caller, allocated under the window lock. The lease map is never
   // persisted - saveOwned below writes only the tab/window unions.

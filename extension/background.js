@@ -6,7 +6,7 @@
 // "which build is running" on 3 Dec 2026 and a live sweep contradicted the
 // code on disk. The `status` reply's `browser` field is the second,
 // shape-level way to tell them apart; this string is the first.
-const BUILD = '2026-12-15-tab-ownership-redaction';
+const BUILD = '2026-12-27-background-tabs';
 const SCOPED_PROTOCOL = 'handcium.scoped.v1';
 // Only locally validated envelopes receive this symbol; JSON cannot provide it.
 const SCOPED_WORK = Symbol('scoped browser work');
@@ -36,6 +36,7 @@ import { collectBudgetMs, commandLimitMs, frozenTabRefusal, runWithLimit, scroll
 import { isEmptyShell, isWebPage, pageKind, isClosableOrphan, sweepableEmpty, tidyDecision } from './page-kind.js';
 import { loadClaimedWindows, planAgentWindow, planWindowReuse, releaseWindow } from './window-lease.js';
 import { adoptUnattributed, forgetTab, ownsLiveTab, recordOwner, RECOVERED_OWNER, requireCleanupAgent, tabsForRelease, unattributedFor } from './owners.js';
+import { abandonedTabs, hostWindow, originOf, provenRecords } from './helper-tabs.js';
 import { resolveCommandTab } from './command-tab.js';
 import { attachRefusal, domReadRefusal, SENSITIVE_AUTOCOMPLETE_TOKENS } from './tab-ownership-guard.js';
 import { createDialogWatch } from './dialog-watch.js';
@@ -76,6 +77,9 @@ const SHELL_URL = chrome.runtime.getURL('shell.html');
 // A helper's window goes straight to the Dock: an unfocused window still lands on the
 // screen of whoever is working. Browsers refuse a size together with this state.
 const QUIET_WINDOW = { state: 'minimized' };
+// Some browsers ignore that state. Found out once, by the first window, and then remembered:
+// true, false, or null while unknown. See helper-tabs.js.
+let canMinimize = null;
 // Local bridge secret: read from bridge-token.txt beside this file, which is gitignored
 // and written by handcium rotate-token --apply. A missing or empty file leaves the token blank and
 // the bridge refuses every call, which is the safe way to be wrong. Read lazily on first
@@ -109,9 +113,8 @@ const lastTabFor = new Map();  // agent id -> tab id
 const ownedTabs = new Set();
 // Who may release which tab (4 Dec 2026, pagehands P1). 14 live servers shared the set above, so
 // `release` closed every agent's tabs and nobody could safely call it. The set stays the UNION and
-// stays the refusal's witness (`:855`); this map is only who-may-release. Deliberately not
-// persisted: an agent id dies with its process, and a stale owner must never let a new process
-// release a tab it never opened.
+// stays the refusal's witness (`:855`); this map is only who-may-release. It comes back after a
+// restart only through `provenRecords`.
 const owners = new Map();   // tabId -> agentId
 // A worker restart wipes globals, so the list of tabs we opened lives in session
 // storage too (1 Dec 2026: after a reload, close_tab refused our own tab).
@@ -125,6 +128,15 @@ const ownedWindows = new Set();
 // never persisted, so a worker restart starts with no leases and a scoped
 // ensure allocates fresh under the cap instead of trusting a stored id.
 const windowOwners = new Map();
+// Helpers working in a tab of a window a person has open: agent -> window. Never a claim on it.
+const guests = new Map();
+// What proves after a restart that a tab is still ours: the site it was last on, and when its
+// helper last spoke. Kept with the owner in storage, because a reload of the extension does not
+// stop the helpers. Their names are random, so a later one can never carry an old name.
+const tabSites = new Map();   // tabId -> origin
+const ownerSeen = new Map();  // agent -> ms
+const lastActive = new Map(); // windowId -> the tab in front, for putting it back
+let savedAt = 0;
 // Window allocation is serialized on this promise chain (15 Dec 2026):
 // prune, decide and create run as one unit, so two helpers ensuring at the
 // same instant cannot both pass the cap check, and a duplicate ensure from
@@ -139,8 +151,9 @@ function withWindowAllocLock(fn) {
 // reload_extension the extension had forgotten the window it made a minute earlier, so
 // `tidy_windows` could no longer recognise it and the shell stayed on the user's screen. Local
 // storage persists; ids are verified before use, and a stale one is dropped.
-const ownedReady = chrome.storage.local.get(['ownedTabs', 'ownedWindows'])
+const ownedReady = chrome.storage.local.get(['ownedTabs', 'ownedWindows', 'tabRecords', 'canMinimize'])
   .then(async (v) => {
+    if (typeof v?.canMinimize === 'boolean') canMinimize = v.canMinimize;
     for (const id of (v && v.ownedTabs) || []) ownedTabs.add(id);
     // A stored window id is a claim only while one of its tabs is still ours (3 Dec 2026:
     // window 489959722 was listed as ours with four of the user's tabs in it, so `new_window`
@@ -152,11 +165,22 @@ const ownedReady = chrome.storage.local.get(['ownedTabs', 'ownedWindows'])
                                               (t) => ownedTabs.has(t))) ownedWindows.add(id);
     // Tab ids are reused across a browser restart, so a stored id that no longer exists must
     // be dropped too, or one of the user's tabs can later wear it and count as ours.
-    const live = new Set((await chrome.tabs.query({})).map((t) => t.id));
+    const tabs = await chrome.tabs.query({});
+    const live = new Set(tabs.map((t) => t.id));
     for (const id of [...ownedTabs]) if (!live.has(id)) forgetTab(ownedTabs, owners, id);
-    // Worker start adopts the tabs whose owner died with the previous worker (5 Dec 2026, the user's
-    // pick "Adopt at startup"). `owners` is deliberately not persisted, so after any restart
-    // every tab a live process claimed before it is ours and owned by nobody: `release` by that
+    for (const t of tabs) if (t.active) lastActive.set(t.windowId, t.id);
+    // A helper outlives a reload of the extension, so it gets its own tabs back.
+    for (const r of provenRecords(v?.tabRecords, tabs, (id) => ownedTabs.has(id) && !owners.has(id))) {
+      recordOwner(owners, r.id, r.agent);
+      tabSites.set(r.id, r.origin);
+      ownerSeen.set(r.agent, Math.max(ownerSeen.get(r.agent) || 0, Number(r.seen) || 0));
+      const wid = tabs.find((t) => t.id === r.id).windowId;
+      if (!ownedWindows.has(wid)) guests.set(r.agent, wid);
+      else if (!windowOwners.has(wid)) windowOwners.set(wid, r.agent);
+    }
+    // Worker start adopts the tabs nobody can be named for (5 Dec 2026, the user's
+    // pick "Adopt at startup"). Without a record that still fits,
+    // a tab claimed before a restart is ours and owned by nobody: `release` by that
     // agent closes nothing and - before the report - said nothing, and the tabs piled up in the
     // shared window. Re-owning them under `recovered` is bookkeeping only: nothing is closed
     // here, the union is not touched, a tab with a live owner is attributed and left alone, and
@@ -179,10 +203,92 @@ async function pruneStaleWindows() {
   return plan;
 }
 
+function tabRecords() {
+  return [...ownedTabs].filter((id) => owners.has(id) && owners.get(id) !== RECOVERED_OWNER).map((id) => {
+    const agent = owners.get(id);
+    return { id, agent, origin: tabSites.get(id) || '', seen: ownerSeen.get(agent) ?? Date.now() };
+  });
+}
+
 function saveOwned() {
+  savedAt = Date.now();
+  for (const id of [...tabSites.keys()]) if (!ownedTabs.has(id)) tabSites.delete(id);
   chrome.storage.local
-    .set({ ownedTabs: [...ownedTabs], ownedWindows: [...ownedWindows] })
+    .set({ ownedTabs: [...ownedTabs], ownedWindows: [...ownedWindows], tabRecords: tabRecords() })
     .catch(() => {});
+}
+
+function heardFrom(agent) {
+  if (typeof agent !== 'string' || !agent) return;
+  ownerSeen.set(agent, Date.now());
+  if (Date.now() - savedAt > 60_000) saveOwned();
+}
+
+function adoptTab(tabId, agent, url) {
+  ownedTabs.add(tabId);
+  recordOwner(owners, tabId, agent);
+  if (agent) ownerSeen.set(agent, Date.now());
+  tabSites.set(tabId, originOf(url));
+  saveOwned();
+}
+
+// ---------- where a helper works ----------
+// A window in the Dock, or null when this browser puts it on the screen instead.
+async function openDockWindow(url) {
+  if (canMinimize === false) return null;
+  const win = await chrome.windows.create({ url, focused: false, ...QUIET_WINDOW });
+  let state = win.state;
+  // The Dock animation can take a moment.
+  for (const until = Date.now() + 1500; state !== 'minimized' && Date.now() < until;) {
+    await new Promise((r) => setTimeout(r, 100));
+    state = (await chrome.windows.get(win.id).catch(() => null))?.state;
+  }
+  if (canMinimize !== (state === 'minimized')) {
+    canMinimize = state === 'minimized';
+    chrome.storage.local.set({ canMinimize }).catch(() => {});
+  }
+  if (canMinimize) return win;
+  const now = await chrome.windows.get(win.id, { populate: true }).catch(() => null);
+  const first = win.tabs?.[0]?.id;
+  if (now?.tabs?.length === 1 && now.tabs[0].id === first) await chrome.windows.remove(win.id).catch(() => {});
+  else if (first != null) await chrome.tabs.remove(first).catch(() => {});
+  return null;
+}
+
+// The window a person already has open. Never opens one.
+async function borrowWindow(agent) {
+  const id = hostWindow(await chrome.windows.getAll({}), (w) => ownedWindows.has(w),
+    guests.get(agent) ?? guests.values().next().value);
+  if (id == null) {
+    return { refused: true, reason: 'this browser profile has no open window, and a new one would land on the screen',
+             fix: 'open a window in this profile, then try again' };
+  }
+  if (agent) guests.set(agent, id);
+  return { windowId: id, reused: true, background: true };
+}
+
+// A tab of ours in somebody else's window is never brought to the front.
+async function staysHidden(tabId) {
+  if (!ownedTabs.has(tabId)) return false;
+  const tab = await chrome.tabs.get(tabId);
+  return !ownedWindows.has(tab.windowId);
+}
+
+// The bridge gives back the tabs of a silent helper after ten minutes. If the bridge itself was
+// gone, nobody does, so the extension looks once a minute.
+async function closeAbandoned(now = Date.now()) {
+  await ownedReady;
+  const found = abandonedTabs(tabRecords(), await chrome.tabs.query({}), (id) => ownedWindows.has(id), now);
+  for (const { id, agent } of found) {
+    try {
+      await closeOwned(agent, id, { detached: [], failedToDetach: [] });
+      clearAttachment(id);
+      forgetTab(ownedTabs, owners, id);
+      guests.delete(agent);
+    } catch { /* asked again in a minute */ }
+  }
+  if (found.length) saveOwned();
+  return found.map((r) => r.id);
 }
 // Per-tab CDP capture and interception state keyed by tabId so concurrent
 // attached sessions cannot read or clear each other's network, console,
@@ -431,6 +537,25 @@ chrome.tabs.onRemoved.addListener(async (tabId) => {
   if (attached.has(tabId)) clearAttachment(tabId);
   else forgetLastTab(tabId);
   saveOwned();
+});
+
+chrome.tabs.onUpdated.addListener((tabId, change) => {
+  if (!change.url || !ownedTabs.has(tabId) || tabSites.get(tabId) === originOf(change.url)) return;
+  tabSites.set(tabId, originOf(change.url));
+  saveOwned();
+});
+
+chrome.tabs.onActivated.addListener(({ tabId, windowId }) => { lastActive.set(windowId, tabId); });
+
+// A page in our hidden tab can open a tab of its own, in front. It is ours too, and the tab the
+// person was looking at comes back. When our own tab is in front, a person opened it.
+chrome.tabs.onCreated.addListener((tab) => {
+  const agent = owners.get(tab.openerTabId);
+  const front = lastActive.get(tab.windowId);
+  if (!ownedTabs.has(tab.openerTabId) || ownedTabs.has(tab.id) || !agent || agent === RECOVERED_OWNER
+      || ownedWindows.has(tab.windowId) || front == null || front === tab.openerTabId) return;
+  adoptTab(tab.id, agent, tab.pendingUrl || tab.url);
+  if (tab.active && front !== tab.id) chrome.tabs.update(front, { active: true }).catch(() => {});
 });
 
 // ---------- reading the page ----------
@@ -902,7 +1027,8 @@ async function run(cmd) {
       const targetUrl = (cmd.requireOwner && cmd.url === 'about:blank')
         ? 'about:blank'
         : (cmd.url ? validateWebUrl(cmd.url, 'claim') : SHELL_URL);
-      if (cmd.requireOwner) {
+      const guest = !!cmd.requireOwner && !ownedWindows.has(cmd.windowId) && guests.get(cmd.agent) === cmd.windowId;
+      if (cmd.requireOwner && !guest) {
         requireCleanupAgent(cmd.agent);
         if (!Number.isSafeInteger(cmd.windowId) || cmd.windowId <= 0) throw new Error('claim requires a managed window id');
         const win = await chrome.windows.get(cmd.windowId, { populate: true });
@@ -926,29 +1052,36 @@ async function run(cmd) {
           throw new Error('claim requires a window leased to this session');
         }
       }
-      // Background by default: an agent never takes the owner's screen unless asked.
+      // Background by default: an agent never takes the owner's screen, asked or not.
       const tab = await chrome.tabs.create({
         url: targetUrl,
-        active: cmd.active === true,
+        active: cmd.active === true && ownedWindows.has(cmd.windowId),
         ...(cmd.windowId != null ? { windowId: cmd.windowId } : {}),
       });
       if (cmd.requireOwner && (!Number.isSafeInteger(tab?.id) || tab.id <= 0 || tab.windowId !== cmd.windowId
-          || !ownedWindows.has(tab.windowId) || ownedTabs.has(tab.id))) {
+          || (!guest && !ownedWindows.has(tab.windowId)) || ownedTabs.has(tab.id))) {
         throw new Error('claim did not create a new tab in the requested window');
       }
-      ownedTabs.add(tab.id); saveOwned();
-      recordOwner(owners, tab.id, cmd.agent);
+      adoptTab(tab.id, cmd.agent, tab.pendingUrl || tab.url || targetUrl);
+      if (!ownedWindows.has(tab.windowId)) chrome.tabs.update(tab.id, { autoDiscardable: false }).catch(() => {});
       // A window has to be born with a tab, so `ensure_window` leaves an about:blank in it.
       // That placeholder would keep the window alive after the real chat's tab closes, which
       // is the same empty-window problem one layer down. Drop it now that a real tab is here.
-      if (cmd.windowId != null) {
+      if (cmd.windowId != null && !guest) {
         await removeEmptyShellSiblings(cmd.windowId, tab.id, { requireOwner: !!cmd.requireOwner, agent: cmd.agent });
       }
       if (cmd.requireOwner && !owns(cmd.agent, tab.id)) throw new Error('claim ownership changed');
-      const r = await attach(tab.id, cmd.requireOwner ? cmd.agent : null);
+      const r = await attach(tab.id, cmd.requireOwner ? cmd.agent : null).catch(async (e) => {
+        // Nobody else would ever close it: the caller never learns its number.
+        if (guest && owns(cmd.agent, tab.id)) {
+          await chrome.tabs.remove(tab.id).then(() => forgetTab(ownedTabs, owners, tab.id), () => {});
+          saveOwned();
+        }
+        throw e;
+      });
       if (cmd.requireOwner) {
         const live = await chrome.tabs.get(tab.id);
-        if (live?.id !== tab.id || live.windowId !== cmd.windowId || !ownedWindows.has(cmd.windowId)
+        if (live?.id !== tab.id || live.windowId !== cmd.windowId || (!guest && !ownedWindows.has(cmd.windowId))
             || !owns(cmd.agent, tab.id) || !attached.has(tab.id)) {
           throw new Error('claim attachment not confirmed');
         }
@@ -979,35 +1112,28 @@ async function run(cmd) {
         return withWindowAllocLock(async () => {
           const plan = await pruneStaleWindows();
           const decision = planAgentWindow({ kept: plan.kept, windowOwners, agent: cmd.agent });
+          if (canMinimize === false && decision.reuse == null) return borrowWindow(cmd.agent);
           if (decision.refused) {
             return { refused: true, reason: decision.reason, fix: decision.fix, windows: plan.kept };
           }
           if (decision.reuse != null) return { windowId: decision.reuse, reused: true };
-          const win = await chrome.windows.create({
-            url: targetUrl,
-            focused: false,
-            ...QUIET_WINDOW,
-          });
+          const win = await openDockWindow(targetUrl);
+          if (!win) return borrowWindow(cmd.agent);
           ownedWindows.add(win.id);
           windowOwners.set(win.id, cmd.agent);
           const tab = (win.tabs && win.tabs[0]) || null;
-          if (tab) ownedTabs.add(tab.id);
-          if (tab) recordOwner(owners, tab.id, cmd.agent);
+          if (tab) adoptTab(tab.id, cmd.agent, targetUrl);
           saveOwned();
           return { windowId: win.id, reused: false, tabId: tab ? tab.id : null };
         });
       }
       const plan = await pruneStaleWindows();
       if (plan.reuse != null) return { windowId: plan.reuse, reused: true };
-      const win = await chrome.windows.create({
-        url: targetUrl,
-        focused: false,
-        ...QUIET_WINDOW,
-      });
+      const win = await openDockWindow(targetUrl);
+      if (!win) return borrowWindow(cmd.agent);
       ownedWindows.add(win.id);
       const tab = (win.tabs && win.tabs[0]) || null;
-      if (tab) ownedTabs.add(tab.id);
-      if (tab) recordOwner(owners, tab.id, cmd.agent);
+      if (tab) adoptTab(tab.id, cmd.agent, targetUrl);
       saveOwned();
       return { windowId: win.id, reused: false, tabId: tab ? tab.id : null };
     }
@@ -1031,27 +1157,23 @@ async function run(cmd) {
         return withWindowAllocLock(async () => {
           const plan = await pruneStaleWindows();
           const decision = planAgentWindow({ kept: plan.kept, windowOwners, agent: cmd.agent });
+          if (canMinimize === false && decision.reuse == null) return borrowWindow(cmd.agent);
           if (decision.refused) {
             return { refused: true, reason: decision.reason, fix: decision.fix, windows: plan.kept };
           }
           if (decision.reuse != null) return { windowId: decision.reuse, tabId: null, url: targetUrl };
-          const win = await chrome.windows.create({
-            url: targetUrl,
-            focused: false,
-            ...QUIET_WINDOW,
-          });
+          const win = await openDockWindow(targetUrl);
+          if (!win) return borrowWindow(cmd.agent);
           const tab = (win.tabs && win.tabs[0]) || null;
           ownedWindows.add(win.id);
           windowOwners.set(win.id, cmd.agent);
-          if (tab) {
-            ownedTabs.add(tab.id);
-            recordOwner(owners, tab.id, cmd.agent);
-          }
+          if (tab) adoptTab(tab.id, cmd.agent, targetUrl);
           saveOwned();
           return { windowId: win.id, tabId: tab ? tab.id : null, url: (tab && tab.url) || targetUrl };
         });
       }
       const plan = await pruneStaleWindows();
+      if (canMinimize === false && cmd.force !== true) return borrowWindow(cmd.agent);
       if (plan.kept.length >= 1 && cmd.force !== true) {
         return {
           refused: true,
@@ -1069,10 +1191,7 @@ async function run(cmd) {
       });
       const tab = (win.tabs && win.tabs[0]) || null;
       ownedWindows.add(win.id);
-      if (tab) {
-        ownedTabs.add(tab.id);
-        recordOwner(owners, tab.id, cmd.agent);
-      }
+      if (tab) adoptTab(tab.id, cmd.agent, targetUrl);
       saveOwned();
       return { windowId: win.id, tabId: tab ? tab.id : null, url: (tab && tab.url) || targetUrl };
     }
@@ -1227,8 +1346,10 @@ async function run(cmd) {
         }
       }
       if (receipt.windowRemoved === false) {
-        receipt.why = receipt.failedToClose.length ? 'cleanup incomplete' : 'no verified last private tab';
+        receipt.why = receipt.failedToClose.length ? 'cleanup incomplete'
+          : guests.has(cmd.agent) ? 'worked in a window that was already open' : 'no verified last private tab';
       }
+      if (!receipt.failedToClose.length) guests.delete(cmd.agent);
       const unattributed = unattributedFor(ownedTabs, owners, cmd.agent);
       saveOwned();
       return { ...receipt, unattributed };
@@ -1272,8 +1393,8 @@ async function run(cmd) {
         requireCleanupAgent(cmd.agent);
         const liveWin = (Number.isSafeInteger(windowId) && windowId > 0)
           ? await chrome.windows.get(windowId).catch(() => null) : null;
-        if (!liveWin || liveWin.id !== windowId || !ownedWindows.has(windowId)
-            || windowOwners.get(windowId) !== cmd.agent) {
+        if (!liveWin || liveWin.id !== windowId || (guests.get(cmd.agent) !== windowId
+            && (!ownedWindows.has(windowId) || windowOwners.get(windowId) !== cmd.agent))) {
           throw new Error('create_tab requires a window leased to this session');
         }
       }
@@ -1285,26 +1406,31 @@ async function run(cmd) {
           windowOwners.delete(id);
         }
         if (windowId == null) {
-          const win = await chrome.windows.create({ url: SHELL_URL, focused: false, ...QUIET_WINDOW });
-          ownedWindows.add(win.id);
-          windowId = win.id;
-          const placeholder = (win.tabs && win.tabs[0]) || null;
-          if (placeholder) ownedTabs.add(placeholder.id);
+          const win = await openDockWindow(SHELL_URL);
+          if (win) {
+            ownedWindows.add(win.id);
+            windowId = win.id;
+            const placeholder = (win.tabs && win.tabs[0]) || null;
+            if (placeholder) ownedTabs.add(placeholder.id);
+          } else {
+            const lent = await borrowWindow(cmd.agent);
+            if (lent.refused) throw new Error(lent.reason + '; ' + lent.fix);
+            windowId = lent.windowId;
+          }
         }
         saveOwned();
       }
       const tab = await chrome.tabs.create({
-        url: targetUrl, active: cmd.active === true, windowId,
+        url: targetUrl, active: cmd.active === true && ownedWindows.has(windowId), windowId,
       });
-      ownedTabs.add(tab.id); saveOwned();
       // The tab is the caller's own (6 Dec 2026): owned, so its release can close it, and its
       // last named tab, so its next unnamed command is this one - the same rule `claim` follows.
       // A created tab with no owner is unattributed and no identified release closes it. This is
       // bookkeeping only: `create_tab` never names or drives an existing tab.
-      recordOwner(owners, tab.id, cmd.agent);
+      adoptTab(tab.id, cmd.agent, tab.pendingUrl || tab.url || targetUrl);
       if (cmd.agent) lastTabFor.set(cmd.agent, tab.id);
       // Drop the about:blank a fresh window is born with, so it cannot keep the window alive.
-      await removeEmptyShellSiblings(windowId, tab.id);
+      if (ownedWindows.has(windowId)) await removeEmptyShellSiblings(windowId, tab.id);
       return { tabId: tab.id, url: tab.url || targetUrl, title: tab.title || '', ours: true,
                windowId };
     }
@@ -1365,6 +1491,7 @@ async function run(cmd) {
       const id = cmd.tabId;
       const { url, title, windowId } = await chrome.tabs.get(id);
       if (verifyOwner && !owns(cmd.agent, id)) throw new Error('tab ownership changed before activation');
+      if (await staysHidden(id)) return { tabId: id, url, title, hidden: true };
       await chrome.tabs.update(id, { active: true });
       // Raising the window takes the owner's screen; only when the caller asks for it.
       if (cmd.focus === true && windowId != null) await chrome.windows.update(windowId, { focused: true });
@@ -1401,6 +1528,8 @@ async function run(cmd) {
     case 'cdp': {
       const refusal = cdpMethodRefusal(cmd.method);
       if (refusal) throw new Error(refusal);
+      if (['Page.bringToFront', 'Target.activateTarget'].includes(cmd.method)
+          && await staysHidden(cmd.tabId ?? currentTab())) return { result: {}, hidden: true };
       if (cmd.method === 'Emulation.clearDeviceMetricsOverride') return { result: await restoreSize(cmd.tabId ?? currentTab(), sendTo) };
       return { result: await sendTo(cmd.method, cmd.params || {}) };
     }
@@ -2720,6 +2849,7 @@ function needsScopedWire(cmd) {
 
 async function runPolled(cmd) {
   await ownedReady;
+  heardFrom(cmd.agent);
   if (cmd.tabId != null) {
     // An ownership failure must not even query a foreign tab for its frozen state.
     if (cmd.requireOwner === true && !owns(cmd.agent, cmd.tabId)) throw new Error('tab not owned by this session');
@@ -2811,7 +2941,7 @@ function wake(reason) {
 // cannot repeat faster than once a minute.
 const WAKE_ALARM = { periodInMinutes: 1 };
 chrome.alarms.create('keepalive', WAKE_ALARM);
-chrome.alarms.onAlarm.addListener((a) => { if (a.name === 'keepalive') wake('alarm'); });
+chrome.alarms.onAlarm.addListener((a) => { if (a.name === 'keepalive') { wake('alarm'); closeAbandoned().catch(() => {}); } });
 if (chrome.action && chrome.action.onClicked) chrome.action.onClicked.addListener(() => wake('action'));
 chrome.runtime.onMessage.addListener((m, s, reply) => { wake('message'); reply({ ok: true }); return true; });
 chrome.tabs.onActivated.addListener(() => wake('tab-activated'));
