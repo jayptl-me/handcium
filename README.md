@@ -143,3 +143,5 @@ Community links: [Code of conduct](CODE_OF_CONDUCT.md), [support](.github/SUPPOR
 ## Licence
 
 [MIT](LICENSE), by Jay Patel.
+
+Proof that a clean change passes the checks.
