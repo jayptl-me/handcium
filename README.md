@@ -4,7 +4,9 @@
 
 <h1 align="center">Handcium</h1>
 
-<p align="center">Give your AI agent the browser you already have open, with your tabs and your logins.</p>
+<p align="center">
+  <strong>Give your AI agent the browser you already have open, with your tabs and your logins.</strong>
+</p>
 
 <p align="center">
   <a href="https://github.com/jayptl-me/handcium/actions/workflows/ci.yml"><img src="https://github.com/jayptl-me/handcium/actions/workflows/ci.yml/badge.svg" alt="CI status"></a>
@@ -34,8 +36,8 @@ go build -o bin/handcium ./cmd/handcium
 ./bin/handcium setup
 ```
 
-`setup` creates a private token and adds Handcium to the MCP clients it finds, such as Claude
-Code, Codex, Cursor, OpenCode and Zed. Then load the extension once:
+`setup` creates a private token and adds Handcium to each supported MCP client it finds.
+Then load the extension once:
 
 1. Open `chrome://extensions` and turn on **Developer mode**.
 2. Choose **Load unpacked** and pick the `extension/` folder.
@@ -131,9 +133,12 @@ you trust. The bridge listens on your computer only and refuses requests without
 
 ## Contributing
 
-Start with [CONTRIBUTING.md](CONTRIBUTING.md). To let web chats such as ChatGPT work on your
+Start with [CONTRIBUTING.md](CONTRIBUTING.md). To let a supported web chat work on your
 computer, see the sister project
 [Handcium Harness](https://github.com/jayptl-me/handcium-harness).
+
+Community links: [Code of conduct](CODE_OF_CONDUCT.md), [support](.github/SUPPORT.md),
+[security](SECURITY.md), and [changes](CHANGELOG.md).
 
 ## Licence
 

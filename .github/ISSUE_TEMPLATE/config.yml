@@ -3,3 +3,6 @@ contact_links:
   - name: Security vulnerability
     url: https://github.com/jayptl-me/handcium/security/advisories/new
     about: Report privately. Do not open a public issue.
+  - name: Help & setup guide
+    url: https://github.com/jayptl-me/handcium#install
+    about: Troubleshooting, selftest tips, and where to ask questions.
