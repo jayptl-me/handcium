@@ -1,7 +1,7 @@
 name: CI
 on:
   push:
-    branches: [main, dj/features]
+    branches: [main, staging, testing, dj/features]
   pull_request:
   workflow_dispatch:
   workflow_call:
@@ -35,6 +35,14 @@ jobs:
       - run: mkdir -p bin
         shell: bash
       - run: go build -o bin/handcium${{ runner.os == 'Windows' && '.exe' || '' }} ./cmd/handcium
+      - name: Size limit
+        if: runner.os == 'Linux'
+        run: |
+          size=$(stat -c %s bin/handcium)
+          echo "handcium is $size bytes" >> "$GITHUB_STEP_SUMMARY"
+          test "$size" -le "$MAX_BYTES" || { echo "::error::binary grew past $MAX_BYTES bytes"; exit 1; }
+        env:
+          MAX_BYTES: '16500000'
   extension:
     name: Extension unit tests
     runs-on: ubuntu-latest
@@ -159,10 +167,17 @@ jobs:
 
       - name: Enforce gosec baseline gate
         run: python3 .github/scripts/check-gosec-baseline.py "${{ runner.temp }}/gosec-results.json" .github/gosec-baseline.json
+  security:
+    name: Security
+    uses: ./.github/workflows/security.yml
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
   required:
     name: Required checks
     if: always()
-    needs: [go, extension, parity, govulncheck, gitleaks, gosec, package]
+    needs: [go, extension, parity, govulncheck, gitleaks, gosec, package, security]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

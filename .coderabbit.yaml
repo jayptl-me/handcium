@@ -1,0 +1,29 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+language: en-US
+tone_instructions: Plain and short. Name the bug, the line and the fix. Skip praise and style nits.
+reviews:
+  profile: chill
+  poem: false
+  sequence_diagrams: false
+  auto_review:
+    enabled: true
+    drafts: false
+    auto_incremental_review: true
+    # Stop after two looks so a busy pull request does not spend the hourly allowance.
+    auto_pause_after_reviewed_commits: 2
+    base_branches: [dj/features, main]
+    ignore_title_keywords: [WIP, 'chore(deps)']
+  path_filters:
+    - '!**/bun.lock'
+    - '!**/go.sum'
+    - '!**/*.lock'
+    - '!**/dist/**'
+    - '!**/*.{png,jpg,jpeg,webp,gif,ico,svg,woff2}'
+    - '!**/generated/**'
+  path_instructions:
+    - path: "extension/**"
+      instructions: A browser extension with debugger access. Check permission scope, origin checks and that one agent can never touch another agent's tab.
+    - path: "internal/**/*.go"
+      instructions: Check token handling, listeners beyond localhost, path traversal and goroutine leaks.
+    - path: ".github/**"
+      instructions: Check least rights, pinned actions and script injection.
