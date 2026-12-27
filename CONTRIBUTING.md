@@ -5,7 +5,7 @@ anything larger than a small fix, open an issue first so we can agree on the app
 
 ## Build
 
-You need Go 1.27 or newer. The extension tests also need [Bun](https://bun.sh).
+You need Go 1.27.5 or newer. The extension tests also need [Bun](https://bun.sh).
 
 ```bash
 go build -o bin/handcium ./cmd/handcium

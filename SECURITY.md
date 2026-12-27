@@ -10,9 +10,9 @@ Only the latest release and `main` receive fixes.
 ## What is protected
 
 - **The bridge token.** Anyone who has it can use your tabs. It is created on your computer
-  and kept in `.bridge-token` and `extension/bridge-token.txt`. `handcium rotate-token`
+  and kept in `.bridge-token` and `extension/bridge-token.txt`. `handcium rotate-token --apply`
   replaces both copies.
-- **The bridge.** It accepts connections from your own computer only, and refuses requests
+- **The bridge.** By default it accepts connections from your own computer only, and refuses requests
   without the token.
 - **Your tabs.** Each agent can use only the tabs it opened or was given.
 - **Sensitive fields.** `fill` and `fill_form` refuse passwords, codes and card details.

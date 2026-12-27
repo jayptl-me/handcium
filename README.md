@@ -27,7 +27,7 @@ building.
 
 ## Install
 
-You need Go 1.27 or newer.
+You need Go 1.27.5 or newer.
 
 ```bash
 git clone https://github.com/jayptl-me/handcium
@@ -41,7 +41,7 @@ Then load the extension once:
 
 1. Open `chrome://extensions` and turn on **Developer mode**.
 2. Choose **Load unpacked** and pick the `extension/` folder.
-3. Run `./bin/handcium selftest`.
+3. Start your agent, or run `./bin/handcium bridge serve` in another terminal, then run `./bin/handcium selftest`.
 
 To add a client by hand, have it run `/path/to/handcium serve`.
 
@@ -57,7 +57,7 @@ To add a client by hand, have it run `/path/to/handcium serve`.
 | Chromium | Automatic | | |
 
 "Automatic" means [a workflow](.github/workflows/browsers.yml) installs the current release,
-loads the extension and runs the self-test every week and on every change. The browser badge
+loads the extension and runs the self-test every week, on pull requests and on changes to `main`. The browser badge
 above shows the latest result. Arc, Dia and Ardia use the same engine but need an account, so
 they can only be checked by hand.
 
@@ -88,7 +88,7 @@ Uploads come only from one folder: `handcium-mcp` in your temporary folder, unle
 | `handcium serve` | The MCP server that clients start |
 | `handcium selftest` | Check that the browser, extension and bridge work together |
 | `handcium register --list` | Show which clients would be changed; `--check` verifies them |
-| `handcium rotate-token` | Replace the private token |
+| `handcium rotate-token --apply` | Replace the private token |
 | `handcium bridge serve` | Run the bridge yourself |
 
 ## How it works
@@ -102,7 +102,7 @@ flowchart LR
 ```
 
 The bridge starts when an agent needs it and stops after 15 quiet minutes, so don't add it to
-your login items. Handcium never starts or restarts your browser.
+your login items. Handcium does not start or restart your browser unless you set `HANDCIUM_WAKE=1`.
 
 ## Several profiles or agents
 
@@ -128,7 +128,7 @@ can't land in the wrong one.
 ## Security
 
 An agent using Handcium acts as you on every site you are signed in to. Connect only agents
-you trust. The bridge listens on your computer only and refuses requests without the token.
+you trust. By default the bridge listens on your computer only and refuses requests without the token.
 [SECURITY.md](SECURITY.md) covers what is protected and how to report a problem privately.
 
 ## Contributing
