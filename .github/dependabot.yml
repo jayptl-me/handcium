@@ -1,16 +1,23 @@
+# Ordinary updates: one pull request a month for everything together, into dj/features.
+# Security fixes are switched on in the repository settings and come separately, against main.
 version: 2
+
+multi-ecosystem-groups:
+  monthly:
+    schedule:
+      interval: monthly
+    target-branch: dj/features
+    commit-message:
+      prefix: 'chore(deps)'
+
 updates:
   - package-ecosystem: gomod
-    directory: /
-    schedule:
-      interval: monthly
-    groups:
-      go:
-        patterns: ['*']
+    directory: '/'
+    patterns: ['*']
+    multi-ecosystem-group: monthly
+    open-pull-requests-limit: 1
   - package-ecosystem: github-actions
-    directory: /
-    schedule:
-      interval: monthly
-    groups:
-      actions:
-        patterns: ['*']
+    directory: '/'
+    patterns: ['*']
+    multi-ecosystem-group: monthly
+    open-pull-requests-limit: 1
