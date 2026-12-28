@@ -15,9 +15,7 @@ updates:
     directory: '/'
     patterns: ['*']
     multi-ecosystem-group: monthly
-    open-pull-requests-limit: 1
   - package-ecosystem: github-actions
     directory: '/'
     patterns: ['*']
     multi-ecosystem-group: monthly
-    open-pull-requests-limit: 1
