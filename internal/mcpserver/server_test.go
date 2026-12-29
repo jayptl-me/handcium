@@ -675,3 +675,56 @@ func TestBridgeTokenPrecedenceAndDeepWalkUp(t *testing.T) {
 		t.Fatalf("bridgeToken() DIA_BRIDGE_TOKEN = %q, want literal-tok", got)
 	}
 }
+
+func TestScopedCommandTargetEnvAttachment(t *testing.T) {
+	s := New()
+	clearTargetEnv := func() {
+		t.Setenv("HANDCIUM_TARGET_WORKER", "")
+		t.Setenv("HANDCIUM_TARGET_PROFILE", "")
+		t.Setenv("DIA_TARGET_WORKER", "")
+		t.Setenv("DIA_TARGET_PROFILE", "")
+	}
+
+	clearTargetEnv()
+	env, err := s.scopedCommand(map[string]any{"type": "status"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	inner, _ := env["command"].(map[string]any)
+	if inner["type"] != "status" || inner["agent"] != s.owner {
+		t.Fatalf("base scoped envelope = %v", env)
+	}
+	if _, ok := inner["targetWorker"]; ok {
+		t.Fatalf("unset env must not attach targetWorker: %v", inner)
+	}
+	if _, ok := inner["targetProfile"]; ok {
+		t.Fatalf("unset env must not attach targetProfile: %v", inner)
+	}
+
+	t.Setenv("HANDCIUM_TARGET_WORKER", " worker-1 ")
+	t.Setenv("HANDCIUM_TARGET_PROFILE", "Work")
+	env, err = s.scopedCommand(map[string]any{"type": "status"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	inner, _ = env["command"].(map[string]any)
+	if inner["targetWorker"] != "worker-1" || inner["targetProfile"] != "Work" {
+		t.Fatalf("target env not attached: %v", inner)
+	}
+	if env["type"] != "handcium.scoped.v1" {
+		t.Fatalf("envelope type = %v", env["type"])
+	}
+
+	// Caller-supplied target fields are preserved when env is unset.
+	clearTargetEnv()
+	env, err = s.scopedCommand(map[string]any{
+		"type": "status", "targetWorker": "caller-worker", "targetProfile": "Personal",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	inner, _ = env["command"].(map[string]any)
+	if inner["targetWorker"] != "caller-worker" || inner["targetProfile"] != "Personal" {
+		t.Fatalf("caller target fields not preserved: %v", inner)
+	}
+}
